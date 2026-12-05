@@ -18,68 +18,15 @@
 | SELECTの基本(WHERE/ORDER BY/LIMIT/DISTINCT) | 44 | 44 | 0 | 0 | 100.0% | 100.0% |
 | 集約とGROUP BY | 30 | 30 | 0 | 0 | 100.0% | 100.0% |
 | 結合 | 31 | 31 | 0 | 0 | 100.0% | 100.0% |
-| サブクエリとCTE | 31 | 29 | 0 | 2 | 93.5% | 93.5% |
-| 集合演算 | 17 | 16 | 0 | 1 | 94.1% | 94.1% |
+| サブクエリとCTE | 31 | 31 | 0 | 0 | 100.0% | 100.0% |
+| 集合演算 | 17 | 17 | 0 | 0 | 100.0% | 100.0% |
 | トランザクション | 41 | 41 | 0 | 0 | 100.0% | 100.0% |
 | 設定・EXPLAIN・その他 | 15 | 15 | 0 | 0 | 100.0% | 100.0% |
 | 未実装の機能(参考) | 28 | 2 | 0 | 26 | 7.1% | 7.1% |
-| **既存機能の合計(未実装分類を除く)** | 492 | 489 | 0 | 3 | 99.4% | 99.4% |
-| **全体** | 520 | 491 | 0 | 29 | 94.4% | 94.4% |
+| **既存機能の合計(未実装分類を除く)** | 492 | 492 | 0 | 0 | 100.0% | 100.0% |
+| **全体** | 520 | 494 | 0 | 26 | 95.0% | 95.0% |
 
 ## 完全一致しなかった文の詳細
-
-### サブクエリとCTE (`12_subqueries.sql`)
-
-**#24** (不一致) `with recursive r(n) as (select 1 union all select n + 1 from r where n < 3) select * from r;`
-
-PostgreSQL:
-```
- n 
----
- 1
- 2
- 3
-(3 rows)
-```
-pgrs:
-```
-ERROR:  WITH RECURSIVE is not supported yet
-```
-
-**#29** (不一致) `select * from (select 1);`
-
-PostgreSQL:
-```
- ?column? 
-----------
-        1
-(1 row)
-```
-pgrs:
-```
-ERROR:  subquery in FROM must have an alias
-```
-
-### 集合演算 (`13_setops.sql`)
-
-**#8** (不一致) `select 1 as a union select 2 order by a + 1;`
-
-PostgreSQL:
-```
-ERROR:  invalid UNION/INTERSECT/EXCEPT ORDER BY clause
-LINE 1: select 1 as a union select 2 order by a + 1;
-                                              ^
-DETAIL:  Only result column names can be used, not expressions or functions.
-HINT:  Add the expression/function to every SELECT, or move the UNION into a FROM clause.
-```
-pgrs:
-```
- a 
----
- 1
- 2
-(2 rows)
-```
 
 ### 未実装の機能(参考) (`90_unimplemented.sql`)
 

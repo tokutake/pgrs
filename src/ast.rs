@@ -135,11 +135,21 @@ pub struct Delete {
 /// A full query: set operations + ORDER BY / LIMIT / OFFSET.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
-    pub ctes: Vec<(String, Query)>,
+    pub ctes: Vec<Cte>,
+    pub recursive: bool,
     pub body: SetExpr,
     pub order_by: Vec<OrderByItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cte {
+    pub name: String,
+    /// optional column name list: WITH name(a, b) AS (...)
+    pub columns: Vec<String>,
+    pub query: Query,
+    pub loc: Loc,
 }
 
 #[derive(Debug, Clone, PartialEq)]

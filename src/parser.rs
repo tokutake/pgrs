@@ -607,6 +607,7 @@ impl Parser {
                     order_by,
                     limit: None,
                     offset: None,
+                    ..
                 } if ctes.is_empty() && order_by.is_empty() => InsertSource::Values(rows),
                 q => InsertSource::Query(Box::new(q)),
             }
@@ -716,18 +717,19 @@ impl Parser {
 
     pub fn parse_query(&mut self) -> Result<Query> {
         let mut ctes = Vec::new();
+        let mut recursive = false;
         if self.eat_kw("with") {
-            if self.eat_kw("recursive") {
-                return Err(PgError::new("0A000", "WITH RECURSIVE is not supported yet"));
-            }
+            recursive = self.eat_kw("recursive");
             loop {
+                let loc = self.here();
                 let name = self.ident()?;
+                let columns = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
                 self.expect_kw("as")?;
                 let _ = self.eat_kws(&["not", "materialized"]) || self.eat_kw("materialized");
                 self.expect(&Token::LParen)?;
                 let q = self.parse_query()?;
                 self.expect(&Token::RParen)?;
-                ctes.push((name, q));
+                ctes.push(Cte { name, columns, query: q, loc });
                 if !self.eat(&Token::Comma) {
                     break;
                 }
@@ -788,6 +790,7 @@ impl Parser {
         }
         Ok(Query {
             ctes,
+            recursive,
             body,
             order_by,
             limit,
@@ -1035,9 +1038,8 @@ impl Parser {
             if self.at_kw("select") || self.at_kw("values") || self.at_kw("with") {
                 let q = self.parse_query()?;
                 self.expect(&Token::RParen)?;
-                let alias = self.parse_opt_alias()?.ok_or_else(|| {
-                    PgError::syntax("subquery in FROM must have an alias")
-                })?;
+                // PostgreSQL 16 allows omitting the alias (empty = unnamed)
+                let alias = self.parse_opt_alias()?.unwrap_or_default();
                 let column_aliases = if self.peek() == &Token::LParen {
                     self.paren_ident_list()?
                 } else {

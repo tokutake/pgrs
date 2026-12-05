@@ -36,12 +36,13 @@ pub struct Executor<'a> {
     pub snap: Snapshot,
     pub params: &'a [Value],
     ctes: HashMap<usize, Rc<Vec<Row>>>,
+    worktables: HashMap<usize, Rc<Vec<Row>>>,
 }
 
 impl<'a> Executor<'a> {
     pub fn new(st: &'a mut Storage, tx: &'a mut Transaction, params: &'a [Value]) -> Self {
         let snap = st.snapshot(tx);
-        Executor { st, tx, snap, params, ctes: HashMap::new() }
+        Executor { st, tx, snap, params, ctes: HashMap::new(), worktables: HashMap::new() }
     }
 
     pub fn exec(&mut self, plan: &Plan, env: Option<&Env>) -> Result<Vec<Row>> {
@@ -94,6 +95,32 @@ impl<'a> Executor<'a> {
                     out.push(row);
                 }
                 Ok(out)
+            }
+            Plan::WorkTableScan { id, .. } => {
+                let rows = self.worktables.get(id).ok_or_else(|| PgError::internal("work table not set"))?;
+                Ok(rows.as_ref().clone())
+            }
+            Plan::RecursiveUnion { id, nonrec, rec, all } => {
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut result = Vec::new();
+                let mut working = Vec::new();
+                for r in self.exec(nonrec, env)? {
+                    if *all || seen.insert(row_key(r.iter())) {
+                        result.push(r.clone());
+                        working.push(r);
+                    }
+                }
+                while !working.is_empty() {
+                    self.worktables.insert(*id, Rc::new(std::mem::take(&mut working)));
+                    for r in self.exec(rec, env)? {
+                        if *all || seen.insert(row_key(r.iter())) {
+                            result.push(r.clone());
+                            working.push(r);
+                        }
+                    }
+                }
+                self.worktables.remove(id);
+                Ok(result)
             }
             Plan::CteScan { id, .. } => {
                 let rows = self.ctes.get(id).ok_or_else(|| PgError::internal("CTE not computed"))?;

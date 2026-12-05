@@ -285,6 +285,9 @@ pub enum Plan {
     /// Keep only the first `n` columns.
     Trim { input: Box<Plan>, n: usize },
     WithCte { ctes: Vec<(usize, String, Plan)>, body: Box<Plan> },
+    /// WITH RECURSIVE: iterate `rec` over the work table until no new rows.
+    RecursiveUnion { id: usize, nonrec: Box<Plan>, rec: Box<Plan>, all: bool },
+    WorkTableScan { id: usize, name: String },
 }
 
 impl Plan {
@@ -300,7 +303,11 @@ impl Plan {
 
     fn for_each_child(&self, f: &mut dyn FnMut(&Plan)) {
         match self {
-            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } => {}
+            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                f(nonrec);
+                f(rec);
+            }
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
@@ -323,7 +330,11 @@ impl Plan {
 
     fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Plan)) {
         match self {
-            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } => {}
+            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                f(nonrec);
+                f(rec);
+            }
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
@@ -447,6 +458,12 @@ impl Plan {
                 child(left, out);
                 child(right, out);
             }
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                out.push(format!("{pad}Recursive Union"));
+                child(nonrec, out);
+                child(rec, out);
+            }
+            Plan::WorkTableScan { name, .. } => out.push(format!("{pad}WorkTable Scan on {name}")),
             Plan::WithCte { ctes, body } => {
                 body.explain(out, indent);
                 for (_, name, p) in ctes {

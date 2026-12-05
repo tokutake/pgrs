@@ -15,6 +15,8 @@ use crate::types::{DataType, Value, NUMERIC};
 struct CteInfo {
     id: usize,
     cols: Vec<ColInfo>,
+    /// the self-reference inside a recursive CTE (reads the work table)
+    work: bool,
 }
 
 struct AggState {
@@ -904,23 +906,100 @@ impl<'a> Planner<'a> {
 
     // ------------------------------------------------------------ queries
 
+    /// WITH RECURSIVE name AS (non-recursive term UNION [ALL] recursive term)
+    fn plan_recursive_cte(&mut self, cte: &Cte, id: usize) -> Result<PlannedQuery> {
+        let q = &cte.query;
+        let SetExpr::SetOp { op: SetOp::Union, all, left, right } = &q.body else {
+            return Err(PgError::new(
+                "42P19",
+                format!("recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term", cte.name),
+            )
+            .at_loc(cte.loc));
+        };
+        if !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
+            return Err(PgError::new("0A000", "ORDER BY/LIMIT/OFFSET in a recursive query is not implemented"));
+        }
+        let mut nonrec = match left.as_ref() {
+            SetExpr::Select(s) => self.plan_select(s, &[])?,
+            other => self.plan_set_expr(other)?,
+        };
+        for c in nonrec.cols.iter_mut() {
+            if c.ty == DataType::Unknown {
+                c.ty = DataType::Text;
+            }
+        }
+        let nonrec = apply_cte_columns(cte, nonrec)?;
+        // the recursive term sees the CTE as the work table
+        self.cte_frames.last_mut().unwrap().insert(cte.name.clone(), CteInfo { id, cols: nonrec.cols.clone(), work: true });
+        let rec = match right.as_ref() {
+            SetExpr::Select(s) => {
+                self.keep_unknown = true;
+                self.plan_select(s, &[])
+            }
+            other => self.plan_set_expr(other),
+        };
+        self.cte_frames.last_mut().unwrap().remove(&cte.name);
+        let mut rec = rec?;
+        if rec.cols.len() != nonrec.cols.len() {
+            return Err(PgError::new("42601", "each UNION query must have the same number of columns")
+                .at_loc(set_expr_first_loc(right)));
+        }
+        for (k, (a, b)) in nonrec.cols.iter().zip(rec.cols.clone()).enumerate() {
+            if b.ty == DataType::Unknown {
+                if self.coerce_output(&mut rec.plan, k, a.ty)? {
+                    rec.cols[k].ty = a.ty;
+                }
+                continue;
+            }
+            if a.ty.without_typmod() != b.ty.without_typmod() {
+                return Err(PgError::new(
+                    "42804",
+                    format!(
+                        "recursive query \"{}\" column {} has type {} in non-recursive term but type {} overall",
+                        cte.name,
+                        k + 1,
+                        a.ty.name(),
+                        DataType::common(a.ty, b.ty).unwrap_or(b.ty).name()
+                    ),
+                )
+                .with_hint("Cast the output of the non-recursive term to the correct type.")
+                .at_loc(set_expr_col_loc(left, k)));
+            }
+        }
+        let rec_plan = cast_plan(rec.plan, &rec.cols, &nonrec.cols.iter().map(|c| c.ty).collect::<Vec<_>>());
+        Ok(PlannedQuery {
+            plan: Plan::RecursiveUnion { id, nonrec: Box::new(nonrec.plan), rec: Box::new(rec_plan), all: *all },
+            cols: nonrec.cols,
+        })
+    }
+
     pub fn plan_query(&mut self, q: &Query) -> Result<PlannedQuery> {
         let keep = std::mem::take(&mut self.keep_unknown);
         let mut cte_plans = Vec::new();
         if !q.ctes.is_empty() {
             self.cte_frames.push(HashMap::new());
-            for (name, cq) in &q.ctes {
-                let pq = match self.plan_query(cq) {
+            for cte in &q.ctes {
+                let id = self.next_cte_id;
+                self.next_cte_id += 1;
+                let r = if q.recursive && references_table(&cte.query, &cte.name) {
+                    self.plan_recursive_cte(cte, id)
+                } else {
+                    self.plan_query(&cte.query)
+                };
+                let mut pq = match r.and_then(|pq| apply_cte_columns(cte, pq)) {
                     Ok(p) => p,
                     Err(e) => {
                         self.cte_frames.pop();
                         return Err(e);
                     }
                 };
-                let id = self.next_cte_id;
-                self.next_cte_id += 1;
-                self.cte_frames.last_mut().unwrap().insert(name.clone(), CteInfo { id, cols: pq.cols.clone() });
-                cte_plans.push((id, name.clone(), pq.plan));
+                for c in pq.cols.iter_mut() {
+                    if c.ty == DataType::Unknown {
+                        c.ty = DataType::Text;
+                    }
+                }
+                self.cte_frames.last_mut().unwrap().insert(cte.name.clone(), CteInfo { id, cols: pq.cols.clone(), work: false });
+                cte_plans.push((id, cte.name.clone(), pq.plan));
             }
         }
         self.keep_unknown = keep;
@@ -952,14 +1031,14 @@ impl<'a> Planner<'a> {
                             let e = self.resolve_output_ref(&ob.expr, &pq.cols)?;
                             let expr = match e {
                                 Some(i) => BExpr::Col { depth: 0, idx: i },
-                                None => self.bind_expr(&ob.expr).map_err(|e| {
-                                    if e.code == "42703" {
-                                        PgError::new("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
-                                            .with_detail("Only result column names can be used, not expressions or functions.")
-                                    } else {
-                                        e
-                                    }
-                                })?.0,
+                                None => {
+                                    // only output column names/numbers are allowed
+                                    self.bind_expr(&ob.expr)?;
+                                    return Err(PgError::new("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
+                                        .with_detail("Only result column names can be used, not expressions or functions.")
+                                        .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause.")
+                                        .at_loc(ob.expr.start_loc()));
+                                }
                             };
                             keys.push(SortKey { expr, asc: ob.asc, nulls_first: ob.nulls_first.unwrap_or(!ob.asc) });
                         }
@@ -1123,12 +1202,17 @@ impl<'a> Planner<'a> {
                 for frame in self.cte_frames.iter().rev() {
                     if let Some(info) = frame.get(name) {
                         let tname = alias.clone().unwrap_or_else(|| name.clone());
+                        let plan = if info.work {
+                            Plan::WorkTableScan { id: info.id, name: name.clone() }
+                        } else {
+                            Plan::CteScan { id: info.id, name: name.clone() }
+                        };
                         let cols = info
                             .cols
                             .iter()
                             .map(|c| ColInfo { relname: Some(name.clone()), ..ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty) })
                             .collect();
-                        return Ok((Plan::CteScan { id: info.id, name: name.clone() }, Scope::new(cols)));
+                        return Ok((plan, Scope::new(cols)));
                     }
                 }
                 let def = self.table_def(name).map_err(|e| e.at_loc(*loc))?;
@@ -1153,7 +1237,10 @@ impl<'a> Planner<'a> {
                     .cols
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| ColInfo::new(Some(alias.clone()), column_aliases.get(i).cloned().unwrap_or_else(|| c.name.clone()), c.ty))
+                    .map(|(i, c)| {
+                        let t = if alias.is_empty() { None } else { Some(alias.clone()) };
+                        ColInfo::new(t, column_aliases.get(i).cloned().unwrap_or_else(|| c.name.clone()), c.ty)
+                    })
                     .collect();
                 Ok((pq.plan, Scope::new(cols)))
             }
@@ -2014,4 +2101,31 @@ fn levenshtein(a: &str, b: &str) -> usize {
         prev = cur;
     }
     prev[b.len()]
+}
+
+/// Rename the output columns of a CTE according to its column list.
+fn apply_cte_columns(cte: &Cte, mut pq: PlannedQuery) -> Result<PlannedQuery> {
+    if cte.columns.len() > pq.cols.len() {
+        return Err(PgError::new(
+            "42P10",
+            format!(
+                "WITH query \"{}\" has {} columns available but {} columns specified",
+                cte.name,
+                pq.cols.len(),
+                cte.columns.len()
+            ),
+        )
+        .at_loc(cte.loc));
+    }
+    for (c, n) in pq.cols.iter_mut().zip(&cte.columns) {
+        c.name = n.clone();
+    }
+    Ok(pq)
+}
+
+/// Does the query mention table `name` anywhere (used to detect
+/// self-references in WITH RECURSIVE)?
+fn references_table(q: &Query, name: &str) -> bool {
+    let needle = format!("Table {{ name: {:?},", name);
+    format!("{q:?}").contains(&needle)
 }
