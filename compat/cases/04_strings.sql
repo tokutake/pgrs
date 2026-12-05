@@ -1,0 +1,30 @@
+-- 文字列と文字列関数
+select 'hello', 'it''s', E'a\tb', E'line1\nline2', $$dollar 'quoted'$$, $tag$x$tag$;
+select 'a' || 'b' || 'c', 'n=' || 1, 1 || 'x';
+select length('héllo'), char_length('abc'), octet_length('héllo');
+select upper('héllo'), lower('ÀBC'), initcap('hello wORLD foo_bar');
+select substring('postgres' from 2 for 3), substring('postgres' from 5), substring('postgres', 2, 3);
+select substr('postgres', 0, 3), substr('postgres', -1, 3), substr('abc', 10);
+select position('gre' in 'postgres'), strpos('postgres', 'x');
+select trim('  x  ') || '|', ltrim('  x') || '|', rtrim('x  ') || '|';
+select trim(both 'x' from 'xxaxx'), trim(leading 'x' from 'xxa'), trim(trailing 'x' from 'axx');
+select btrim('xyaxy', 'xy');
+select replace('aXbXc', 'X', '--'), translate('12345', '143', 'ax');
+select lpad('7', 3, '0'), rpad('ab', 5, 'xy'), lpad('hello', 3), rpad('', 2, '-');
+select left('abcdef', 2), right('abcdef', 2), left('abc', -1), right('abc', -1);
+select repeat('ab', 3), repeat('x', 0), reverse('abc');
+select split_part('a,b,c', ',', 2), split_part('a,b,c', ',', 5), split_part('a,b,c', ',', -1);
+select concat('a', null, 1, true), concat_ws('-', 'a', null, 'b');
+select ascii('A'), chr(65), md5('abc');
+select starts_with('postgres', 'post');
+select quote_ident('Foo'), quote_ident('foo'), quote_literal('it''s');
+select 'abc' like 'a%', 'abc' like 'a_c', 'abc' like 'b%', 'abc' not like '%c';
+select 'ABC' ilike 'a%', 'a%c' like 'a\%c', 'abc' like 'a\%c';
+select 'abc' ~~ 'a%', 'abc' !~~ 'a%';
+select 'a' < 'b', 'B' < 'a', 'abc' < 'abd', '' < 'a';
+select 'abc'::varchar(2), 'abc'::char(5) || '|', 'ab'::char(1);
+select to_hex(255);
+select length(repeat('x', 10000));
+select 'a' 'b';
+select 'a'
+'b';

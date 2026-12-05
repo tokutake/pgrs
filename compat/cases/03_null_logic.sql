@@ -1,0 +1,25 @@
+-- NULLと三値論理
+select null;
+select null::int + 1, null || 'a', 'a' || null;
+select null = null, null <> null, null is null, null is not null;
+select true and null, false and null, true or null, false or null;
+select not null::bool;
+select null::bool is true, null::bool is not true, null::bool is unknown, false is not false;
+select 1 in (1, null), 2 in (1, null), 2 not in (1, null), 2 not in (1, 3);
+select null in (1, 2);
+select 1 is distinct from null, null is distinct from null, 1 is not distinct from 1;
+select coalesce(null, null, 3), coalesce(null::int), nullif(1, 1), nullif(1, 2);
+select case when null then 'a' else 'b' end;
+select case null when null then 'match' else 'nomatch' end;
+select null between 1 and 3, 2 between null and 3, 5 between null and 3;
+select count(*), count(x), sum(x), avg(x), min(x), max(x) from (values (null::int), (null)) v(x);
+select greatest(null, 1), least(null::int, null);
+select null::text like 'a%', 'a' like null;
+select concat(null, null), concat_ws(',', null, null);
+select length(null), upper(null), substr(null, 1);
+select x from (values (1), (null), (3)) v(x) order by x;
+select x from (values (1), (null), (3)) v(x) order by x desc;
+select x from (values (1), (null), (3)) v(x) order by x nulls first;
+select x from (values (1), (null), (3)) v(x) order by x desc nulls last;
+select distinct x from (values (null::int), (null), (1)) v(x) order by x;
+select x, count(*) from (values (null::int), (null), (1)) v(x) group by x order by x;
