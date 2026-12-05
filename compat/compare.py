@@ -123,9 +123,10 @@ def main():
     ap.add_argument("--pgrs-bin", default=str(ROOT.parent / "target" / "release" / "pgrs"))
     ap.add_argument("--report", default=str(ROOT / "REPORT.md"))
     ap.add_argument("--only", help="run only case files whose name contains this")
+    ap.add_argument("--cases-dir", default=str(CASES), help="directory of *.sql case files")
     args = ap.parse_args()
 
-    files = sorted(CASES.glob("*.sql"))
+    files = sorted(Path(args.cases_dir).glob("*.sql"))
     if args.only:
         files = [f for f in files if args.only in f.name]
 

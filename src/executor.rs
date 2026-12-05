@@ -229,9 +229,19 @@ impl<'a> Executor<'a> {
                 }
                 Ok(out)
             }
-            Plan::Aggregate { input, groups, aggs } => {
+            Plan::Aggregate { input, groups, aggs, hash } => {
                 let rows = self.exec(input, env)?;
-                self.aggregate(rows, groups, aggs, env)
+                let mut lookups = Vec::new();
+                let out = self.aggregate(rows, groups, aggs, env, &mut lookups)?;
+                Ok(match hash {
+                    Some((types, n)) if out.len() > 1 => {
+                        let hashes: Vec<u32> = out.iter().map(|r| crate::pghash::hash_key(&r[..types.len()], types)).collect();
+                        let order = crate::pghash::simplehash_order(&hashes, &lookups, *n);
+                        let mut slots: Vec<Option<Row>> = out.into_iter().map(Some).collect();
+                        order.into_iter().map(|i| slots[i].take().unwrap()).collect()
+                    }
+                    _ => out,
+                })
             }
             Plan::Sort { input, keys } => {
                 let rows = self.exec(input, env)?;
@@ -335,7 +345,7 @@ impl<'a> Executor<'a> {
         Ok(Some(s))
     }
 
-    fn aggregate(&mut self, rows: Vec<Row>, groups: &[BExpr], aggs: &[AggSpec], env: Option<&Env>) -> Result<Vec<Row>> {
+    fn aggregate(&mut self, rows: Vec<Row>, groups: &[BExpr], aggs: &[AggSpec], env: Option<&Env>, lookups: &mut Vec<usize>) -> Result<Vec<Row>> {
         let mut index: HashMap<String, usize> = HashMap::new();
         let mut states: Vec<(Row, Vec<AggWithState>)> = Vec::new();
         let new_accs = || aggs.iter().map(AggAcc::new).collect::<Vec<_>>();
@@ -361,6 +371,7 @@ impl<'a> Executor<'a> {
                     }
                 }
             };
+            lookups.push(gi);
             for (ai, spec) in aggs.iter().enumerate() {
                 if let Some(f) = &spec.filter {
                     if self.eval(f, &e)? != Value::Bool(true) {

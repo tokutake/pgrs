@@ -272,7 +272,9 @@ pub enum Plan {
         lwidth: usize,
         rwidth: usize,
     },
-    Aggregate { input: Box<Plan>, groups: Vec<BExpr>, aggs: Vec<AggSpec> },
+    /// `hash`: group key types and estimated group count, used to emit
+    /// groups in PostgreSQL's hash-table order.
+    Aggregate { input: Box<Plan>, groups: Vec<BExpr>, aggs: Vec<AggSpec>, hash: Option<(Vec<DataType>, usize)> },
     Sort { input: Box<Plan>, keys: Vec<SortKey> },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
     /// Keep the first row of each group of equal `key_cols` (DISTINCT [ON]).

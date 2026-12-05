@@ -1315,7 +1315,41 @@ impl<'a> Planner<'a> {
         r
     }
 
+    /// Rough row-count estimate mirroring PostgreSQL's for never-analyzed tables.
+    fn est_rows(&self, plan: &Plan) -> f64 {
+        match plan {
+            Plan::Result => 1.0,
+            Plan::SeqScan { oid, .. } | Plan::IndexScan { oid, .. } => {
+                let width: i64 = self
+                    .st
+                    .rel(*oid)
+                    .map(|r| r.def.columns.iter().map(|c| type_avg_width(c.ty)).sum())
+                    .unwrap_or(32);
+                let density = (8192 - 24) / (width + 28);
+                let rows = (density * 10) as f64;
+                if matches!(plan, Plan::IndexScan { .. }) { 1.0f64.max(rows * 0.005) } else { rows }
+            }
+            Plan::Values { rows } => rows.len() as f64,
+            Plan::Filter { input, .. } => self.est_rows(input),
+            Plan::Project { input, .. } => self.est_rows(input),
+            Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+                self.est_rows(left) * self.est_rows(right)
+            }
+            _ => 1000.0,
+        }
+    }
+
     fn plan_select_inner(&mut self, sel: &Select, order_by: &[OrderByItem], input: Plan, agg_mode: bool) -> Result<PlannedQuery> {
+        let est_groups = {
+            let rows = self.est_rows(&input);
+            // estimate_num_groups(): 200 distinct values per column without
+            // statistics, clamped to the input size (or a tenth of it, but not
+            // below the largest single-column estimate, for several columns)
+            let k = sel.group_by.len().max(1);
+            let maxnd = 200f64.min(rows);
+            let clamp = if k > 1 { (rows * 0.1).max(maxnd).min(rows) } else { rows };
+            200f64.powi(k as i32).min(clamp).max(1.0) as usize
+        };
         let mut plan = input;
         let li = self.levels.len() - 1;
         // projection item ASTs (with * expanded later)
@@ -1501,7 +1535,8 @@ impl<'a> Planner<'a> {
         }
 
         if let Some(agg) = self.levels[li].agg.take() {
-            plan = Plan::Aggregate { input: Box::new(plan), groups: agg.groups, aggs: agg.aggs };
+            let hash = if agg.groups.is_empty() { None } else { Some((agg.group_types.clone(), est_groups)) };
+            plan = Plan::Aggregate { input: Box::new(plan), groups: agg.groups, aggs: agg.aggs, hash };
         }
         if let Some(h) = having {
             plan = Plan::Filter { input: Box::new(plan), pred: h };
@@ -1783,4 +1818,32 @@ fn set_expr_first_loc(body: &SetExpr) -> Loc {
 /// bpchar values compare and convert to text without trailing spaces.
 fn bpchar_trim(b: BExpr) -> BExpr {
     BExpr::Func { name: "__bpchar_trim__".into(), args: vec![b], ty: DataType::Text }
+}
+
+/// get_typavgwidth() for types without statistics.
+fn type_avg_width(ty: DataType) -> i64 {
+    match ty {
+        DataType::Bool => 1,
+        DataType::Int2 => 2,
+        DataType::Int4 | DataType::Float4 => 4,
+        DataType::Int8 | DataType::Float8 => 8,
+        DataType::Char(Some(n)) => n as i64 * 4 + 4,
+        DataType::Varchar(Some(n)) => {
+            let max = n as i64 * 4 + 4;
+            if max <= 32 {
+                max
+            } else if max < 1000 {
+                32 + (max - 32) / 2
+            } else {
+                32 + (1000 - 32) / 2
+            }
+        }
+        DataType::Numeric(Some((p, _))) => {
+            // numeric_maximum_size(): header + base-10000 digits
+            let ndigits = (p as i64 + 3) / 4 + 1;
+            let max = 8 + ndigits * 2;
+            if max <= 32 { max } else { 32 + (max - 32) / 2 }
+        }
+        _ => 32,
+    }
 }

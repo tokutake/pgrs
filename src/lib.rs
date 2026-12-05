@@ -12,6 +12,7 @@ pub mod executor;
 pub mod lexer;
 pub mod numeric;
 pub mod parser;
+pub mod pghash;
 pub mod plan;
 pub mod planner;
 pub mod protocol;
