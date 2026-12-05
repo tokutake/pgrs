@@ -147,7 +147,7 @@ impl Session {
         // Several statements in one query string run in one implicit transaction.
         let implicit = !self.in_block
             && stmts.len() > 1
-            && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::Commit | Statement::Rollback));
+            && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback));
         if implicit {
             let tx = self.engine.lock().begin();
             self.tx = Some(tx);
@@ -185,14 +185,14 @@ impl Session {
     pub fn run_statement(&mut self, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
         self.notices.clear();
         match stmt {
-            Statement::Begin => {
+            Statement::Begin | Statement::StartTransaction => {
                 if self.in_block {
                     self.notices.push(("WARNING".into(), "there is already a transaction in progress".into()));
                 } else {
                     self.tx = Some(self.engine.lock().begin());
                     self.in_block = true;
                 }
-                return Ok(QueryResult::command("BEGIN"));
+                return Ok(QueryResult::command(if matches!(stmt, Statement::Begin) { "BEGIN" } else { "START TRANSACTION" }));
             }
             Statement::Commit | Statement::Rollback => {
                 let is_commit = matches!(stmt, Statement::Commit);
@@ -250,7 +250,7 @@ impl Session {
                     .get(&key)
                     .ok_or_else(|| PgError::new("42704", format!("unrecognized configuration parameter \"{name}\"")))?;
                 return Ok(QueryResult {
-                    columns: Some(vec![(key.clone(), DataType::Text)]),
+                    columns: Some(vec![(guc_display_name(&key), DataType::Text)]),
                     rows: vec![vec![Value::Text(v.clone())]],
                     tag: "SHOW".into(),
                 });
@@ -370,7 +370,7 @@ fn describe_statement(st: &Storage, stmt: &Statement) -> Result<Description> {
             };
             Ok((vec![], cols))
         }
-        Statement::Show { name } => Ok((vec![], Some(vec![(name.to_lowercase(), DataType::Text)]))),
+        Statement::Show { name } => Ok((vec![], Some(vec![(guc_display_name(&name.to_lowercase()), DataType::Text)]))),
         Statement::Explain(_) => Ok((vec![], Some(vec![("QUERY PLAN".into(), DataType::Text)]))),
         _ => Ok((vec![], None)),
     }
@@ -535,7 +535,7 @@ fn exec_statement(
                 tag: "EXPLAIN".into(),
             })
         }
-        Statement::Begin | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
+        Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
             Err(PgError::internal("unexpected utility statement"))
         }
     }
@@ -1183,5 +1183,16 @@ fn query_target_loc(q: &Query, k: usize) -> Loc {
         },
         SetExpr::Values(rows) => rows.first().and_then(|r| r.get(k)).map(|e| e.start_loc()).unwrap_or_default(),
         _ => Loc::none(),
+    }
+}
+
+/// GUC names are case-insensitive but SHOW labels the column with the
+/// canonical spelling.
+fn guc_display_name(key: &str) -> String {
+    match key {
+        "datestyle" => "DateStyle".into(),
+        "timezone" => "TimeZone".into(),
+        "intervalstyle" => "IntervalStyle".into(),
+        k => k.to_string(),
     }
 }

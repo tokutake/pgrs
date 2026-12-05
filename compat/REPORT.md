@@ -12,57 +12,21 @@
 | NULLと三値論理 | 24 | 24 | 0 | 0 | 100.0% | 100.0% |
 | 文字列と文字列関数 | 28 | 28 | 0 | 0 | 100.0% | 100.0% |
 | 型と型変換 | 28 | 28 | 0 | 0 | 100.0% | 100.0% |
-| DDL | 54 | 53 | 0 | 1 | 98.1% | 98.1% |
+| DDL | 54 | 54 | 0 | 0 | 100.0% | 100.0% |
 | INSERT/UPDATE/DELETE | 48 | 48 | 0 | 0 | 100.0% | 100.0% |
 | 制約とエラー | 44 | 44 | 0 | 0 | 100.0% | 100.0% |
-| SELECTの基本(WHERE/ORDER BY/LIMIT/DISTINCT) | 44 | 43 | 0 | 1 | 97.7% | 97.7% |
+| SELECTの基本(WHERE/ORDER BY/LIMIT/DISTINCT) | 44 | 44 | 0 | 0 | 100.0% | 100.0% |
 | 集約とGROUP BY | 30 | 30 | 0 | 0 | 100.0% | 100.0% |
 | 結合 | 31 | 31 | 0 | 0 | 100.0% | 100.0% |
 | サブクエリとCTE | 31 | 29 | 0 | 2 | 93.5% | 93.5% |
 | 集合演算 | 17 | 16 | 0 | 1 | 94.1% | 94.1% |
-| トランザクション | 41 | 40 | 0 | 1 | 97.6% | 97.6% |
-| 設定・EXPLAIN・その他 | 15 | 13 | 0 | 2 | 86.7% | 86.7% |
+| トランザクション | 41 | 41 | 0 | 0 | 100.0% | 100.0% |
+| 設定・EXPLAIN・その他 | 15 | 15 | 0 | 0 | 100.0% | 100.0% |
 | 未実装の機能(参考) | 28 | 2 | 0 | 26 | 7.1% | 7.1% |
-| **既存機能の合計(未実装分類を除く)** | 492 | 484 | 0 | 8 | 98.4% | 98.4% |
-| **全体** | 520 | 486 | 0 | 34 | 93.5% | 93.5% |
+| **既存機能の合計(未実装分類を除く)** | 492 | 489 | 0 | 3 | 99.4% | 99.4% |
+| **全体** | 520 | 491 | 0 | 29 | 94.4% | 94.4% |
 
 ## 完全一致しなかった文の詳細
-
-### DDL (`06_ddl.sql`)
-
-**#49** (不一致) `select col from "Mixed";`
-
-PostgreSQL:
-```
-ERROR:  column "col" does not exist
-LINE 1: select col from "Mixed";
-               ^
-HINT:  Perhaps you meant to reference the column "Mixed.Col".
-```
-pgrs:
-```
-ERROR:  column "col" does not exist
-LINE 1: select col from "Mixed";
-               ^
-```
-
-### SELECTの基本(WHERE/ORDER BY/LIMIT/DISTINCT) (`09_select.sql`)
-
-**#28** (不一致) `select emp.name from emp e;`
-
-PostgreSQL:
-```
-ERROR:  invalid reference to FROM-clause entry for table "emp"
-LINE 1: select emp.name from emp e;
-               ^
-HINT:  Perhaps you meant to reference the table alias "e".
-```
-pgrs:
-```
-ERROR:  missing FROM-clause entry for table "emp"
-LINE 1: select emp.name from emp e;
-               ^
-```
 
 ### サブクエリとCTE (`12_subqueries.sql`)
 
@@ -115,55 +79,6 @@ pgrs:
  1
  2
 (2 rows)
-```
-
-### トランザクション (`14_transactions.sql`)
-
-**#28** (不一致) `start transaction;`
-
-PostgreSQL:
-```
-START TRANSACTION
-```
-pgrs:
-```
-BEGIN
-```
-
-### 設定・EXPLAIN・その他 (`15_misc.sql`)
-
-**#6** (不一致) `show datestyle;`
-
-PostgreSQL:
-```
- DateStyle 
------------
- ISO, MDY
-(1 row)
-```
-pgrs:
-```
- datestyle 
------------
- ISO, MDY
-(1 row)
-```
-
-**#14** (不一致) `select length(gen_random_uuid());`
-
-PostgreSQL:
-```
-ERROR:  function length(uuid) does not exist
-LINE 1: select length(gen_random_uuid());
-               ^
-HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
-```
-pgrs:
-```
- length 
---------
-     36
-(1 row)
 ```
 
 ### 未実装の機能(参考) (`90_unimplemented.sql`)

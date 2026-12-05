@@ -57,6 +57,7 @@ impl Enc {
             DataType::Varchar(n) => (9, n.map(|n| n + 1).unwrap_or(0)),
             DataType::Char(n) => (10, n.map(|n| n + 1).unwrap_or(0)),
             DataType::Unknown => (11, 0),
+            DataType::Uuid => (12, 0),
         };
         self.u8(tag);
         self.u32(len);
@@ -159,6 +160,7 @@ impl<'a> Dec<'a> {
             8 => DataType::Text,
             9 => DataType::Varchar(n),
             10 => DataType::Char(n),
+            12 => DataType::Uuid,
             11 => DataType::Unknown,
             _ => return Err(corrupt()),
         })

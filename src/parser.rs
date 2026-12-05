@@ -215,11 +215,15 @@ impl Parser {
                 Ok(Statement::Truncate { tables })
             }
             "begin" | "start" => {
+                let start = kw == "start";
                 self.next();
-                self.eat_kw("transaction");
-                self.eat_kw("work");
+                if start {
+                    self.expect_kw("transaction")?;
+                } else {
+                    let _ = self.eat_kw("transaction") || self.eat_kw("work");
+                }
                 self.skip_to_end();
-                Ok(Statement::Begin)
+                Ok(if start { Statement::StartTransaction } else { Statement::Begin })
             }
             "commit" | "end" => {
                 self.next();

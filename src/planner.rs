@@ -147,7 +147,11 @@ impl<'a> Planner<'a> {
                 if let Some(t) = table {
                     // table exists at this level but not column?
                     if level.scope.cols.iter().any(|c| c.table.as_deref() == Some(t)) {
-                        return Err(PgError::new("42703", format!("column {t}.{name} does not exist")));
+                        let mut err = PgError::new("42703", format!("column {t}.{name} does not exist"));
+                        if let Some(h) = self.fuzzy_column_hint(table, name) {
+                            err = err.with_hint(h);
+                        }
+                        return Err(err);
                     }
                 }
                 continue;
@@ -183,6 +187,14 @@ impl<'a> Planner<'a> {
         let full = match table {
             Some(t) => {
                 if !self.levels.iter().any(|l| l.scope.cols.iter().any(|c| c.table.as_deref() == Some(t))) {
+                    // referenced by its real name although it has an alias?
+                    let aliased = self.levels.iter().rev().find_map(|l| {
+                        l.scope.cols.iter().find(|c| c.relname.as_deref() == Some(t) && c.table.as_deref() != Some(t)).and_then(|c| c.table.clone())
+                    });
+                    if let Some(alias) = aliased {
+                        return Err(PgError::new("42P01", format!("invalid reference to FROM-clause entry for table \"{t}\""))
+                            .with_hint(format!("Perhaps you meant to reference the table alias \"{alias}\".")));
+                    }
                     return Err(PgError::new(
                         "42P01",
                         format!("missing FROM-clause entry for table \"{t}\""),
@@ -192,7 +204,60 @@ impl<'a> Planner<'a> {
             }
             None => name.to_string(),
         };
-        Err(PgError::new("42703", format!("column \"{full}\" does not exist")))
+        let mut err = PgError::new("42703", format!("column \"{full}\" does not exist"));
+        if table.is_some() {
+            err.message = format!("column {full} does not exist");
+        }
+        if let Some(h) = self.fuzzy_column_hint(table, name) {
+            err = err.with_hint(h);
+        }
+        Err(err)
+    }
+
+    /// errorMissingColumn(): suggest columns within a small edit distance.
+    fn fuzzy_column_hint(&self, table: Option<&str>, name: &str) -> Option<String> {
+        const MAX_FUZZY_DISTANCE: usize = 3;
+        let mut best = MAX_FUZZY_DISTANCE + 1;
+        let mut found: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for level in self.levels.iter().rev() {
+            for c in &level.scope.cols {
+                let Some(alias) = &c.table else { continue };
+                if c.unqualified_only || !seen.insert((alias.clone(), c.name.clone())) {
+                    continue;
+                }
+                let penalty = match table {
+                    Some(t) if t != alias => levenshtein(t, alias),
+                    _ => 0,
+                };
+                if penalty > MAX_FUZZY_DISTANCE {
+                    continue;
+                }
+                let d = levenshtein(&c.name, name);
+                if d > name.chars().count() / 2 {
+                    continue;
+                }
+                let d = d + penalty;
+                if d < best {
+                    best = d;
+                    found = vec![(alias.clone(), c.name.clone())];
+                } else if d == best && !found.is_empty() {
+                    if found.len() >= 2 {
+                        found.clear();
+                        best = d.saturating_sub(1);
+                    } else {
+                        found.push((alias.clone(), c.name.clone()));
+                    }
+                }
+            }
+        }
+        match found.as_slice() {
+            [(t, c)] => Some(format!("Perhaps you meant to reference the column \"{t}.{c}\".")),
+            [(t1, c1), (t2, c2)] => Some(format!(
+                "Perhaps you meant to reference the column \"{t1}.{c1}\" or the column \"{t2}.{c2}\"."
+            )),
+            _ => None,
+        }
     }
 
     // ------------------------------------------------------------ expressions
@@ -694,7 +759,7 @@ impl<'a> Planner<'a> {
             }
             ("pg_typeof", 1) => (vec![types[0]], text),
             ("to_hex", 1) => (vec![DataType::Int8], text),
-            ("gen_random_uuid", 0) => (vec![], text),
+            ("gen_random_uuid", 0) => (vec![], DataType::Uuid),
             ("__default__", 0) => return Err(PgError::new("42601", "DEFAULT is not allowed in this context")),
             _ => return Err(bad()),
         };
@@ -1058,13 +1123,21 @@ impl<'a> Planner<'a> {
                 for frame in self.cte_frames.iter().rev() {
                     if let Some(info) = frame.get(name) {
                         let tname = alias.clone().unwrap_or_else(|| name.clone());
-                        let cols = info.cols.iter().map(|c| ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty)).collect();
+                        let cols = info
+                            .cols
+                            .iter()
+                            .map(|c| ColInfo { relname: Some(name.clone()), ..ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty) })
+                            .collect();
                         return Ok((Plan::CteScan { id: info.id, name: name.clone() }, Scope::new(cols)));
                     }
                 }
                 let def = self.table_def(name).map_err(|e| e.at_loc(*loc))?;
                 let tname = alias.clone().unwrap_or_else(|| name.clone());
-                let cols = def.columns.iter().map(|c| ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty)).collect();
+                let cols = def
+                    .columns
+                    .iter()
+                    .map(|c| ColInfo { relname: Some(name.clone()), ..ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty) })
+                    .collect();
                 Ok((Plan::SeqScan { oid: def.oid, name: if alias.is_some() { format!("{} {}", name, tname) } else { name.clone() }, with_tid: false }, Scope::new(cols)))
             }
             TableRef::Subquery { query, alias, column_aliases } => {
@@ -1926,4 +1999,19 @@ fn type_avg_width(ty: DataType) -> i64 {
         }
         _ => 32,
     }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let sub = prev[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = sub.min(prev[j] + 1).min(cur[j - 1] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }

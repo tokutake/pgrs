@@ -18,11 +18,13 @@ pub struct ColInfo {
     pub qualified_only: bool,
     /// Only visible to unqualified references.
     pub unqualified_only: bool,
+    /// Underlying relation name when `table` is an alias for a table/CTE.
+    pub relname: Option<String>,
 }
 
 impl ColInfo {
     pub fn new(table: Option<String>, name: impl Into<String>, ty: DataType) -> Self {
-        ColInfo { table, name: name.into(), ty, qualified_only: false, unqualified_only: false }
+        ColInfo { table, name: name.into(), ty, qualified_only: false, unqualified_only: false, relname: None }
     }
 }
 

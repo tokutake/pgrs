@@ -43,6 +43,8 @@ pub enum Statement {
     AlterTable { table: String, action: AlterAction },
     Truncate { tables: Vec<String> },
     Begin,
+    /// START TRANSACTION (same as BEGIN, different command tag)
+    StartTransaction,
     Commit,
     Rollback,
     Set { name: String, value: String },
@@ -453,6 +455,7 @@ pub fn cast_type_name(ty: DataType) -> &'static str {
         DataType::Numeric(_) => "numeric",
         DataType::Varchar(_) => "varchar",
         DataType::Char(_) => "bpchar",
+        DataType::Uuid => "uuid",
         DataType::Unknown => "unknown",
     }
 }

@@ -23,6 +23,7 @@ pub enum DataType {
     Text,
     Varchar(Option<u32>),
     Char(Option<u32>),
+    Uuid,
     Unknown,
 }
 
@@ -50,6 +51,7 @@ impl DataType {
             DataType::Text => 25,
             DataType::Varchar(_) => 1043,
             DataType::Char(_) => 1042,
+            DataType::Uuid => 2950,
             DataType::Unknown => 705,
         }
     }
@@ -79,6 +81,7 @@ impl DataType {
             DataType::Varchar(Some(n)) => format!("character varying({n})"),
             DataType::Char(None) => "bpchar".into(),
             DataType::Char(Some(n)) => format!("character({n})"),
+            DataType::Uuid => "uuid".into(),
             DataType::Unknown => "unknown".into(),
         }
     }
@@ -96,6 +99,7 @@ impl DataType {
             "varchar" | "character varying" => DataType::Varchar(len),
             "char" | "character" => DataType::Char(Some(len.unwrap_or(1))),
             "bpchar" => DataType::Char(len),
+            "uuid" => DataType::Uuid,
             other => {
                 return Err(PgError::new(
                     "42704",
@@ -302,6 +306,10 @@ impl Value {
                 }
             }
             DataType::Text => Ok(Value::Text(self.text_for_cast())),
+            DataType::Uuid => match self {
+                Value::Text(s) => parse_uuid(s).map(Value::Text).ok_or_else(|| invalid(self)),
+                _ => Err(cannot_cast(self, ty)),
+            },
             DataType::Varchar(len) => {
                 let s = self.text_for_cast();
                 if let Some(n) = len {
@@ -591,4 +599,17 @@ fn parse_int_text(s: &str) -> std::result::Result<i64, bool> {
     }
     let v = if neg { -v } else { v };
     i64::try_from(v).map_err(|_| true)
+}
+
+/// uuid_in(): accepts hex digits with optional hyphens/braces; returns the
+/// canonical lower-case 8-4-4-4-12 form.
+fn parse_uuid(s: &str) -> Option<String> {
+    let t = s.trim();
+    let t = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')).unwrap_or(t);
+    let hex: String = t.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let h = hex.to_ascii_lowercase();
+    Some(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
 }
