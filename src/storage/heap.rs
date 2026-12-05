@@ -1,0 +1,285 @@
+//! Heap storage with MVCC tuple headers (access/heap, storage/page in PostgreSQL).
+//!
+//! In memory a relation is a map from tuple id to tuple version. On disk it
+//! is written as a sequence of 8 KiB slotted pages, using a layout modelled on
+//! PostgreSQL's `PageHeaderData` + `ItemIdData` line pointers.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use super::codec::{Dec, Enc};
+use super::mvcc::{Cid, Xid};
+use crate::error::{PgError, Result};
+use crate::types::Value;
+
+pub const BLCKSZ: usize = 8192;
+const PAGE_HEADER: usize = 24;
+const ITEM_ID: usize = 4;
+pub const MAX_TUPLE: usize = BLCKSZ - PAGE_HEADER - ITEM_ID;
+
+pub type Tid = u64;
+
+#[derive(Debug, Clone)]
+pub struct Tuple {
+    pub xmin: Xid,
+    pub xmax: Xid,
+    pub cmin: Cid,
+    pub cmax: Cid,
+    pub values: Vec<Value>,
+}
+
+/// Index key with a total order (NULLs last), used by the in-memory B-tree.
+#[derive(Debug, Clone)]
+pub struct Key(pub Vec<Value>);
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for Key {}
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        for (a, b) in self.0.iter().zip(other.0.iter()) {
+            match a.sort_cmp(b) {
+                Ordering::Equal => continue,
+                o => return o,
+            }
+        }
+        self.0.len().cmp(&other.0.len())
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct BTreeIndex {
+    pub columns: Vec<usize>,
+    pub map: BTreeMap<Key, Vec<Tid>>,
+}
+
+impl BTreeIndex {
+    pub fn key_of(&self, values: &[Value]) -> Key {
+        Key(self.columns.iter().map(|&c| values[c].clone()).collect())
+    }
+    pub fn insert(&mut self, values: &[Value], tid: Tid) {
+        self.map.entry(self.key_of(values)).or_default().push(tid);
+    }
+    pub fn remove(&mut self, values: &[Value], tid: Tid) {
+        let k = self.key_of(values);
+        if let Some(v) = self.map.get_mut(&k) {
+            v.retain(|t| *t != tid);
+            if v.is_empty() {
+                self.map.remove(&k);
+            }
+        }
+    }
+    pub fn lookup(&self, key: &Key) -> &[Tid] {
+        self.map.get(key).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Heap {
+    pub tuples: BTreeMap<Tid, Tuple>,
+    pub next_tid: Tid,
+    /// Parallel to `TableDef::indexes`.
+    pub indexes: Vec<BTreeIndex>,
+}
+
+impl Heap {
+    pub fn insert_tuple(&mut self, tid: Tid, t: Tuple) {
+        for idx in &mut self.indexes {
+            idx.insert(&t.values, tid);
+        }
+        if tid >= self.next_tid {
+            self.next_tid = tid + 1;
+        }
+        self.tuples.insert(tid, t);
+    }
+
+    pub fn remove_tuple(&mut self, tid: Tid) -> Option<Tuple> {
+        let t = self.tuples.remove(&tid)?;
+        for idx in &mut self.indexes {
+            idx.remove(&t.values, tid);
+        }
+        Some(t)
+    }
+
+    pub fn alloc_tid(&mut self) -> Tid {
+        let t = self.next_tid;
+        self.next_tid += 1;
+        t
+    }
+
+    pub fn rebuild_index(&mut self, i: usize) {
+        let mut idx = BTreeIndex {
+            columns: self.indexes[i].columns.clone(),
+            map: BTreeMap::new(),
+        };
+        for (tid, t) in &self.tuples {
+            idx.insert(&t.values, *tid);
+        }
+        self.indexes[i] = idx;
+    }
+
+    pub fn add_index(&mut self, columns: Vec<usize>) {
+        self.indexes.push(BTreeIndex {
+            columns,
+            map: BTreeMap::new(),
+        });
+        let n = self.indexes.len() - 1;
+        self.rebuild_index(n);
+    }
+
+    /// Write all tuples to a heap file in slotted-page format.
+    /// Only the given tuples (already filtered for visibility) are written.
+    pub fn write_file<'a>(
+        path: &Path,
+        tuples: impl Iterator<Item = (Tid, &'a [Value])>,
+    ) -> Result<()> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut page = Page::new();
+        for (tid, values) in tuples {
+            let mut e = Enc::new();
+            e.u64(tid);
+            e.values(values);
+            if e.buf.len() > MAX_TUPLE {
+                return Err(PgError::new(
+                    "54000",
+                    format!("row is too big: size {}, maximum size {}", e.buf.len(), MAX_TUPLE),
+                ));
+            }
+            if !page.add(&e.buf) {
+                out.extend_from_slice(&page.data);
+                page = Page::new();
+                assert!(page.add(&e.buf));
+            }
+        }
+        if page.count() > 0 {
+            out.extend_from_slice(&page.data);
+        }
+        let tmp = path.with_extension("tmp");
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&out)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn read_file(path: &Path) -> Result<Vec<(Tid, Vec<Value>)>> {
+        let data = match fs::read(path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e.into()),
+        };
+        if data.len() % BLCKSZ != 0 {
+            return Err(PgError::new("XX001", format!("invalid heap file size: {}", path.display())));
+        }
+        let mut out = Vec::new();
+        for chunk in data.chunks(BLCKSZ) {
+            let page = Page { data: chunk.to_vec() };
+            for item in page.items()? {
+                let mut d = Dec::new(item);
+                let tid = d.u64()?;
+                out.push((tid, d.values()?));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A slotted page: header, line pointers growing up, tuples growing down.
+struct Page {
+    data: Vec<u8>,
+}
+
+impl Page {
+    fn new() -> Self {
+        let mut data = vec![0u8; BLCKSZ];
+        // pd_lower / pd_upper / pd_special at the same offsets as PostgreSQL
+        data[12..14].copy_from_slice(&(PAGE_HEADER as u16).to_le_bytes());
+        data[14..16].copy_from_slice(&(BLCKSZ as u16).to_le_bytes());
+        data[16..18].copy_from_slice(&(BLCKSZ as u16).to_le_bytes());
+        // pd_pagesize_version: page size | layout version 4
+        data[18..20].copy_from_slice(&((BLCKSZ as u16) | 4).to_le_bytes());
+        Page { data }
+    }
+    fn lower(&self) -> usize {
+        u16::from_le_bytes([self.data[12], self.data[13]]) as usize
+    }
+    fn upper(&self) -> usize {
+        let u = u16::from_le_bytes([self.data[14], self.data[15]]) as usize;
+        if u == 0 { BLCKSZ } else { u }
+    }
+    fn count(&self) -> usize {
+        (self.lower() - PAGE_HEADER) / ITEM_ID
+    }
+    fn add(&mut self, tuple: &[u8]) -> bool {
+        let lower = self.lower();
+        let upper = self.upper();
+        let len = tuple.len();
+        if lower + ITEM_ID + len > upper {
+            return false;
+        }
+        let off = upper - len;
+        self.data[off..upper].copy_from_slice(tuple);
+        // ItemIdData: lp_off(15) | lp_flags(2) | lp_len(15); we use 16/16 halves.
+        self.data[lower..lower + 2].copy_from_slice(&(off as u16).to_le_bytes());
+        self.data[lower + 2..lower + 4].copy_from_slice(&(len as u16).to_le_bytes());
+        let nl = (lower + ITEM_ID) as u16;
+        self.data[12..14].copy_from_slice(&nl.to_le_bytes());
+        // pd_upper can be 8192 which doesn't fit u16 in PG either; store 0 for 8192
+        let nu = off as u16;
+        self.data[14..16].copy_from_slice(&nu.to_le_bytes());
+        true
+    }
+    fn items(&self) -> Result<Vec<&[u8]>> {
+        let lower = self.lower();
+        if !(PAGE_HEADER..=BLCKSZ).contains(&lower) {
+            return Err(PgError::new("XX001", "invalid page header"));
+        }
+        let mut out = Vec::new();
+        let mut p = PAGE_HEADER;
+        while p < lower {
+            let off = u16::from_le_bytes([self.data[p], self.data[p + 1]]) as usize;
+            let len = u16::from_le_bytes([self.data[p + 2], self.data[p + 3]]) as usize;
+            if off + len > BLCKSZ {
+                return Err(PgError::new("XX001", "invalid line pointer"));
+            }
+            out.push(&self.data[off..off + len]);
+            p += ITEM_ID;
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_file_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("pgrs-heap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("16384");
+        let rows: Vec<(Tid, Vec<Value>)> = (0..2000)
+            .map(|i| (i, vec![Value::Int(i as i64), Value::Text(format!("row {i}"))]))
+            .collect();
+        Heap::write_file(&path, rows.iter().map(|(t, v)| (*t, v.as_slice()))).unwrap();
+        let size = fs::metadata(&path).unwrap().len() as usize;
+        assert_eq!(size % BLCKSZ, 0);
+        assert!(size > BLCKSZ);
+        let back = Heap::read_file(&path).unwrap();
+        assert_eq!(back, rows);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

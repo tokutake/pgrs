@@ -1,0 +1,1148 @@
+//! Sessions and statement execution (tcop/postgres.c, commands/*, executor
+//! entry points for DML).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::ast::*;
+use crate::deparse::{expr_to_sql, quote_ident};
+use crate::error::{PgError, Result, RETRY_CODE, WAIT_CODE};
+use crate::executor::{Env, Executor};
+use crate::parser::{parse_sql, Parser};
+use crate::plan::{BExpr, ColInfo, Plan, Row, Scope};
+use crate::planner::Planner;
+use crate::storage::catalog::{Column, TableDef};
+use crate::storage::mvcc::TxStatus;
+use crate::storage::{Rewrite, Storage, Transaction};
+use crate::types::{DataType, Value};
+
+#[derive(Debug, Clone)]
+pub struct QueryResult {
+    /// Some(..) for statements that return rows.
+    pub columns: Option<Vec<(String, DataType)>>,
+    pub rows: Vec<Row>,
+    pub tag: String,
+}
+
+impl QueryResult {
+    fn command(tag: impl Into<String>) -> Self {
+        QueryResult { columns: None, rows: vec![], tag: tag.into() }
+    }
+}
+
+pub struct Engine {
+    storage: Mutex<Storage>,
+}
+
+impl Engine {
+    pub fn in_memory() -> Arc<Engine> {
+        Arc::new(Engine { storage: Mutex::new(Storage::in_memory()) })
+    }
+
+    pub fn open(dir: &std::path::Path) -> Result<Arc<Engine>> {
+        Ok(Arc::new(Engine { storage: Mutex::new(Storage::open(dir)?) }))
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Storage> {
+        self.storage.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Write a checkpoint (used at shutdown).
+    pub fn checkpoint(&self) -> Result<()> {
+        self.lock().checkpoint()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TxState {
+    Idle,
+    InBlock,
+    Failed,
+}
+
+pub struct Session {
+    engine: Arc<Engine>,
+    tx: Option<Transaction>,
+    in_block: bool,
+    failed: bool,
+    settings: BTreeMap<String, String>,
+    /// NOTICE/WARNING messages produced by the last statement.
+    pub notices: Vec<(String, String)>,
+    /// Last value returned by nextval() per sequence in this session.
+    currvals: std::collections::HashMap<String, i64>,
+}
+
+/// Describe result: parameter types and output columns.
+pub type Description = (Vec<DataType>, Option<Vec<(String, DataType)>>);
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.engine.lock().abort(tx);
+        }
+    }
+}
+
+fn default_settings() -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for (k, v) in [
+        ("server_version", "16.0"),
+        ("server_version_num", "160000"),
+        ("server_encoding", "UTF8"),
+        ("client_encoding", "UTF8"),
+        ("datestyle", "ISO, MDY"),
+        ("timezone", "UTC"),
+        ("standard_conforming_strings", "on"),
+        ("integer_datetimes", "on"),
+        ("transaction_isolation", "read committed"),
+        ("default_transaction_isolation", "read committed"),
+        ("search_path", "\"$user\", public"),
+        ("application_name", ""),
+        ("extra_float_digits", "1"),
+        ("max_identifier_length", "63"),
+        ("is_superuser", "on"),
+        ("lc_collate", "C"),
+        ("statement_timeout", "0"),
+    ] {
+        m.insert(k.to_string(), v.to_string());
+    }
+    m
+}
+
+impl Session {
+    pub fn new(engine: Arc<Engine>) -> Session {
+        Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default() }
+    }
+
+    pub fn tx_state(&self) -> TxState {
+        if self.failed {
+            TxState::Failed
+        } else if self.in_block {
+            TxState::InBlock
+        } else {
+            TxState::Idle
+        }
+    }
+
+    pub fn setting(&self, name: &str) -> Option<&str> {
+        self.settings.get(&name.to_lowercase()).map(|s| s.as_str())
+    }
+
+    pub fn set_setting(&mut self, name: &str, value: &str) {
+        self.settings.insert(name.to_lowercase(), value.to_string());
+    }
+
+    /// Execute a simple-query string. Stops at the first error.
+    pub fn execute(&mut self, sql: &str) -> Vec<Result<QueryResult>> {
+        let stmts = match parse_sql(sql) {
+            Ok(s) => s,
+            Err(e) => {
+                if self.in_block {
+                    self.failed = true;
+                }
+                return vec![Err(e)];
+            }
+        };
+        // Several statements in one query string run in one implicit transaction.
+        let implicit = !self.in_block
+            && stmts.len() > 1
+            && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::Commit | Statement::Rollback));
+        if implicit {
+            let tx = self.engine.lock().begin();
+            self.tx = Some(tx);
+            self.in_block = true;
+        }
+        let mut out = Vec::new();
+        let mut ok = true;
+        for s in &stmts {
+            let r = self.run_statement(s, &[]);
+            let err = r.is_err();
+            out.push(r);
+            if err {
+                ok = false;
+                break;
+            }
+        }
+        if implicit {
+            self.in_block = false;
+            self.failed = false;
+            if let Some(tx) = self.tx.take() {
+                let mut st = self.engine.lock();
+                if ok {
+                    if let Err(e) = st.commit(tx) {
+                        out.push(Err(e));
+                    }
+                } else {
+                    st.abort(tx);
+                }
+            }
+        }
+        out
+    }
+
+    /// Execute one parsed statement with parameters.
+    pub fn run_statement(&mut self, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
+        self.notices.clear();
+        match stmt {
+            Statement::Begin => {
+                if self.in_block {
+                    self.notices.push(("WARNING".into(), "there is already a transaction in progress".into()));
+                } else {
+                    self.tx = Some(self.engine.lock().begin());
+                    self.in_block = true;
+                }
+                return Ok(QueryResult::command("BEGIN"));
+            }
+            Statement::Commit | Statement::Rollback => {
+                let is_commit = matches!(stmt, Statement::Commit);
+                if !self.in_block {
+                    self.notices.push(("WARNING".into(), "there is no transaction in progress".into()));
+                    return Ok(QueryResult::command(if is_commit { "COMMIT" } else { "ROLLBACK" }));
+                }
+                let failed = self.failed;
+                self.in_block = false;
+                self.failed = false;
+                let tx = self.tx.take().unwrap();
+                let mut st = self.engine.lock();
+                if is_commit && !failed {
+                    st.commit(tx)?;
+                    return Ok(QueryResult::command("COMMIT"));
+                }
+                st.abort(tx);
+                return Ok(QueryResult::command("ROLLBACK"));
+            }
+            _ => {}
+        }
+        if self.failed {
+            return Err(PgError::new(
+                "25P02",
+                "current transaction is aborted, commands ignored until end of transaction block",
+            ));
+        }
+        match stmt {
+            Statement::Empty => return Ok(QueryResult::command("")),
+            Statement::Set { name, value } => {
+                let v = value.trim_matches('\'').to_string();
+                let name = name.to_lowercase();
+                if name == "transaction_isolation" || name == "default_transaction_isolation" {
+                    let lv = v.to_lowercase();
+                    if lv != "read committed" && lv != "readcommitted" {
+                        self.notices.push(("NOTICE".into(), format!("isolation level \"{v}\" is not supported yet; using read committed")));
+                    }
+                    return Ok(QueryResult::command("SET"));
+                }
+                self.settings.insert(name, if v.eq_ignore_ascii_case("default") { String::new() } else { v });
+                return Ok(QueryResult::command("SET"));
+            }
+            Statement::Show { name } => {
+                let key = name.to_lowercase();
+                if key == "all" {
+                    let rows = self.settings.iter().map(|(k, v)| vec![Value::Text(k.clone()), Value::Text(v.clone())]).collect();
+                    return Ok(QueryResult {
+                        columns: Some(vec![("name".into(), DataType::Text), ("setting".into(), DataType::Text)]),
+                        rows,
+                        tag: "SHOW".into(),
+                    });
+                }
+                let v = self
+                    .settings
+                    .get(&key)
+                    .ok_or_else(|| PgError::new("42704", format!("unrecognized configuration parameter \"{name}\"")))?;
+                return Ok(QueryResult {
+                    columns: Some(vec![(key.clone(), DataType::Text)]),
+                    rows: vec![vec![Value::Text(v.clone())]],
+                    tag: "SHOW".into(),
+                });
+            }
+            _ => {}
+        }
+
+        let autocommit = !self.in_block;
+        if autocommit {
+            self.tx = Some(self.engine.lock().begin());
+        }
+        let mut tx = self.tx.take().unwrap();
+        tx.currvals = std::mem::take(&mut self.currvals);
+        let r = self.exec_with_retry(&mut tx, stmt, params);
+        self.currvals = std::mem::take(&mut tx.currvals);
+        let mut st = self.engine.lock();
+        if autocommit {
+            match r {
+                Ok(res) => {
+                    st.commit(tx)?;
+                    Ok(res)
+                }
+                Err(e) => {
+                    st.abort(tx);
+                    Err(e)
+                }
+            }
+        } else {
+            if r.is_err() {
+                self.failed = true;
+            }
+            self.tx = Some(tx);
+            r
+        }
+    }
+
+    fn exec_with_retry(&mut self, tx: &mut Transaction, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
+        let start = Instant::now();
+        loop {
+            let mut st = self.engine.lock();
+            st.start_statement(tx);
+            let mut notices = Vec::new();
+            let r = exec_statement(&mut st, tx, stmt, params, &mut notices);
+            match r {
+                Err(e) if e.code == WAIT_CODE => {
+                    st.undo_statement(tx);
+                    let other: u64 = e.message.parse().unwrap_or(0);
+                    st.set_waiting(tx.xid, other)?;
+                    drop(st);
+                    // Wait (outside the lock) until the other transaction ends.
+                    let mut sleep = Duration::from_micros(200);
+                    loop {
+                        std::thread::sleep(sleep);
+                        sleep = (sleep * 2).min(Duration::from_millis(10));
+                        let st = self.engine.lock();
+                        if st.xact_status(other) != TxStatus::InProgress {
+                            break;
+                        }
+                        if start.elapsed() > Duration::from_secs(60) {
+                            drop(st);
+                            self.engine.lock().clear_waiting(tx.xid);
+                            return Err(PgError::new("55P03", "lock timeout: waited too long for a concurrent transaction"));
+                        }
+                    }
+                    self.engine.lock().clear_waiting(tx.xid);
+                    continue;
+                }
+                Err(e) if e.code == RETRY_CODE => {
+                    st.undo_statement(tx);
+                    continue;
+                }
+                r => {
+                    st.command_counter_increment(tx);
+                    self.notices.extend(notices);
+                    return r;
+                }
+            }
+        }
+    }
+
+    /// Plan a statement without executing it (extended protocol Describe).
+    pub fn describe(&mut self, stmt: &Statement) -> Result<Description> {
+        let st = self.engine.lock();
+        describe_statement(&st, stmt)
+    }
+
+    pub fn parse(sql: &str) -> Result<Statement> {
+        let mut v = parse_sql(sql)?;
+        match v.len() {
+            0 => Ok(Statement::Empty),
+            1 => Ok(v.remove(0)),
+            _ => Err(PgError::new("42601", "cannot insert multiple commands into a prepared statement")),
+        }
+    }
+}
+
+fn describe_statement(st: &Storage, stmt: &Statement) -> Result<Description> {
+    let mut p = Planner::new(st);
+    match stmt {
+        Statement::Select(q) => {
+            let pq = p.plan_query(q)?;
+            Ok((p.param_types.clone(), Some(pq.cols.iter().map(|c| (c.name.clone(), c.ty)).collect())))
+        }
+        Statement::Insert(Insert { table, returning, .. })
+        | Statement::Update(Update { table, returning, .. })
+        | Statement::Delete(Delete { table, returning, .. }) => {
+            let def = p.table_def(table)?.clone();
+            let cols = if returning.is_empty() {
+                None
+            } else {
+                let scope = table_scope(&def, table);
+                p.push_scope(scope);
+                let r = bind_returning(&mut p, returning);
+                p.pop_scope();
+                let (_, cols) = r?;
+                Some(cols)
+            };
+            Ok((vec![], cols))
+        }
+        Statement::Show { name } => Ok((vec![], Some(vec![(name.to_lowercase(), DataType::Text)]))),
+        Statement::Explain(_) => Ok((vec![], Some(vec![("QUERY PLAN".into(), DataType::Text)]))),
+        _ => Ok((vec![], None)),
+    }
+}
+
+fn table_scope(def: &TableDef, alias: &str) -> Scope {
+    Scope::new(def.columns.iter().map(|c| ColInfo::new(Some(alias.to_string()), c.name.clone(), c.ty)).collect())
+}
+
+fn bind_returning(p: &mut Planner, items: &[SelectItem]) -> Result<(Vec<BExpr>, Vec<(String, DataType)>)> {
+    let mut exprs = Vec::new();
+    let mut cols = Vec::new();
+    for it in items {
+        match it {
+            SelectItem::Wildcard | SelectItem::QualifiedWildcard(_) => {
+                // all table columns (scope is the table)
+                let names: Vec<(String, Option<String>)> = Vec::new();
+                let _ = names;
+                return Err(PgError::internal("wildcard must be expanded before binding"));
+            }
+            SelectItem::Expr { expr, alias } => {
+                let (b, t) = p.bind_expr(expr)?;
+                exprs.push(b);
+                cols.push((alias.clone().unwrap_or_else(|| expr.default_name()), if t == DataType::Unknown { DataType::Text } else { t }));
+            }
+        }
+    }
+    Ok((exprs, cols))
+}
+
+/// Expand `*` in RETURNING lists into explicit columns.
+fn expand_returning(items: &[SelectItem], def: &TableDef, alias: &str) -> Vec<SelectItem> {
+    let mut out = Vec::new();
+    for it in items {
+        match it {
+            SelectItem::Wildcard => {
+                for c in &def.columns {
+                    out.push(SelectItem::Expr { expr: Expr::Column { table: Some(alias.to_string()), name: c.name.clone() }, alias: Some(c.name.clone()) });
+                }
+            }
+            SelectItem::QualifiedWildcard(t) if t == alias => {
+                for c in &def.columns {
+                    out.push(SelectItem::Expr { expr: Expr::Column { table: Some(alias.to_string()), name: c.name.clone() }, alias: Some(c.name.clone()) });
+                }
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    out
+}
+
+fn notice(n: &mut Vec<(String, String)>, msg: String) {
+    n.push(("NOTICE".into(), msg));
+}
+
+/// Execute one statement inside a transaction while holding the storage lock.
+fn exec_statement(
+    st: &mut Storage,
+    tx: &mut Transaction,
+    stmt: &Statement,
+    params: &[Value],
+    notices: &mut Vec<(String, String)>,
+) -> Result<QueryResult> {
+    match stmt {
+        Statement::Select(q) => {
+            let pq = {
+                let mut p = Planner::new(st);
+                p.param_types = vec![DataType::Unknown; params.len()];
+                p.plan_query(q)?
+            };
+            let mut ex = Executor::new(st, tx, params);
+            let rows = ex.exec(&pq.plan, None)?;
+            let n = rows.len();
+            Ok(QueryResult { columns: Some(pq.cols.iter().map(|c| (c.name.clone(), c.ty)).collect()), rows, tag: format!("SELECT {n}") })
+        }
+        Statement::Insert(ins) => exec_insert(st, tx, ins, params),
+        Statement::Update(up) => exec_update(st, tx, up, params),
+        Statement::Delete(del) => exec_delete(st, tx, del, params),
+        Statement::CreateTable(ct) => exec_create_table(st, tx, ct, params, notices),
+        Statement::DropTable { names, if_exists } => {
+            for n in names {
+                match st.table_oid(n) {
+                    Some(oid) => st.drop_table(tx, oid)?,
+                    None if *if_exists => notice(notices, format!("table \"{n}\" does not exist, skipping")),
+                    None => return Err(PgError::new("42P01", format!("table \"{n}\" does not exist"))),
+                }
+            }
+            Ok(QueryResult::command("DROP TABLE"))
+        }
+        Statement::CreateIndex(ci) => exec_create_index(st, tx, ci, notices),
+        Statement::DropIndex { names, if_exists } => {
+            for n in names {
+                let found = st
+                    .table_names()
+                    .into_iter()
+                    .filter_map(|t| st.table(&t).cloned())
+                    .find(|d| d.indexes.iter().any(|i| &i.name == n));
+                match found {
+                    Some(mut def) => {
+                        let idx = def.indexes.iter().position(|i| &i.name == n).unwrap();
+                        if def.indexes[idx].constraint {
+                            return Err(PgError::new(
+                                "2BP01",
+                                format!("cannot drop index {n} because constraint {n} on table {} requires it", def.name),
+                            )
+                            .with_hint(format!("You can drop constraint {n} on table {} instead.", def.name)));
+                        }
+                        def.indexes.remove(idx);
+                        st.alter_table(tx, def, Rewrite::None)?;
+                    }
+                    None if *if_exists => notice(notices, format!("index \"{n}\" does not exist, skipping")),
+                    None => return Err(PgError::new("42704", format!("index \"{n}\" does not exist"))),
+                }
+            }
+            Ok(QueryResult::command("DROP INDEX"))
+        }
+        Statement::AlterTable { table, action } => exec_alter(st, tx, table, action, params, notices),
+        Statement::Truncate { tables } => {
+            let mut oids = Vec::new();
+            for t in tables {
+                oids.push(st.table_oid(t).ok_or_else(|| PgError::new("42P01", format!("relation \"{t}\" does not exist")))?);
+            }
+            for oid in oids {
+                st.truncate(tx, oid)?;
+            }
+            Ok(QueryResult::command("TRUNCATE TABLE"))
+        }
+        Statement::Explain(inner) => {
+            let mut p = Planner::new(st);
+            p.param_types = vec![DataType::Unknown; params.len()];
+            let plan = match inner.as_ref() {
+                Statement::Select(q) => p.plan_query(q)?.plan,
+                Statement::Update(u) => {
+                    let (plan, _) = p.plan_modify_scan(&u.table, u.alias.as_deref(), u.selection.as_ref())?;
+                    Plan::Project { input: Box::new(plan), exprs: vec![] }
+                }
+                Statement::Delete(d) => {
+                    let (plan, _) = p.plan_modify_scan(&d.table, d.alias.as_deref(), d.selection.as_ref())?;
+                    plan
+                }
+                _ => return Err(PgError::new("0A000", "EXPLAIN is only supported for SELECT, UPDATE and DELETE")),
+            };
+            let mut lines = Vec::new();
+            match inner.as_ref() {
+                Statement::Update(u) => {
+                    lines.push(format!("Update on {}", u.table));
+                    let mut sub = Vec::new();
+                    plan.explain(&mut sub, 1);
+                    lines.extend(sub);
+                }
+                Statement::Delete(d) => {
+                    lines.push(format!("Delete on {}", d.table));
+                    let mut sub = Vec::new();
+                    plan.explain(&mut sub, 1);
+                    lines.extend(sub);
+                }
+                _ => plan.explain(&mut lines, 0),
+            }
+            Ok(QueryResult {
+                columns: Some(vec![("QUERY PLAN".into(), DataType::Text)]),
+                rows: lines.into_iter().map(|l| vec![Value::Text(l)]).collect(),
+                tag: "EXPLAIN".into(),
+            })
+        }
+        Statement::Begin | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
+            Err(PgError::internal("unexpected utility statement"))
+        }
+    }
+}
+
+/// Assignment coercion of a value to a column type (INSERT/UPDATE).
+fn assignment_check(col: &Column, src: DataType) -> Result<()> {
+    let ok = src == DataType::Unknown
+        || src == col.ty
+        || (src.is_numeric() && col.ty.is_numeric())
+        || col.ty.is_string()
+        || (src.is_string() && col.ty.is_string());
+    if ok {
+        Ok(())
+    } else {
+        Err(PgError::new(
+            "42804",
+            format!("column \"{}\" is of type {} but expression is of type {}", col.name, col.ty.name(), src.name()),
+        )
+        .with_hint("You will need to rewrite or cast the expression."))
+    }
+}
+
+fn parse_default(sql: &str) -> Result<Expr> {
+    let tokens = crate::lexer::Lexer::tokenize(sql)?;
+    let mut p = Parser::from_tokens(tokens);
+    p.parse_expr()
+}
+
+fn bind_default(p: &mut Planner, col: &Column) -> Result<Option<BExpr>> {
+    match &col.default {
+        None => Ok(None),
+        Some(sql) => {
+            let e = parse_default(sql)?;
+            p.push_scope(Scope::default());
+            let r = p.bind_expr(&e);
+            p.pop_scope();
+            let (b, _) = r?;
+            Ok(Some(BExpr::Func { name: "__assign__".into(), args: vec![b], ty: col.ty }))
+        }
+    }
+}
+
+fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[Value]) -> Result<QueryResult> {
+    let def = st
+        .table(&ins.table)
+        .cloned()
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", ins.table)))?;
+    // target columns
+    let targets: Vec<usize> = match &ins.columns {
+        Some(cols) => {
+            let mut v = Vec::new();
+            for c in cols {
+                let i = def.column_index(c).ok_or_else(|| {
+                    PgError::new("42703", format!("column \"{c}\" of relation \"{}\" does not exist", def.name))
+                })?;
+                if v.contains(&i) {
+                    return Err(PgError::new("42701", format!("column \"{c}\" specified more than once")));
+                }
+                v.push(i);
+            }
+            v
+        }
+        None => (0..def.columns.len()).collect(),
+    };
+    let returning = expand_returning(&ins.returning, &def, &ins.table);
+
+    // Bind everything first (planner borrows storage immutably).
+    enum Src {
+        Rows(Vec<Vec<Option<BExpr>>>),
+        Query(Plan, Vec<DataType>),
+        Defaults,
+    }
+    let (src, defaults, ret_exprs, ret_cols) = {
+        let mut p = Planner::new(st);
+        p.param_types = vec![DataType::Unknown; params.len()];
+        let mut defaults = Vec::new();
+        for c in &def.columns {
+            defaults.push(bind_default(&mut p, c)?);
+        }
+        let src = match &ins.source {
+            InsertSource::DefaultValues => Src::Defaults,
+            InsertSource::Values(rows) => {
+                let mut out = Vec::new();
+                p.push_scope(Scope::default());
+                let r = (|| {
+                    for row in rows {
+                        if row.len() > targets.len() {
+                            return Err(PgError::new("42601", "INSERT has more expressions than target columns"));
+                        }
+                        if row.len() < targets.len() && ins.columns.is_some() {
+                            return Err(PgError::new("42601", "INSERT has more target columns than expressions"));
+                        }
+                        let mut br = Vec::new();
+                        for (k, e) in row.iter().enumerate() {
+                            if matches!(e, Expr::Function { name, .. } if name == "__default__") {
+                                br.push(None);
+                                continue;
+                            }
+                            let col = &def.columns[targets[k]];
+                            let (b, t) = p.bind_expr(e)?;
+                            assignment_check(col, t)?;
+                            br.push(Some(b));
+                        }
+                        out.push(br);
+                    }
+                    Ok(())
+                })();
+                p.pop_scope();
+                r?;
+                Src::Rows(out)
+            }
+            InsertSource::Query(q) => {
+                let pq = p.plan_query(q)?;
+                if pq.cols.len() > targets.len() {
+                    return Err(PgError::new("42601", "INSERT has more expressions than target columns"));
+                }
+                for (k, c) in pq.cols.iter().enumerate() {
+                    assignment_check(&def.columns[targets[k]], c.ty)?;
+                }
+                Src::Query(pq.plan, pq.cols.iter().map(|c| c.ty).collect())
+            }
+        };
+        let (re, rc) = if returning.is_empty() {
+            (vec![], vec![])
+        } else {
+            p.push_scope(table_scope(&def, &ins.table));
+            let r = bind_returning(&mut p, &returning);
+            p.pop_scope();
+            r?
+        };
+        (src, defaults, re, rc)
+    };
+
+    let mut ex = Executor::new(st, tx, params);
+    // Produce the provided values for each row (None = use default).
+    let provided: Vec<Vec<Option<Value>>> = match src {
+        Src::Defaults => vec![vec![]],
+        Src::Rows(rows) => {
+            let mut out = Vec::new();
+            for r in rows {
+                let env = Env { row: &[], parent: None };
+                let mut vals = Vec::new();
+                for e in r {
+                    vals.push(match e {
+                        Some(e) => Some(ex.eval(&e, &env)?),
+                        None => None,
+                    });
+                }
+                out.push(vals);
+            }
+            out
+        }
+        Src::Query(plan, _) => ex.exec(&plan, None)?.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
+    };
+    let mut count = 0;
+    let mut ret_rows = Vec::new();
+    for vals in provided {
+        let mut row = vec![None; def.columns.len()];
+        for (k, v) in vals.into_iter().enumerate() {
+            row[targets[k]] = v.map(Some).unwrap_or(None);
+        }
+        let mut full = Vec::with_capacity(def.columns.len());
+        for (i, c) in def.columns.iter().enumerate() {
+            let v = match row[i].take() {
+                Some(v) => v.assign(c.ty)?,
+                None => match &defaults[i] {
+                    Some(d) => {
+                        let env = Env { row: &[], parent: None };
+                        ex.eval(d, &env)?
+                    }
+                    None => Value::Null,
+                },
+            };
+            full.push(v);
+        }
+        match ex.st.insert(ex.tx, def.oid, full.clone()) {
+            Ok(_) => {}
+            Err(e) if e.code == "23505" && ins.on_conflict_do_nothing => continue,
+            Err(e) => return Err(e),
+        }
+        count += 1;
+        if !ret_exprs.is_empty() {
+            let env = Env { row: &full, parent: None };
+            let mut r = Vec::new();
+            for e in &ret_exprs {
+                r.push(ex.eval(e, &env)?);
+            }
+            ret_rows.push(r);
+        }
+    }
+    Ok(QueryResult {
+        columns: if returning.is_empty() { None } else { Some(ret_cols) },
+        rows: ret_rows,
+        tag: format!("INSERT 0 {count}"),
+    })
+}
+
+fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Value]) -> Result<QueryResult> {
+    let def = st
+        .table(&up.table)
+        .cloned()
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", up.table)))?;
+    let alias = up.alias.clone().unwrap_or_else(|| up.table.clone());
+    let returning = expand_returning(&up.returning, &def, &alias);
+    let (plan, assigns, ret_exprs, ret_cols) = {
+        let mut p = Planner::new(st);
+        p.param_types = vec![DataType::Unknown; params.len()];
+        let (plan, scope) = p.plan_modify_scan(&up.table, up.alias.as_deref(), up.selection.as_ref())?;
+        p.push_scope(scope);
+        let r = (|| {
+            let mut assigns = Vec::new();
+            for (col, e) in &up.assignments {
+                let i = def.column_index(col).ok_or_else(|| {
+                    PgError::new("42703", format!("column \"{col}\" of relation \"{}\" does not exist", def.name))
+                })?;
+                if assigns.iter().any(|(j, _)| *j == i) {
+                    return Err(PgError::new("42601", format!("multiple assignments to same column \"{col}\"")));
+                }
+                let b = if matches!(e, Expr::Function { name, .. } if name == "__default__") {
+                    match bind_default(&mut p, &def.columns[i])? {
+                        Some(b) => b,
+                        None => BExpr::Const(Value::Null),
+                    }
+                } else {
+                    let (b, t) = p.bind_expr(e)?;
+                    assignment_check(&def.columns[i], t)?;
+                    b
+                };
+                assigns.push((i, b));
+            }
+            let (re, rc) = if returning.is_empty() { (vec![], vec![]) } else { bind_returning(&mut p, &returning)? };
+            Ok::<_, PgError>((assigns, re, rc))
+        })();
+        p.pop_scope();
+        let (a, re, rc) = r?;
+        (plan, a, re, rc)
+    };
+    let mut ex = Executor::new(st, tx, params);
+    let rows = ex.exec(&plan, None)?;
+    let ncols = def.columns.len();
+    let mut count = 0;
+    let mut ret_rows = Vec::new();
+    for row in rows {
+        let tid = row[ncols].as_i64().unwrap() as u64;
+        let mut newv: Row = row[..ncols].to_vec();
+        {
+            let env = Env { row: &row, parent: None };
+            for (i, e) in &assigns {
+                newv[*i] = ex.eval(e, &env)?.assign(def.columns[*i].ty)?;
+            }
+        }
+        ex.st.update(ex.tx, def.oid, tid, newv.clone())?;
+        count += 1;
+        if !ret_exprs.is_empty() {
+            let env = Env { row: &newv, parent: None };
+            let mut r = Vec::new();
+            for e in &ret_exprs {
+                r.push(ex.eval(e, &env)?);
+            }
+            ret_rows.push(r);
+        }
+    }
+    Ok(QueryResult { columns: if returning.is_empty() { None } else { Some(ret_cols) }, rows: ret_rows, tag: format!("UPDATE {count}") })
+}
+
+fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[Value]) -> Result<QueryResult> {
+    let def = st
+        .table(&del.table)
+        .cloned()
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", del.table)))?;
+    let alias = del.alias.clone().unwrap_or_else(|| del.table.clone());
+    let returning = expand_returning(&del.returning, &def, &alias);
+    let (plan, ret_exprs, ret_cols) = {
+        let mut p = Planner::new(st);
+        p.param_types = vec![DataType::Unknown; params.len()];
+        let (plan, scope) = p.plan_modify_scan(&del.table, del.alias.as_deref(), del.selection.as_ref())?;
+        p.push_scope(scope);
+        let r = if returning.is_empty() { Ok((vec![], vec![])) } else { bind_returning(&mut p, &returning) };
+        p.pop_scope();
+        let (re, rc) = r?;
+        (plan, re, rc)
+    };
+    let mut ex = Executor::new(st, tx, params);
+    let rows = ex.exec(&plan, None)?;
+    let ncols = def.columns.len();
+    let mut ret_rows = Vec::new();
+    for row in &rows {
+        let tid = row[ncols].as_i64().unwrap() as u64;
+        ex.st.delete(ex.tx, def.oid, tid)?;
+        if !ret_exprs.is_empty() {
+            let env = Env { row, parent: None };
+            let mut r = Vec::new();
+            for e in &ret_exprs {
+                r.push(ex.eval(e, &env)?);
+            }
+            ret_rows.push(r);
+        }
+    }
+    Ok(QueryResult { columns: if returning.is_empty() { None } else { Some(ret_cols) }, rows: ret_rows, tag: format!("DELETE {}", rows.len()) })
+}
+
+fn validate_default(st: &Storage, e: &Expr, ty: DataType) -> Result<String> {
+    fn has_sub(e: &Expr) -> bool {
+        matches!(e, Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }) || {
+            let s = format!("{e:?}");
+            s.contains("ScalarSubquery") || s.contains("Exists {") || s.contains("InSubquery")
+        }
+    }
+    if has_sub(e) {
+        return Err(PgError::new("0A000", "cannot use subquery in DEFAULT expression"));
+    }
+    let mut p = Planner::new(st);
+    p.push_scope(Scope::default());
+    let r = p.bind_expr(e);
+    p.pop_scope();
+    let (_, t) = r.map_err(|err| {
+        if err.code == "42703" {
+            PgError::new("0A000", "cannot use column reference in DEFAULT expression")
+        } else {
+            err
+        }
+    })?;
+    if t != DataType::Unknown && !(t == ty || (t.is_numeric() && ty.is_numeric()) || ty.is_string() || (t.is_string() && ty.is_string())) {
+        return Err(PgError::new(
+            "42804",
+            format!("column is of type {} but default expression is of type {}", ty.name(), t.name()),
+        ));
+    }
+    Ok(expr_to_sql(e))
+}
+
+fn unique_index_name(st: &Storage, base: &str) -> String {
+    if !st.index_name_taken(base) {
+        return base.to_string();
+    }
+    let mut i = 1;
+    loop {
+        let n = format!("{base}{i}");
+        if !st.index_name_taken(&n) {
+            return n;
+        }
+        i += 1;
+    }
+}
+
+fn exec_create_table(
+    st: &mut Storage,
+    tx: &mut Transaction,
+    ct: &CreateTable,
+    params: &[Value],
+    notices: &mut Vec<(String, String)>,
+) -> Result<QueryResult> {
+    if st.table(&ct.name).is_some() {
+        if ct.if_not_exists {
+            notice(notices, format!("relation \"{}\" already exists, skipping", ct.name));
+            return Ok(QueryResult::command("CREATE TABLE"));
+        }
+        return Err(PgError::new("42P07", format!("relation \"{}\" already exists", ct.name)));
+    }
+    if let Some(q) = &ct.as_query {
+        let pq = {
+            let mut p = Planner::new(st);
+            p.plan_query(q)?
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut columns = Vec::new();
+        for c in &pq.cols {
+            if !seen.insert(c.name.clone()) {
+                return Err(PgError::new("42701", format!("column \"{}\" specified more than once", c.name)));
+            }
+            columns.push(Column { name: c.name.clone(), ty: if c.ty == DataType::Unknown { DataType::Text } else { c.ty }, not_null: false, default: None });
+        }
+        let def = TableDef { oid: st.alloc_oid(), name: ct.name.clone(), columns, indexes: vec![] };
+        let oid = def.oid;
+        st.create_table(tx, def)?;
+        let rows = {
+            let mut ex = Executor::new(st, tx, params);
+            ex.exec(&pq.plan, None)?
+        };
+        let n = rows.len();
+        for r in rows {
+            st.insert(tx, oid, r)?;
+        }
+        return Ok(QueryResult::command(format!("SELECT {n}")));
+    }
+
+    let mut columns = Vec::new();
+    let mut pk: Option<Vec<usize>> = None;
+    let mut uniques: Vec<Vec<usize>> = Vec::new();
+    let mut seqs = Vec::new();
+    for (i, cd) in ct.columns.iter().enumerate() {
+        if ct.columns[..i].iter().any(|c| c.name == cd.name) {
+            return Err(PgError::new("42701", format!("column \"{}\" specified more than once", cd.name)));
+        }
+        let default = if cd.serial {
+            let seq = format!("{}_{}_seq", ct.name, cd.name);
+            seqs.push(seq.clone());
+            Some(format!("nextval('{seq}')"))
+        } else {
+            match &cd.default {
+                Some(e) => Some(validate_default(st, e, cd.ty)?),
+                None => None,
+            }
+        };
+        columns.push(Column { name: cd.name.clone(), ty: cd.ty, not_null: cd.not_null, default });
+        if cd.primary_key {
+            if pk.is_some() {
+                return Err(PgError::new("42P16", format!("multiple primary keys for table \"{}\" are not allowed", ct.name)));
+            }
+            pk = Some(vec![i]);
+        }
+        if cd.unique {
+            uniques.push(vec![i]);
+        }
+    }
+    let resolve = |names: &[String], columns: &[Column]| -> Result<Vec<usize>> {
+        names
+            .iter()
+            .map(|n| {
+                columns.iter().position(|c| &c.name == n).ok_or_else(|| {
+                    PgError::new("42703", format!("column \"{n}\" named in key does not exist"))
+                })
+            })
+            .collect()
+    };
+    if let Some(cols) = &ct.primary_key {
+        if pk.is_some() {
+            return Err(PgError::new("42P16", format!("multiple primary keys for table \"{}\" are not allowed", ct.name)));
+        }
+        let idx = resolve(cols, &columns)?;
+        for &i in &idx {
+            columns[i].not_null = true;
+        }
+        pk = Some(idx);
+    }
+    for u in &ct.uniques {
+        uniques.push(resolve(u, &columns)?);
+    }
+    let oid = st.alloc_oid();
+    let mut indexes = Vec::new();
+    let mut reserved: Vec<String> = Vec::new();
+    let mut pick_name = |st: &Storage, base: String| {
+        let mut n = unique_index_name(st, &base);
+        let mut k = 1;
+        while reserved.contains(&n) {
+            n = format!("{base}{k}");
+            k += 1;
+        }
+        reserved.push(n.clone());
+        n
+    };
+    if let Some(cols) = pk {
+        let name = pick_name(st, format!("{}_pkey", ct.name));
+        indexes.push(st.new_index_def(name, cols, true, true, true));
+    }
+    for u in uniques {
+        let colnames: Vec<&str> = u.iter().map(|&i| columns[i].name.as_str()).collect();
+        let name = pick_name(st, format!("{}_{}_key", ct.name, colnames.join("_")));
+        indexes.push(st.new_index_def(name, u, true, false, true));
+    }
+    for s in &seqs {
+        st.create_sequence(tx, s)?;
+    }
+    st.create_table(tx, TableDef { oid, name: ct.name.clone(), columns, indexes })?;
+    Ok(QueryResult::command("CREATE TABLE"))
+}
+
+fn exec_create_index(st: &mut Storage, tx: &mut Transaction, ci: &CreateIndex, notices: &mut Vec<(String, String)>) -> Result<QueryResult> {
+    let mut def = st
+        .table(&ci.table)
+        .cloned()
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", ci.table)))?;
+    let mut cols = Vec::new();
+    for c in &ci.columns {
+        cols.push(def.column_index(c).ok_or_else(|| PgError::new("42703", format!("column \"{c}\" does not exist")))?);
+    }
+    let name = match &ci.name {
+        Some(n) => {
+            if st.index_name_taken(n) {
+                if ci.if_not_exists {
+                    notice(notices, format!("relation \"{n}\" already exists, skipping"));
+                    return Ok(QueryResult::command("CREATE INDEX"));
+                }
+                return Err(PgError::new("42P07", format!("relation \"{n}\" already exists")));
+            }
+            n.clone()
+        }
+        None => unique_index_name(st, &format!("{}_{}_idx", ci.table, ci.columns.join("_"))),
+    };
+    if ci.unique {
+        st.check_unique_buildable(def.oid, &cols, &name)?;
+    }
+    let idx = st.new_index_def(name, cols, ci.unique, false, false);
+    def.indexes.push(idx);
+    st.alter_table(tx, def, Rewrite::None)?;
+    Ok(QueryResult::command("CREATE INDEX"))
+}
+
+fn exec_alter(
+    st: &mut Storage,
+    tx: &mut Transaction,
+    table: &str,
+    action: &AlterAction,
+    params: &[Value],
+    notices: &mut Vec<(String, String)>,
+) -> Result<QueryResult> {
+    let mut def = st
+        .table(table)
+        .cloned()
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{table}\" does not exist")))?;
+    match action {
+        AlterAction::AddColumn(cd) => {
+            if def.column_index(&cd.name).is_some() {
+                return Err(PgError::new("42701", format!("column \"{}\" of relation \"{}\" already exists", cd.name, def.name)));
+            }
+            let has_rows = st.rel(def.oid)?.heap.tuples.values().next().is_some();
+            if cd.serial && has_rows {
+                return Err(PgError::new("0A000", "adding a serial column to a non-empty table is not supported yet"));
+            }
+            let default = if cd.serial {
+                let seq = format!("{}_{}_seq", def.name, cd.name);
+                st.create_sequence(tx, &seq)?;
+                Some(format!("nextval('{seq}')"))
+            } else {
+                match &cd.default {
+                    Some(e) => Some(validate_default(st, e, cd.ty)?),
+                    None => None,
+                }
+            };
+            let col = Column { name: cd.name.clone(), ty: cd.ty, not_null: cd.not_null, default };
+            // evaluate default once for existing rows
+            let fill = {
+                let b = {
+                    let mut p = Planner::new(st);
+                    bind_default(&mut p, &col)?
+                };
+                match b {
+                    Some(b) => {
+                        let mut ex = Executor::new(st, tx, params);
+                        ex.eval(&b, &Env { row: &[], parent: None })?
+                    }
+                    None => Value::Null,
+                }
+            };
+            if col.not_null && fill.is_null() && has_rows {
+                return Err(PgError::new("23502", format!("column \"{}\" of relation \"{}\" contains null values", col.name, def.name)));
+            }
+            let ci = def.columns.len();
+            def.columns.push(col);
+            if cd.primary_key {
+                if def.indexes.iter().any(|i| i.primary) {
+                    return Err(PgError::new("42P16", format!("multiple primary keys for table \"{}\" are not allowed", def.name)));
+                }
+                let name = unique_index_name(st, &format!("{}_pkey", def.name));
+                let idx = st.new_index_def(name, vec![ci], true, true, true);
+                def.indexes.push(idx);
+            } else if cd.unique {
+                let name = unique_index_name(st, &format!("{}_{}_key", def.name, cd.name));
+                let idx = st.new_index_def(name, vec![ci], true, false, true);
+                def.indexes.push(idx);
+            }
+            if has_rows && def.indexes.iter().any(|i| i.unique && i.columns == vec![ci]) && !fill.is_null() {
+                let n = st.rel(def.oid)?.heap.tuples.len();
+                if n > 1 {
+                    return Err(PgError::new("23505", "could not create unique index").with_detail("Key is duplicated."));
+                }
+            }
+            st.alter_table(tx, def, Rewrite::AddColumn(fill))?;
+        }
+        AlterAction::DropColumn { name, if_exists } => {
+            let Some(ci) = def.column_index(name) else {
+                if *if_exists {
+                    notice(notices, format!("column \"{name}\" of relation \"{}\" does not exist, skipping", def.name));
+                    return Ok(QueryResult::command("ALTER TABLE"));
+                }
+                return Err(PgError::new("42703", format!("column \"{name}\" of relation \"{}\" does not exist", def.name)));
+            };
+            def.columns.remove(ci);
+            def.indexes.retain(|i| !i.columns.contains(&ci));
+            for i in def.indexes.iter_mut() {
+                for c in i.columns.iter_mut() {
+                    if *c > ci {
+                        *c -= 1;
+                    }
+                }
+            }
+            st.alter_table(tx, def, Rewrite::DropColumn(ci))?;
+        }
+        AlterAction::RenameColumn { from, to } => {
+            let ci = def
+                .column_index(from)
+                .ok_or_else(|| PgError::new("42703", format!("column \"{from}\" does not exist")))?;
+            if def.column_index(to).is_some() {
+                return Err(PgError::new("42701", format!("column \"{to}\" of relation \"{}\" already exists", def.name)));
+            }
+            def.columns[ci].name = to.clone();
+            st.alter_table(tx, def, Rewrite::None)?;
+        }
+        AlterAction::RenameTable { to } => {
+            if st.table(to).is_some() {
+                return Err(PgError::new("42P07", format!("relation \"{to}\" already exists")));
+            }
+            def.name = to.clone();
+            st.alter_table(tx, def, Rewrite::None)?;
+        }
+    }
+    let _ = quote_ident;
+    Ok(QueryResult::command("ALTER TABLE"))
+}

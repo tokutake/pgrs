@@ -1,0 +1,488 @@
+//! Data types and runtime values (roughly corresponds to PostgreSQL's
+//! `utils/adt` and `catalog/pg_type`).
+
+use std::cmp::Ordering;
+use std::fmt;
+
+use crate::error::{PgError, Result};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DataType {
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Float4,
+    Float8,
+    Numeric,
+    Text,
+    Varchar(Option<u32>),
+    Char(Option<u32>),
+    Unknown,
+}
+
+impl DataType {
+    /// PostgreSQL type OID (as defined in pg_type.dat).
+    pub fn oid(&self) -> u32 {
+        match self {
+            DataType::Bool => 16,
+            DataType::Int2 => 21,
+            DataType::Int4 => 23,
+            DataType::Int8 => 20,
+            DataType::Float4 => 700,
+            DataType::Float8 => 701,
+            DataType::Numeric => 1700,
+            DataType::Text => 25,
+            DataType::Varchar(_) => 1043,
+            DataType::Char(_) => 1042,
+            DataType::Unknown => 705,
+        }
+    }
+
+    pub fn typlen(&self) -> i16 {
+        match self {
+            DataType::Bool => 1,
+            DataType::Int2 => 2,
+            DataType::Int4 | DataType::Float4 => 4,
+            DataType::Int8 | DataType::Float8 => 8,
+            _ => -1,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        match self {
+            DataType::Bool => "boolean".into(),
+            DataType::Int2 => "smallint".into(),
+            DataType::Int4 => "integer".into(),
+            DataType::Int8 => "bigint".into(),
+            DataType::Float4 => "real".into(),
+            DataType::Float8 => "double precision".into(),
+            DataType::Numeric => "numeric".into(),
+            DataType::Text => "text".into(),
+            DataType::Varchar(None) => "character varying".into(),
+            DataType::Varchar(Some(n)) => format!("character varying({n})"),
+            DataType::Char(None) => "character".into(),
+            DataType::Char(Some(n)) => format!("character({n})"),
+            DataType::Unknown => "unknown".into(),
+        }
+    }
+
+    pub fn from_name(name: &str, len: Option<u32>) -> Result<DataType> {
+        Ok(match name.to_ascii_lowercase().as_str() {
+            "bool" | "boolean" => DataType::Bool,
+            "int2" | "smallint" => DataType::Int2,
+            "int" | "int4" | "integer" | "serial" => DataType::Int4,
+            "int8" | "bigint" | "bigserial" => DataType::Int8,
+            "float4" | "real" => DataType::Float4,
+            "float8" | "float" | "double precision" => DataType::Float8,
+            "numeric" | "decimal" => DataType::Numeric,
+            "text" => DataType::Text,
+            "varchar" | "character varying" => DataType::Varchar(len),
+            "char" | "character" | "bpchar" => DataType::Char(Some(len.unwrap_or(1))),
+            other => {
+                return Err(PgError::new(
+                    "42704",
+                    format!("type \"{other}\" does not exist"),
+                ))
+            }
+        })
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        matches!(
+            self,
+            DataType::Int2
+                | DataType::Int4
+                | DataType::Int8
+                | DataType::Float4
+                | DataType::Float8
+                | DataType::Numeric
+        )
+    }
+
+    pub fn is_string(&self) -> bool {
+        matches!(self, DataType::Text | DataType::Varchar(_) | DataType::Char(_))
+    }
+
+    fn numeric_rank(&self) -> u8 {
+        match self {
+            DataType::Int2 => 1,
+            DataType::Int4 => 2,
+            DataType::Int8 => 3,
+            DataType::Numeric => 4,
+            DataType::Float4 => 5,
+            DataType::Float8 => 6,
+            _ => 0,
+        }
+    }
+
+    /// Common type for binary arithmetic / comparison / UNION etc.
+    pub fn common(a: DataType, b: DataType) -> Option<DataType> {
+        if a == b {
+            return Some(a);
+        }
+        match (a, b) {
+            (DataType::Unknown, x) | (x, DataType::Unknown) => Some(x),
+            (x, y) if x.is_numeric() && y.is_numeric() => {
+                Some(if x.numeric_rank() >= y.numeric_rank() { x } else { y })
+            }
+            (x, y) if x.is_string() && y.is_string() => Some(DataType::Text),
+            _ => None,
+        }
+    }
+}
+
+/// A runtime value (PostgreSQL's Datum + isnull).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    /// Numeric is stored as f64 for now with an explicit scale for display.
+    Numeric(f64, Option<u32>),
+    Text(String),
+}
+
+impl Value {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+
+    pub fn as_bool(&self) -> Result<Option<bool>> {
+        match self {
+            Value::Null => Ok(None),
+            Value::Bool(b) => Ok(Some(*b)),
+            Value::Text(s) => parse_bool(s).map(Some),
+            other => Err(PgError::new(
+                "42804",
+                format!("argument must be type boolean, not {}", other.type_name()),
+            )),
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            Value::Int(i) => Some(*i as f64),
+            Value::Float(f) | Value::Numeric(f, _) => Some(*f),
+            Value::Text(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => Some(*i),
+            Value::Float(f) | Value::Numeric(f, _) => Some(f.round() as i64),
+            Value::Text(s) => s.trim().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        match self {
+            Value::Null => "unknown",
+            Value::Bool(_) => "boolean",
+            Value::Int(_) => "integer",
+            Value::Float(_) => "double precision",
+            Value::Numeric(..) => "numeric",
+            Value::Text(_) => "text",
+        }
+    }
+
+    /// Explicit cast (CAST / ::). Over-long strings are truncated.
+    pub fn cast(&self, ty: DataType) -> Result<Value> {
+        self.cast_impl(ty, true)
+    }
+
+    /// Assignment cast (INSERT/UPDATE): over-long strings are an error.
+    pub fn assign(&self, ty: DataType) -> Result<Value> {
+        self.cast_impl(ty, false)
+    }
+
+    fn cast_impl(&self, ty: DataType, explicit: bool) -> Result<Value> {
+        if self.is_null() {
+            return Ok(Value::Null);
+        }
+        let invalid = |v: &Value| {
+            PgError::new(
+                "22P02",
+                format!(
+                    "invalid input syntax for type {}: \"{}\"",
+                    ty.name(),
+                    v.to_text()
+                ),
+            )
+        };
+        match ty {
+            DataType::Unknown => Ok(self.clone()),
+            DataType::Bool => match self {
+                Value::Bool(_) => Ok(self.clone()),
+                Value::Int(i) => Ok(Value::Bool(*i != 0)),
+                Value::Text(s) => parse_bool(s).map(Value::Bool),
+                _ => Err(cannot_cast(self, ty)),
+            },
+            DataType::Int2 | DataType::Int4 | DataType::Int8 => {
+                let v = match self {
+                    Value::Int(i) => *i,
+                    Value::Float(f) | Value::Numeric(f, _) => {
+                        if f.is_nan() || f.is_infinite() {
+                            return Err(out_of_range(ty));
+                        }
+                        // PostgreSQL rounds half away from zero (rint for floats)
+                        f.round() as i64
+                    }
+                    Value::Bool(b) if ty == DataType::Int4 => *b as i64,
+                    Value::Text(s) => s.trim().parse::<i64>().map_err(|_| invalid(self))?,
+                    _ => return Err(cannot_cast(self, ty)),
+                };
+                check_int_range(v, ty)?;
+                Ok(Value::Int(v))
+            }
+            DataType::Float4 | DataType::Float8 => {
+                let f = match self {
+                    Value::Text(s) => parse_float(s).ok_or_else(|| invalid(self))?,
+                    v => v.as_f64().ok_or_else(|| cannot_cast(v, ty))?,
+                };
+                Ok(Value::Float(if ty == DataType::Float4 {
+                    f as f32 as f64
+                } else {
+                    f
+                }))
+            }
+            DataType::Numeric => match self {
+                Value::Numeric(..) => Ok(self.clone()),
+                Value::Int(i) => Ok(Value::Numeric(*i as f64, Some(0))),
+                Value::Float(f) => Ok(Value::Numeric(*f, None)),
+                Value::Text(s) => {
+                    let t = s.trim();
+                    let f: f64 = t.parse().map_err(|_| invalid(self))?;
+                    let scale = t.find('.').map(|p| (t.len() - p - 1) as u32).unwrap_or(0);
+                    Ok(Value::Numeric(f, Some(scale)))
+                }
+                _ => Err(cannot_cast(self, ty)),
+            },
+            DataType::Text => Ok(Value::Text(self.to_text())),
+            DataType::Varchar(len) => {
+                let s = self.to_text();
+                if let Some(n) = len {
+                    if s.chars().count() > n as usize {
+                        let trimmed: String = s.chars().skip(n as usize).collect();
+                        if explicit || trimmed.trim_end_matches(' ').is_empty() {
+                            return Ok(Value::Text(s.chars().take(n as usize).collect()));
+                        }
+                        return Err(PgError::new(
+                            "22001",
+                            format!("value too long for type character varying({n})"),
+                        ));
+                    }
+                }
+                Ok(Value::Text(s))
+            }
+            DataType::Char(len) => {
+                let s = self.to_text();
+                let n = len.unwrap_or(1) as usize;
+                let count = s.chars().count();
+                if count > n {
+                    let rest: String = s.chars().skip(n).collect();
+                    if !explicit && !rest.trim_end_matches(' ').is_empty() {
+                        return Err(PgError::new(
+                            "22001",
+                            format!("value too long for type character({n})"),
+                        ));
+                    }
+                    return Ok(Value::Text(s.chars().take(n).collect()));
+                }
+                Ok(Value::Text(format!("{s}{}", " ".repeat(n - count))))
+            }
+        }
+    }
+
+    /// Text output representation (PostgreSQL's typoutput).
+    pub fn to_text(&self) -> String {
+        match self {
+            Value::Null => String::new(),
+            Value::Bool(true) => "t".into(),
+            Value::Bool(false) => "f".into(),
+            Value::Int(i) => i.to_string(),
+            Value::Float(f) => format_float(*f),
+            Value::Numeric(f, scale) => match scale {
+                Some(s) => format_numeric(*f, *s),
+                None => format_float(*f),
+            },
+            Value::Text(s) => s.clone(),
+        }
+    }
+
+    /// Output representation for a value of a known column type.
+    pub fn to_text_typed(&self, ty: DataType) -> String {
+        match (self, ty) {
+            (Value::Float(f), DataType::Float4) => format_float4(*f),
+            _ => self.to_text(),
+        }
+    }
+
+    /// SQL comparison. Returns None if either side is NULL.
+    pub fn sql_cmp(&self, other: &Value) -> Result<Option<Ordering>> {
+        Ok(match (self, other) {
+            (Value::Null, _) | (_, Value::Null) => None,
+            (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
+            (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+            (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+            (Value::Text(s), Value::Bool(b)) => Some(parse_bool(s)?.cmp(b)),
+            (Value::Bool(b), Value::Text(s)) => Some(b.cmp(&parse_bool(s)?)),
+            (a, b) => {
+                let (x, y) = match (a.as_f64(), b.as_f64()) {
+                    (Some(x), Some(y)) => (x, y),
+                    _ => {
+                        return Err(PgError::new(
+                            "42883",
+                            format!(
+                                "operator does not exist: {} = {}",
+                                a.type_name(),
+                                b.type_name()
+                            ),
+                        ))
+                    }
+                };
+                Some(float_cmp(x, y))
+            }
+        })
+    }
+
+    /// Total order used for sorting / grouping (NULLs sort last, like PG default).
+    pub fn sort_cmp(&self, other: &Value) -> Ordering {
+        match (self, other) {
+            (Value::Null, Value::Null) => Ordering::Equal,
+            (Value::Null, _) => Ordering::Greater,
+            (_, Value::Null) => Ordering::Less,
+            _ => self.sql_cmp(other).ok().flatten().unwrap_or_else(|| {
+                self.to_text().cmp(&other.to_text())
+            }),
+        }
+    }
+
+    /// Key used for hashing in GROUP BY / DISTINCT.
+    pub fn group_key(&self) -> String {
+        match self {
+            Value::Null => "\0N".into(),
+            Value::Int(i) => format!("n{}", *i as f64),
+            Value::Float(f) | Value::Numeric(f, _) => format!("n{}", f),
+            Value::Bool(b) => format!("b{b}"),
+            Value::Text(s) => format!("s{s}"),
+        }
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_null() {
+            write!(f, "NULL")
+        } else {
+            write!(f, "{}", self.to_text())
+        }
+    }
+}
+
+fn float_cmp(x: f64, y: f64) -> Ordering {
+    // PostgreSQL treats NaN as larger than all other values and equal to itself.
+    match (x.is_nan(), y.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        _ => x.partial_cmp(&y).unwrap(),
+    }
+}
+
+pub fn format_float(f: f64) -> String {
+    format_float_generic(f, 15, format!("{:e}", f), format!("{}", f))
+}
+
+pub fn format_float4(f: f64) -> String {
+    let g = f as f32;
+    format_float_generic(f, 6, format!("{:e}", g), format!("{}", g))
+}
+
+/// Shortest round-trip output in PostgreSQL's style: scientific notation
+/// when the decimal exponent is < -4 or >= `max_exp`.
+fn format_float_generic(f: f64, max_exp: i32, sci: String, plain: String) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    if f.is_infinite() {
+        return if f > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+    }
+    if f == 0.0 {
+        return if f.is_sign_negative() { "-0".into() } else { "0".into() };
+    }
+    let (mant, exp) = sci.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    if exp < -4 || exp >= max_exp {
+        let sign = if exp < 0 { '-' } else { '+' };
+        format!("{mant}e{sign}{:02}", exp.abs())
+    } else {
+        plain
+    }
+}
+
+/// Round half away from zero to `scale` decimal places and format.
+pub fn format_numeric(f: f64, scale: u32) -> String {
+    if f.is_nan() {
+        return "NaN".into();
+    }
+    let s = scale.min(30) as i32;
+    let m = 10f64.powi(s);
+    let r = (f * m).round() / m;
+    let out = format!("{:.*}", s as usize, r);
+    if out.starts_with('-') && out[1..].chars().all(|c| c == '0' || c == '.') {
+        out[1..].to_string()
+    } else {
+        out
+    }
+}
+
+fn parse_float(s: &str) -> Option<f64> {
+    let t = s.trim();
+    match t.to_ascii_lowercase().as_str() {
+        "nan" => Some(f64::NAN),
+        "infinity" | "inf" | "+infinity" => Some(f64::INFINITY),
+        "-infinity" | "-inf" => Some(f64::NEG_INFINITY),
+        _ => t.parse().ok(),
+    }
+}
+
+pub fn parse_bool(s: &str) -> Result<bool> {
+    let t = s.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "t" | "true" | "y" | "yes" | "on" | "1" => Ok(true),
+        "f" | "false" | "n" | "no" | "off" | "0" => Ok(false),
+        _ => Err(PgError::new(
+            "22P02",
+            format!("invalid input syntax for type boolean: \"{s}\""),
+        )),
+    }
+}
+
+fn cannot_cast(v: &Value, ty: DataType) -> PgError {
+    PgError::new(
+        "42846",
+        format!("cannot cast type {} to {}", v.type_name(), ty.name()),
+    )
+}
+
+fn out_of_range(ty: DataType) -> PgError {
+    PgError::new("22003", format!("{} out of range", ty.name()))
+}
+
+pub fn check_int_range(v: i64, ty: DataType) -> Result<()> {
+    let ok = match ty {
+        DataType::Int2 => i16::try_from(v).is_ok(),
+        DataType::Int4 => i32::try_from(v).is_ok(),
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(out_of_range(ty))
+    }
+}
