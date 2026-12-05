@@ -569,6 +569,45 @@ impl<'a> Executor<'a> {
                 }
                 Ok(if saw_null { Value::Null } else { Value::Bool(*all) })
             }
+            BExpr::Exists { sub, negated } if sub.hashed.is_some() => {
+                let h = sub.hashed.as_ref().unwrap();
+                let mut key = String::new();
+                for k in &h.outer_keys {
+                    let v = self.eval(k, env)?;
+                    if v.is_null() {
+                        // `=` with NULL never matches
+                        return Ok(Value::Bool(*negated));
+                    }
+                    key.push_str(&v.group_key());
+                    key.push('\x01');
+                }
+                let set = match h.set.borrow().as_ref() {
+                    Some(s) => Some(s.clone()),
+                    None => None,
+                };
+                let set = match set {
+                    Some(s) => s,
+                    None => {
+                        let rows = self.exec(&h.plan, Some(env))?;
+                        let mut s = HashSet::with_capacity(rows.len());
+                        'rows: for r in rows {
+                            let mut k = String::new();
+                            for v in &r {
+                                if v.is_null() {
+                                    continue 'rows;
+                                }
+                                k.push_str(&v.group_key());
+                                k.push('\x01');
+                            }
+                            s.insert(k);
+                        }
+                        let s = Rc::new(s);
+                        *h.set.borrow_mut() = Some(s.clone());
+                        s
+                    }
+                };
+                Ok(Value::Bool(set.contains(&key) != *negated))
+            }
             BExpr::Exists { sub, negated } => {
                 let rows = self.sub_rows(sub, env)?;
                 Ok(Value::Bool(rows.is_empty() == *negated))

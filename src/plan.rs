@@ -47,6 +47,19 @@ pub struct SubPlan {
     pub plan: Plan,
     pub correlated: bool,
     pub cache: RefCell<Option<Rc<Vec<Row>>>>,
+    /// For a correlated EXISTS whose correlation is only through equality
+    /// conditions: run the subquery once without them and probe a hash set,
+    /// like PostgreSQL's semi/anti join (or hashed SubPlan).
+    pub hashed: Option<HashedExists>,
+}
+
+#[derive(Debug)]
+pub struct HashedExists {
+    /// Uncorrelated subquery producing the inner key values.
+    pub plan: Plan,
+    /// Outer key expressions, evaluated in the EXISTS expression's own scope.
+    pub outer_keys: Vec<BExpr>,
+    pub set: RefCell<Option<Rc<std::collections::HashSet<String>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -135,7 +148,13 @@ impl BExpr {
                 expr.walk_cols(base, f);
                 sub.plan.walk_cols(base + 1, f);
             }
-            BExpr::Exists { sub, .. } | BExpr::ScalarSub(sub) => sub.plan.walk_cols(base + 1, f),
+            BExpr::Exists { sub, .. } | BExpr::ScalarSub(sub) => {
+                sub.plan.walk_cols(base + 1, f);
+                if let Some(h) = &sub.hashed {
+                    h.outer_keys.iter().for_each(|e| e.walk_cols(base, f));
+                    h.plan.walk_cols(base + 1, f);
+                }
+            }
             BExpr::Like { expr, pattern, .. } => {
                 expr.walk_cols(base, f);
                 pattern.walk_cols(base, f);
@@ -192,7 +211,13 @@ impl BExpr {
                 expr.map_cols(base, f);
                 sub.plan.map_cols(base + 1, f);
             }
-            BExpr::Exists { sub, .. } | BExpr::ScalarSub(sub) => sub.plan.map_cols(base + 1, f),
+            BExpr::Exists { sub, .. } | BExpr::ScalarSub(sub) => {
+                sub.plan.map_cols(base + 1, f);
+                if let Some(h) = &mut sub.hashed {
+                    h.outer_keys.iter_mut().for_each(|e| e.map_cols(base, f));
+                    h.plan.map_cols(base + 1, f);
+                }
+            }
             BExpr::Like { expr, pattern, .. } => {
                 expr.map_cols(base, f);
                 pattern.map_cols(base, f);
