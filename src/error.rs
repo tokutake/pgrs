@@ -10,6 +10,8 @@ pub struct PgError {
     pub severity: &'static str,
     pub detail: Option<String>,
     pub hint: Option<String>,
+    /// Byte offset into the query string (reported as a character position).
+    pub position: Option<usize>,
 }
 
 impl PgError {
@@ -20,12 +22,28 @@ impl PgError {
             severity: "ERROR",
             detail: None,
             hint: None,
+            position: None,
         }
     }
 
     pub fn with_detail(mut self, d: impl Into<String>) -> Self {
         self.detail = Some(d.into());
         self
+    }
+
+    /// Attach a byte position unless one is already set.
+    pub fn at(mut self, pos: usize) -> Self {
+        if self.position.is_none() {
+            self.position = Some(pos);
+        }
+        self
+    }
+
+    pub fn at_loc(self, loc: crate::ast::Loc) -> Self {
+        match loc.0 {
+            Some(p) => self.at(p),
+            None => self,
+        }
     }
 
     pub fn with_hint(mut self, h: impl Into<String>) -> Self {

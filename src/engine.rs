@@ -147,7 +147,7 @@ impl Session {
         // Several statements in one query string run in one implicit transaction.
         let implicit = !self.in_block
             && stmts.len() > 1
-            && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::Commit | Statement::Rollback));
+            && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback));
         if implicit {
             let tx = self.engine.lock().begin();
             self.tx = Some(tx);
@@ -185,14 +185,14 @@ impl Session {
     pub fn run_statement(&mut self, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
         self.notices.clear();
         match stmt {
-            Statement::Begin => {
+            Statement::Begin | Statement::StartTransaction => {
                 if self.in_block {
                     self.notices.push(("WARNING".into(), "there is already a transaction in progress".into()));
                 } else {
                     self.tx = Some(self.engine.lock().begin());
                     self.in_block = true;
                 }
-                return Ok(QueryResult::command("BEGIN"));
+                return Ok(QueryResult::command(if matches!(stmt, Statement::Begin) { "BEGIN" } else { "START TRANSACTION" }));
             }
             Statement::Commit | Statement::Rollback => {
                 let is_commit = matches!(stmt, Statement::Commit);
@@ -250,7 +250,7 @@ impl Session {
                     .get(&key)
                     .ok_or_else(|| PgError::new("42704", format!("unrecognized configuration parameter \"{name}\"")))?;
                 return Ok(QueryResult {
-                    columns: Some(vec![(key.clone(), DataType::Text)]),
+                    columns: Some(vec![(guc_display_name(&key), DataType::Text)]),
                     rows: vec![vec![Value::Text(v.clone())]],
                     tag: "SHOW".into(),
                 });
@@ -370,7 +370,7 @@ fn describe_statement(st: &Storage, stmt: &Statement) -> Result<Description> {
             };
             Ok((vec![], cols))
         }
-        Statement::Show { name } => Ok((vec![], Some(vec![(name.to_lowercase(), DataType::Text)]))),
+        Statement::Show { name } => Ok((vec![], Some(vec![(guc_display_name(&name.to_lowercase()), DataType::Text)]))),
         Statement::Explain(_) => Ok((vec![], Some(vec![("QUERY PLAN".into(), DataType::Text)]))),
         _ => Ok((vec![], None)),
     }
@@ -408,12 +408,12 @@ fn expand_returning(items: &[SelectItem], def: &TableDef, alias: &str) -> Vec<Se
         match it {
             SelectItem::Wildcard => {
                 for c in &def.columns {
-                    out.push(SelectItem::Expr { expr: Expr::Column { table: Some(alias.to_string()), name: c.name.clone() }, alias: Some(c.name.clone()) });
+                    out.push(SelectItem::Expr { expr: Expr::Column { table: Some(alias.to_string()), name: c.name.clone(), loc: Loc::none() }, alias: Some(c.name.clone()) });
                 }
             }
             SelectItem::QualifiedWildcard(t) if t == alias => {
                 for c in &def.columns {
-                    out.push(SelectItem::Expr { expr: Expr::Column { table: Some(alias.to_string()), name: c.name.clone() }, alias: Some(c.name.clone()) });
+                    out.push(SelectItem::Expr { expr: Expr::Column { table: Some(alias.to_string()), name: c.name.clone(), loc: Loc::none() }, alias: Some(c.name.clone()) });
                 }
             }
             other => out.push(other.clone()),
@@ -535,7 +535,7 @@ fn exec_statement(
                 tag: "EXPLAIN".into(),
             })
         }
-        Statement::Begin | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
+        Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
             Err(PgError::internal("unexpected utility statement"))
         }
     }
@@ -583,17 +583,18 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
     let def = st
         .table(&ins.table)
         .cloned()
-        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", ins.table)))?;
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", ins.table)).at_loc(ins.table_loc))?;
     // target columns
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => {
             let mut v = Vec::new();
-            for c in cols {
+            for (k, c) in cols.iter().enumerate() {
+                let loc = ins.column_locs.get(k).copied().unwrap_or_default();
                 let i = def.column_index(c).ok_or_else(|| {
-                    PgError::new("42703", format!("column \"{c}\" of relation \"{}\" does not exist", def.name))
+                    PgError::new("42703", format!("column \"{c}\" of relation \"{}\" does not exist", def.name)).at_loc(loc)
                 })?;
                 if v.contains(&i) {
-                    return Err(PgError::new("42701", format!("column \"{c}\" specified more than once")));
+                    return Err(PgError::new("42701", format!("column \"{c}\" specified more than once")).at_loc(loc));
                 }
                 v.push(i);
             }
@@ -624,10 +625,12 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
                 let r = (|| {
                     for row in rows {
                         if row.len() > targets.len() {
-                            return Err(PgError::new("42601", "INSERT has more expressions than target columns"));
+                            return Err(PgError::new("42601", "INSERT has more expressions than target columns")
+                                .at_loc(row[targets.len()].start_loc()));
                         }
                         if row.len() < targets.len() && ins.columns.is_some() {
-                            return Err(PgError::new("42601", "INSERT has more target columns than expressions"));
+                            return Err(PgError::new("42601", "INSERT has more target columns than expressions")
+                                .at_loc(ins.column_locs.get(row.len()).copied().unwrap_or_default()));
                         }
                         let mut br = Vec::new();
                         for (k, e) in row.iter().enumerate() {
@@ -637,7 +640,8 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
                             }
                             let col = &def.columns[targets[k]];
                             let (b, t) = p.bind_expr(e)?;
-                            assignment_check(col, t)?;
+                            assignment_check(col, t).map_err(|er| er.at_loc(e.start_loc()))?;
+                            let b = if t == DataType::Unknown { p.cast_unknown(b, col.ty)? } else { b };
                             br.push(Some(b));
                         }
                         out.push(br);
@@ -649,12 +653,24 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
                 Src::Rows(out)
             }
             InsertSource::Query(q) => {
-                let pq = p.plan_query(q)?;
+                p.keep_unknown = true;
+                let mut pq = p.plan_query(q)?;
+                for k in 0..pq.cols.len().min(targets.len()) {
+                    if pq.cols[k].ty == DataType::Unknown {
+                        let ty = def.columns[targets[k]].ty.without_typmod();
+                        if p.coerce_output(&mut pq.plan, k, ty)? {
+                            pq.cols[k].ty = ty;
+                        } else {
+                            pq.cols[k].ty = DataType::Text;
+                        }
+                    }
+                }
                 if pq.cols.len() > targets.len() {
-                    return Err(PgError::new("42601", "INSERT has more expressions than target columns"));
+                    return Err(PgError::new("42601", "INSERT has more expressions than target columns")
+                        .at_loc(query_target_loc(q, targets.len())));
                 }
                 for (k, c) in pq.cols.iter().enumerate() {
-                    assignment_check(&def.columns[targets[k]], c.ty)?;
+                    assignment_check(&def.columns[targets[k]], c.ty).map_err(|e| e.at_loc(query_target_loc(q, k)))?;
                 }
                 Src::Query(pq.plan)
             }
@@ -738,7 +754,7 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
     let def = st
         .table(&up.table)
         .cloned()
-        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", up.table)))?;
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", up.table)).at_loc(up.table_loc))?;
     let alias = up.alias.clone().unwrap_or_else(|| up.table.clone());
     let returning = expand_returning(&up.returning, &def, &alias);
     let (plan, assigns, ret_exprs, ret_cols) = {
@@ -748,9 +764,10 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
         p.push_scope(scope);
         let r = (|| {
             let mut assigns = Vec::new();
-            for (col, e) in &up.assignments {
+            for (ai, (col, e)) in up.assignments.iter().enumerate() {
+                let aloc = up.assignment_locs.get(ai).copied().unwrap_or_default();
                 let i = def.column_index(col).ok_or_else(|| {
-                    PgError::new("42703", format!("column \"{col}\" of relation \"{}\" does not exist", def.name))
+                    PgError::new("42703", format!("column \"{col}\" of relation \"{}\" does not exist", def.name)).at_loc(aloc)
                 })?;
                 if assigns.iter().any(|(j, _)| *j == i) {
                     return Err(PgError::new("42601", format!("multiple assignments to same column \"{col}\"")));
@@ -762,8 +779,8 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
                     }
                 } else {
                     let (b, t) = p.bind_expr(e)?;
-                    assignment_check(&def.columns[i], t)?;
-                    b
+                    assignment_check(&def.columns[i], t).map_err(|er| er.at_loc(e.start_loc()))?;
+                    if t == DataType::Unknown { p.cast_unknown(b, def.columns[i].ty)? } else { b }
                 };
                 assigns.push((i, b));
             }
@@ -806,7 +823,7 @@ fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[V
     let def = st
         .table(&del.table)
         .cloned()
-        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", del.table)))?;
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", del.table)).at_loc(del.table_loc))?;
     let alias = del.alias.clone().unwrap_or_else(|| del.table.clone());
     let returning = expand_returning(&del.returning, &def, &alias);
     let (plan, ret_exprs, ret_cols) = {
@@ -840,7 +857,7 @@ fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[V
 
 fn validate_default(st: &Storage, e: &Expr, ty: DataType) -> Result<String> {
     fn has_sub(e: &Expr) -> bool {
-        matches!(e, Expr::ScalarSubquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }) || {
+        matches!(e, Expr::ScalarSubquery(..) | Expr::Exists { .. } | Expr::InSubquery { .. }) || {
             let s = format!("{e:?}");
             s.contains("ScalarSubquery") || s.contains("Exists {") || s.contains("InSubquery")
         }
@@ -854,7 +871,9 @@ fn validate_default(st: &Storage, e: &Expr, ty: DataType) -> Result<String> {
     p.pop_scope();
     let (_, t) = r.map_err(|err| {
         if err.code == "42703" {
-            PgError::new("0A000", "cannot use column reference in DEFAULT expression")
+            let mut e = PgError::new("0A000", "cannot use column reference in DEFAULT expression");
+            e.position = err.position;
+            e
         } else {
             err
         }
@@ -944,7 +963,7 @@ fn exec_create_table(
         columns.push(Column { name: cd.name.clone(), ty: cd.ty, not_null: cd.not_null, default });
         if cd.primary_key {
             if pk.is_some() {
-                return Err(PgError::new("42P16", format!("multiple primary keys for table \"{}\" are not allowed", ct.name)));
+                return Err(PgError::new("42P16", format!("multiple primary keys for table \"{}\" are not allowed", ct.name)).at_loc(cd.pk_loc));
             }
             pk = Some(vec![i]);
         }
@@ -964,7 +983,7 @@ fn exec_create_table(
     };
     if let Some(cols) = &ct.primary_key {
         if pk.is_some() {
-            return Err(PgError::new("42P16", format!("multiple primary keys for table \"{}\" are not allowed", ct.name)));
+            return Err(PgError::new("42P16", format!("multiple primary keys for table \"{}\" are not allowed", ct.name)).at_loc(ct.pk_loc));
         }
         let idx = resolve(cols, &columns)?;
         for &i in &idx {
@@ -1145,4 +1164,35 @@ fn exec_alter(
     }
     let _ = quote_ident;
     Ok(QueryResult::command("ALTER TABLE"))
+}
+
+/// Location of the k-th output expression of a query (for INSERT ... SELECT errors).
+fn query_target_loc(q: &Query, k: usize) -> Loc {
+    let mut body = &q.body;
+    loop {
+        match body {
+            SetExpr::SetOp { left, .. } => body = left,
+            SetExpr::Query(q) => body = &q.body,
+            _ => break,
+        }
+    }
+    match body {
+        SetExpr::Select(s) => match s.projection.get(k) {
+            Some(SelectItem::Expr { expr, .. }) => expr.start_loc(),
+            _ => Loc::none(),
+        },
+        SetExpr::Values(rows) => rows.first().and_then(|r| r.get(k)).map(|e| e.start_loc()).unwrap_or_default(),
+        _ => Loc::none(),
+    }
+}
+
+/// GUC names are case-insensitive but SHOW labels the column with the
+/// canonical spelling.
+fn guc_display_name(key: &str) -> String {
+    match key {
+        "datestyle" => "DateStyle".into(),
+        "timezone" => "TimeZone".into(),
+        "intervalstyle" => "IntervalStyle".into(),
+        k => k.to_string(),
+    }
 }

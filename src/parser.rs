@@ -19,8 +19,8 @@ const RESERVED: &[&str] = &[
 
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let mut out = Vec::new();
-    for tokens in split_statements(sql)? {
-        let mut p = Parser { tokens, pos: 0 };
+    for st in split_statements(sql)? {
+        let mut p = Parser { tokens: st.tokens, positions: st.pos, semicolon: st.semicolon, pos: 0 };
         let stmt = p.parse_statement()?;
         if p.peek() != &Token::Eof {
             return Err(p.unexpected());
@@ -32,13 +32,23 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
 
 pub struct Parser {
     tokens: Vec<Token>,
+    positions: Vec<usize>,
+    semicolon: bool,
     pos: usize,
 }
 
 impl Parser {
     pub fn from_tokens(tokens: Vec<Token>) -> Self {
-        Parser { tokens, pos: 0 }
+        let n = tokens.len();
+        Parser { tokens, positions: vec![0; n], semicolon: false, pos: 0 }
     }
+
+    /// Byte offset of the current token.
+    fn here(&self) -> Loc {
+        Loc::at(self.positions[self.pos.min(self.positions.len() - 1)])
+    }
+
+    /// Byte offset of the previous token.
 
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
@@ -57,9 +67,11 @@ impl Parser {
     }
 
     fn unexpected(&self) -> PgError {
+        let p = self.positions[self.pos.min(self.positions.len() - 1)];
         match self.peek() {
-            Token::Eof => PgError::syntax("syntax error at end of input"),
-            t => PgError::syntax(format!("syntax error at or near \"{}\"", token_text(t))),
+            Token::Eof if self.semicolon => PgError::syntax("syntax error at or near \";\"").at(p),
+            Token::Eof => PgError::syntax("syntax error at end of input").at(p),
+            t => PgError::syntax(format!("syntax error at or near \"{}\"", token_text(t))).at(p),
         }
     }
 
@@ -150,6 +162,21 @@ impl Parser {
         Ok(v)
     }
 
+    fn paren_ident_list_locs(&mut self) -> Result<(Vec<String>, Vec<Loc>)> {
+        self.expect(&Token::LParen)?;
+        let mut names = Vec::new();
+        let mut locs = Vec::new();
+        loop {
+            locs.push(self.here());
+            names.push(self.ident()?);
+            if !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok((names, locs))
+    }
+
     fn paren_ident_list(&mut self) -> Result<Vec<String>> {
         self.expect(&Token::LParen)?;
         let v = self.ident_list()?;
@@ -185,11 +212,15 @@ impl Parser {
                 Ok(Statement::Truncate { tables })
             }
             "begin" | "start" => {
+                let start = kw == "start";
                 self.next();
-                self.eat_kw("transaction");
-                self.eat_kw("work");
+                if start {
+                    self.expect_kw("transaction")?;
+                } else {
+                    let _ = self.eat_kw("transaction") || self.eat_kw("work");
+                }
                 self.skip_to_end();
-                Ok(Statement::Begin)
+                Ok(if start { Statement::StartTransaction } else { Statement::Begin })
             }
             "commit" | "end" => {
                 self.next();
@@ -268,6 +299,7 @@ impl Parser {
                 if_not_exists,
                 columns: vec![],
                 primary_key: None,
+                pk_loc: Loc::none(),
                 uniques: vec![],
                 as_query: Some(Box::new(q)),
             }));
@@ -276,13 +308,17 @@ impl Parser {
         self.expect(&Token::LParen)?;
         let mut columns = Vec::new();
         let mut primary_key = None;
+        let mut pk_loc = Loc::none();
         let mut uniques = Vec::new();
         if !self.eat(&Token::RParen) {
             loop {
                 if self.eat_kw("constraint") {
                     self.ident()?;
                 }
-                if self.eat_kws(&["primary", "key"]) {
+                if self.at_kw("primary") {
+                    pk_loc = self.here();
+                    self.expect_kw("primary")?;
+                    self.expect_kw("key")?;
                     primary_key = Some(self.paren_ident_list()?);
                 } else if self.eat_kw("unique") {
                     uniques.push(self.paren_ident_list()?);
@@ -311,6 +347,7 @@ impl Parser {
             if_not_exists,
             columns,
             primary_key,
+            pk_loc,
             uniques,
             as_query: None,
         }))
@@ -406,6 +443,7 @@ impl Parser {
             unique: false,
             default: None,
             serial,
+            pk_loc: Loc::none(),
         };
         loop {
             if self.eat_kw("constraint") {
@@ -415,13 +453,16 @@ impl Parser {
                 col.not_null = true;
             } else if self.eat_kw("null") {
                 col.not_null = false;
-            } else if self.eat_kws(&["primary", "key"]) {
+            } else if self.at_kw("primary") {
+                col.pk_loc = self.here();
+                self.expect_kw("primary")?;
+                self.expect_kw("key")?;
                 col.primary_key = true;
                 col.not_null = true;
             } else if self.eat_kw("unique") {
                 col.unique = true;
             } else if self.eat_kw("default") {
-                col.default = Some(self.parse_expr_prec(PREC_ADD)?);
+                col.default = Some(self.parse_expr_prec(PREC_OTHER)?);
             } else if self.eat_kw("check") {
                 self.skip_parens()?;
             } else if self.eat_kw("references") {
@@ -537,17 +578,20 @@ impl Parser {
     fn parse_insert(&mut self) -> Result<Statement> {
         self.expect_kw("insert")?;
         self.expect_kw("into")?;
+        let table_loc = self.here();
         let table = self.object_name()?;
         if self.eat_kw("as") {
             self.ident()?;
         }
         let mut columns = None;
-        if self.peek() == &Token::LParen
-            && matches!(self.peek_n(1), Token::Ident(s) if s != "select" && s != "with" && s != "values")
+        let mut column_locs = Vec::new();
+        if (self.peek() == &Token::LParen
+            && matches!(self.peek_n(1), Token::Ident(s) if s != "select" && s != "with" && s != "values"))
+            || (self.peek() == &Token::LParen && matches!(self.peek_n(1), Token::QuotedIdent(_)))
         {
-            columns = Some(self.paren_ident_list()?);
-        } else if self.peek() == &Token::LParen && matches!(self.peek_n(1), Token::QuotedIdent(_)) {
-            columns = Some(self.paren_ident_list()?);
+            let (c, l) = self.paren_ident_list_locs()?;
+            columns = Some(c);
+            column_locs = l;
         }
         let source = if self.eat_kws(&["default", "values"]) {
             InsertSource::DefaultValues
@@ -561,6 +605,7 @@ impl Parser {
                     order_by,
                     limit: None,
                     offset: None,
+                    ..
                 } if ctes.is_empty() && order_by.is_empty() => InsertSource::Values(rows),
                 q => InsertSource::Query(Box::new(q)),
             }
@@ -579,7 +624,9 @@ impl Parser {
         let returning = self.parse_returning()?;
         Ok(Statement::Insert(Insert {
             table,
+            table_loc,
             columns,
+            column_locs,
             source,
             on_conflict_do_nothing,
             returning,
@@ -602,11 +649,14 @@ impl Parser {
     fn parse_update(&mut self) -> Result<Statement> {
         self.expect_kw("update")?;
         self.eat_kw("only");
+        let table_loc = self.here();
         let table = self.object_name()?;
         let alias = self.parse_opt_alias()?;
         self.expect_kw("set")?;
         let mut assignments = Vec::new();
+        let mut assignment_locs = Vec::new();
         loop {
+            assignment_locs.push(self.here());
             let col = self.ident()?;
             if !self.eat_op("=") {
                 return Err(self.unexpected());
@@ -617,6 +667,7 @@ impl Parser {
                     args: vec![],
                     distinct: false,
                     star: false,
+                    loc: Loc::none(),
                 }
             } else {
                 self.parse_expr()?
@@ -634,8 +685,10 @@ impl Parser {
         let returning = self.parse_returning()?;
         Ok(Statement::Update(Update {
             table,
+            table_loc,
             alias,
             assignments,
+            assignment_locs,
             selection,
             returning,
         }))
@@ -645,6 +698,7 @@ impl Parser {
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
         self.eat_kw("only");
+        let table_loc = self.here();
         let table = self.object_name()?;
         let alias = self.parse_opt_alias()?;
         let selection = if self.eat_kw("where") {
@@ -655,6 +709,7 @@ impl Parser {
         let returning = self.parse_returning()?;
         Ok(Statement::Delete(Delete {
             table,
+            table_loc,
             alias,
             selection,
             returning,
@@ -665,18 +720,19 @@ impl Parser {
 
     pub fn parse_query(&mut self) -> Result<Query> {
         let mut ctes = Vec::new();
+        let mut recursive = false;
         if self.eat_kw("with") {
-            if self.eat_kw("recursive") {
-                return Err(PgError::new("0A000", "WITH RECURSIVE is not supported yet"));
-            }
+            recursive = self.eat_kw("recursive");
             loop {
+                let loc = self.here();
                 let name = self.ident()?;
+                let columns = if self.peek() == &Token::LParen { self.paren_ident_list()? } else { vec![] };
                 self.expect_kw("as")?;
                 let _ = self.eat_kws(&["not", "materialized"]) || self.eat_kw("materialized");
                 self.expect(&Token::LParen)?;
                 let q = self.parse_query()?;
                 self.expect(&Token::RParen)?;
-                ctes.push((name, q));
+                ctes.push(Cte { name, columns, query: q, loc });
                 if !self.eat(&Token::Comma) {
                     break;
                 }
@@ -725,7 +781,7 @@ impl Parser {
             } else if self.eat_kw("fetch") {
                 let _ = self.eat_kw("first") || self.eat_kw("next");
                 limit = Some(if self.at_kw("row") || self.at_kw("rows") {
-                    Expr::Literal(Value::Int(1))
+                    Expr::Literal(Value::Int(1), Loc::none())
                 } else {
                     self.parse_expr_prec(PREC_UNARY)?
                 });
@@ -737,6 +793,7 @@ impl Parser {
         }
         Ok(Query {
             ctes,
+            recursive,
             body,
             order_by,
             limit,
@@ -796,6 +853,7 @@ impl Parser {
                             args: vec![],
                             distinct: false,
                             star: false,
+                            loc: Loc::none(),
                         });
                     } else {
                         row.push(self.parse_expr()?);
@@ -817,7 +875,7 @@ impl Parser {
             return Ok(SetExpr::Select(Box::new(Select {
                 distinct: Distinct::None,
                 projection: vec![SelectItem::Wildcard],
-                from: vec![TableRef::Table { name, alias: None }],
+                from: vec![TableRef::Table { name, alias: None, loc: Loc::none() }],
                 selection: None,
                 group_by: vec![],
                 having: None,
@@ -983,9 +1041,8 @@ impl Parser {
             if self.at_kw("select") || self.at_kw("values") || self.at_kw("with") {
                 let q = self.parse_query()?;
                 self.expect(&Token::RParen)?;
-                let alias = self.parse_opt_alias()?.ok_or_else(|| {
-                    PgError::syntax("subquery in FROM must have an alias")
-                })?;
+                // PostgreSQL 16 allows omitting the alias (empty = unnamed)
+                let alias = self.parse_opt_alias()?.unwrap_or_default();
                 let column_aliases = if self.peek() == &Token::LParen {
                     self.paren_ident_list()?
                 } else {
@@ -1002,13 +1059,14 @@ impl Parser {
             return Ok(t);
         }
         self.eat_kw("only");
+        let loc = self.here();
         let name = self.object_name()?;
         let alias = self.parse_opt_alias()?;
         if alias.is_some() && self.peek() == &Token::LParen {
             // column alias list on a table: not supported yet
             return Err(PgError::new("0A000", "column aliases on tables are not supported yet"));
         }
-        Ok(TableRef::Table { name, alias })
+        Ok(TableRef::Table { name, alias, loc })
     }
 
     // ---------------------------------------------------------------- expressions
@@ -1032,31 +1090,23 @@ impl Parser {
     }
 
     fn parse_prefix(&mut self, _min: u8) -> Result<Expr> {
+        let loc = self.here();
         if self.eat_kw("not") {
             let e = self.parse_expr_prec(PREC_NOT)?;
-            return Ok(Expr::Unary {
-                op: UnaryOp::Not,
-                expr: Box::new(e),
-            });
+            return Ok(Expr::Unary { op: UnaryOp::Not, expr: Box::new(e), loc });
         }
         if self.eat_op("-") {
             let e = self.parse_expr_prec(PREC_UNARY)?;
-            // fold negative literals
+            // fold negative numeric literals (gram.y doNegate)
             return Ok(match e {
-                Expr::Literal(Value::Int(i)) => Expr::Literal(Value::Int(-i)),
-                Expr::Literal(Value::Numeric(f, s)) => Expr::Literal(Value::Numeric(-f, s)),
-                e => Expr::Unary {
-                    op: UnaryOp::Neg,
-                    expr: Box::new(e),
-                },
+                Expr::Literal(Value::Int(i), _) if i != i64::MIN => Expr::Literal(Value::Int(-i), loc),
+                Expr::Literal(v @ Value::Numeric(..), _) => Expr::Literal(crate::types::negate_numeric(&v), loc),
+                e => Expr::Unary { op: UnaryOp::Neg, expr: Box::new(e), loc },
             });
         }
         if self.eat_op("+") {
             let e = self.parse_expr_prec(PREC_UNARY)?;
-            return Ok(Expr::Unary {
-                op: UnaryOp::Plus,
-                expr: Box::new(e),
-            });
+            return Ok(Expr::Unary { op: UnaryOp::Plus, expr: Box::new(e), loc });
         }
         self.parse_primary()
     }
@@ -1091,21 +1141,21 @@ impl Parser {
     fn parse_infix(&mut self, left: Expr, prec: u8, kind: InfixKind) -> Result<Expr> {
         match kind {
             InfixKind::Or | InfixKind::And => {
+                let loc = self.here();
                 self.next();
                 let right = self.parse_expr_prec(prec + 1)?;
                 Ok(Expr::Binary {
                     op: if kind == InfixKind::Or { BinaryOp::Or } else { BinaryOp::And },
                     left: Box::new(left),
                     right: Box::new(right),
+                    loc,
                 })
             }
             InfixKind::Cast => {
+                let loc = self.here();
                 self.next();
                 let (ty, _) = self.parse_type()?;
-                Ok(Expr::Cast {
-                    expr: Box::new(left),
-                    ty,
-                })
+                Ok(Expr::Cast { expr: Box::new(left), ty, loc })
             }
             InfixKind::Is => {
                 if self.eat_kw("isnull") {
@@ -1148,7 +1198,9 @@ impl Parser {
                         high: Box::new(high),
                         negated,
                     })
-                } else if self.eat_kw("in") {
+                } else if self.at_kw("in") {
+                    let loc = self.here();
+                    self.next();
                     self.expect(&Token::LParen)?;
                     if self.at_kw("select") || self.at_kw("with") || self.at_kw("values") {
                         let q = self.parse_query()?;
@@ -1157,6 +1209,7 @@ impl Parser {
                             expr: Box::new(left),
                             query: Box::new(q),
                             negated,
+                            loc,
                         });
                     }
                     let mut list = vec![self.parse_expr()?];
@@ -1186,6 +1239,7 @@ impl Parser {
                 }
             }
             InfixKind::Binary => {
+                let loc = self.here();
                 let op = match self.next() {
                     Token::Op(o) => o,
                     _ => unreachable!(),
@@ -1198,14 +1252,16 @@ impl Parser {
                     && self.peek_n(1) == &Token::LParen
                 {
                     let all = self.next().is_keyword("all");
+                    let qloc = self.here();
                     self.expect(&Token::LParen)?;
                     let q = self.parse_query()?;
                     self.expect(&Token::RParen)?;
                     return Ok(Expr::Function {
                         name: if all { format!("__all__{op}") } else { format!("__any__{op}") },
-                        args: vec![left, Expr::ScalarSubquery(Box::new(q))],
+                        args: vec![left, Expr::ScalarSubquery(Box::new(q), qloc)],
                         distinct: false,
                         star: false,
+                        loc,
                     });
                 }
                 let right = self.parse_expr_prec(rprec)?;
@@ -1235,53 +1291,49 @@ impl Parser {
                         return Err(PgError::new(
                             "42883",
                             format!("operator does not exist: {other}"),
-                        ))
+                        )
+                        .at_loc(loc))
                     }
                 };
-                Ok(Expr::Binary {
-                    op: bop,
-                    left: Box::new(left),
-                    right: Box::new(right),
-                })
+                Ok(Expr::Binary { op: bop, left: Box::new(left), right: Box::new(right), loc })
             }
         }
     }
 
     fn parse_primary(&mut self) -> Result<Expr> {
+        let loc = self.here();
         let t = self.next();
         match t {
-            Token::Integer(i) => Ok(Expr::Literal(Value::Int(i))),
+            Token::Integer(i) => Ok(Expr::Literal(Value::Int(i), loc)),
             Token::Number(n) => {
-                let scale = n
-                    .find('.')
-                    .filter(|_| !n.contains(['e', 'E']))
-                    .map(|p| (n.len() - p - 1) as u32);
-                let f: f64 = n.parse().map_err(|_| PgError::syntax(format!("invalid number {n}")))?;
-                Ok(Expr::Literal(Value::Numeric(f, scale.or(Some(0)).filter(|_| !n.contains(['e','E'])))))
+                let v = crate::types::parse_numeric_literal(&n)
+                    .ok_or_else(|| PgError::syntax(format!("invalid number {n}")).at_loc(loc))?;
+                Ok(Expr::Literal(v, loc))
             }
-            Token::String(s) => Ok(Expr::Literal(Value::Text(s))).map(|e| Expr::Cast {
-                expr: Box::new(e),
+            Token::String(s) => Ok(Expr::Cast {
+                expr: Box::new(Expr::Literal(Value::Text(s), loc)),
                 ty: DataType::Unknown,
+                loc,
             }),
             Token::Param(n) => Ok(Expr::Param(n)),
             Token::LParen => {
                 if self.at_kw("select") || self.at_kw("with") || self.at_kw("values") {
                     let q = self.parse_query()?;
                     self.expect(&Token::RParen)?;
-                    return Ok(Expr::ScalarSubquery(Box::new(q)));
+                    return Ok(Expr::ScalarSubquery(Box::new(q), loc));
                 }
                 let e = self.parse_expr()?;
                 if self.peek() == &Token::Comma {
-                    return Err(PgError::new("0A000", "row constructors are not supported yet"));
+                    return Err(PgError::new("0A000", "row constructors are not supported yet").at_loc(loc));
                 }
                 self.expect(&Token::RParen)?;
                 Ok(e)
             }
-            Token::QuotedIdent(name) => self.parse_ident_expr(name),
+            Token::QuotedIdent(name) => self.parse_ident_expr(name, loc),
             Token::Ident(kw) => match kw.as_str() {
-                "null" => Ok(Expr::Literal(Value::Null)),
-                "true" => Ok(Expr::Literal(Value::Bool(true))),
-                "false" => Ok(Expr::Literal(Value::Bool(false))),
+                "null" => Ok(Expr::Literal(Value::Null, loc)),
+                "true" => Ok(Expr::Literal(Value::Bool(true), loc)),
+                "false" => Ok(Expr::Literal(Value::Bool(false), loc)),
                 "case" => self.parse_case(),
                 "cast" => {
                     self.expect(&Token::LParen)?;
@@ -1289,53 +1341,63 @@ impl Parser {
                     self.expect_kw("as")?;
                     let (ty, _) = self.parse_type()?;
                     self.expect(&Token::RParen)?;
-                    Ok(Expr::Cast { expr: Box::new(e), ty })
+                    Ok(Expr::Cast { expr: Box::new(e), ty, loc })
                 }
                 "exists" => {
                     self.expect(&Token::LParen)?;
                     let q = self.parse_query()?;
                     self.expect(&Token::RParen)?;
-                    Ok(Expr::Exists { query: Box::new(q), negated: false })
+                    Ok(Expr::Exists { query: Box::new(q), negated: false, loc })
                 }
                 // typed literals: int 'x', text 'x', etc.
-                "int" | "integer" | "int4" | "int8" | "bigint" | "smallint" | "text" | "boolean"
-                | "bool" | "real" | "float8" | "float4" | "numeric" | "varchar" | "double"
+                "int" | "integer" | "int4" | "int8" | "int2" | "bigint" | "smallint" | "text" | "boolean"
+                | "bool" | "real" | "float8" | "float4" | "numeric" | "decimal" | "varchar" | "double" | "char"
+                | "character" | "uuid"
                     if matches!(self.peek(), Token::String(_))
                         || (kw == "double" && self.at_kw("precision")) =>
                 {
                     self.pos -= 1;
                     let (ty, _) = self.parse_type()?;
+                    let sloc = self.here();
                     let s = match self.next() {
                         Token::String(s) => s,
                         _ => return Err(self.unexpected()),
                     };
                     Ok(Expr::Cast {
-                        expr: Box::new(Expr::Literal(Value::Text(s))),
+                        expr: Box::new(Expr::Cast {
+                            expr: Box::new(Expr::Literal(Value::Text(s), sloc)),
+                            ty: DataType::Unknown,
+                            loc: sloc,
+                        }),
                         ty,
+                        loc,
                     })
                 }
-                "current_date" | "current_timestamp" | "current_user" | "session_user"
-                | "current_schema" | "current_catalog" | "localtimestamp" => {
-                    Ok(Expr::Function { name: kw, args: vec![], distinct: false, star: false })
+                "current_date" | "current_timestamp" | "current_user" | "session_user" | "current_catalog"
+                | "localtimestamp" | "user" => {
+                    Ok(Expr::Function { name: kw, args: vec![], distinct: false, star: false, loc })
                 }
-                "trim" if self.peek() == &Token::LParen => self.parse_trim(),
+                "current_schema" if self.peek() != &Token::LParen => {
+                    Ok(Expr::Function { name: kw, args: vec![], distinct: false, star: false, loc })
+                }
+                "trim" if self.peek() == &Token::LParen => self.parse_trim(loc),
                 "position" if self.peek() == &Token::LParen => {
                     self.next();
                     let sub = self.parse_expr_prec(PREC_IN + 1)?;
                     self.expect_kw("in")?;
                     let s = self.parse_expr()?;
                     self.expect(&Token::RParen)?;
-                    Ok(Expr::Function { name: "strpos".into(), args: vec![s, sub], distinct: false, star: false })
+                    Ok(Expr::Function { name: "position".into(), args: vec![s, sub], distinct: false, star: false, loc })
                 }
-                "substring" if self.peek() == &Token::LParen => self.parse_substring(),
+                "substring" if self.peek() == &Token::LParen => self.parse_substring(loc),
                 "extract" if self.peek() == &Token::LParen => {
-                    Err(PgError::new("0A000", "date/time types are not supported yet"))
+                    Err(PgError::new("0A000", "date/time types are not supported yet").at_loc(loc))
                 }
                 _ if RESERVED.contains(&kw.as_str()) && self.peek() != &Token::LParen => {
                     self.pos -= 1;
                     Err(self.unexpected())
                 }
-                _ => self.parse_ident_expr(kw),
+                _ => self.parse_ident_expr(kw, loc),
             },
             _ => {
                 self.pos -= 1;
@@ -1344,7 +1406,7 @@ impl Parser {
         }
     }
 
-    fn parse_trim(&mut self) -> Result<Expr> {
+    fn parse_trim(&mut self, loc: Loc) -> Result<Expr> {
         self.expect(&Token::LParen)?;
         let name = if self.eat_kw("leading") {
             "ltrim"
@@ -1361,7 +1423,7 @@ impl Parser {
                 chars = Some(e);
             } else {
                 self.expect(&Token::RParen)?;
-                return Ok(Expr::Function { name: name.into(), args: vec![e], distinct: false, star: false });
+                return Ok(Expr::Function { name: name.into(), args: vec![e], distinct: false, star: false, loc });
             }
         }
         let s = self.parse_expr()?;
@@ -1370,10 +1432,10 @@ impl Parser {
         if let Some(c) = chars {
             args.push(c);
         }
-        Ok(Expr::Function { name: name.into(), args, distinct: false, star: false })
+        Ok(Expr::Function { name: name.into(), args, distinct: false, star: false, loc })
     }
 
-    fn parse_substring(&mut self) -> Result<Expr> {
+    fn parse_substring(&mut self, loc: Loc) -> Result<Expr> {
         self.expect(&Token::LParen)?;
         let s = self.parse_expr()?;
         let mut args = vec![s];
@@ -1386,24 +1448,25 @@ impl Parser {
             if self.eat_kw("from") {
                 args.push(self.parse_expr()?);
             } else {
-                args.push(Expr::Literal(Value::Int(1)));
+                args.push(Expr::Literal(Value::Int(1), Loc::none()));
             }
             if self.eat_kw("for") {
                 args.push(self.parse_expr()?);
             }
         }
         self.expect(&Token::RParen)?;
-        Ok(Expr::Function { name: "substr".into(), args, distinct: false, star: false })
+        Ok(Expr::Function { name: "substring".into(), args, distinct: false, star: false, loc })
     }
 
-    fn parse_ident_expr(&mut self, first: String) -> Result<Expr> {
+    fn parse_ident_expr(&mut self, first: String, loc: Loc) -> Result<Expr> {
         if self.peek() == &Token::LParen {
             self.next();
-            let mut name = first;
+            let name = first.to_lowercase();
             // count(*)
             if self.eat_op("*") {
                 self.expect(&Token::RParen)?;
-                return Ok(Expr::Function { name, args: vec![], distinct: false, star: true });
+                let f = Expr::Function { name, args: vec![], distinct: false, star: true, loc };
+                return self.parse_agg_suffix(f);
             }
             let distinct = self.eat_kw("distinct");
             if !distinct {
@@ -1418,33 +1481,46 @@ impl Parser {
                     }
                 }
                 if self.at_kws_order_by() {
-                    return Err(PgError::new("0A000", "ORDER BY in aggregate calls is not supported yet"));
+                    return Err(PgError::new("0A000", "ORDER BY in aggregate calls is not supported yet").at_loc(loc));
                 }
                 self.expect(&Token::RParen)?;
             }
-            if self.at_kw("filter") || self.at_kw("over") {
-                return Err(PgError::new(
-                    "0A000",
-                    format!("{} clause is not supported yet", token_text(self.peek()).to_uppercase()),
-                ));
-            }
-            name = name.to_lowercase();
-            return Ok(Expr::Function { name, args, distinct, star: false });
+            let f = Expr::Function { name, args, distinct, star: false, loc };
+            return self.parse_agg_suffix(f);
         }
         if self.eat(&Token::Dot) {
             let mut second = self.ident()?;
             // schema.table.column
             if self.eat(&Token::Dot) {
                 let third = self.ident()?;
-                return Ok(Expr::Column { table: Some(second), name: third });
+                return Ok(Expr::Column { table: Some(second), name: third, loc });
             }
             if self.peek() == &Token::LParen {
                 // schema-qualified function, e.g. pg_catalog.lower(x)
-                return self.parse_ident_expr(std::mem::take(&mut second));
+                return self.parse_ident_expr(std::mem::take(&mut second), loc);
             }
-            return Ok(Expr::Column { table: Some(first), name: second });
+            return Ok(Expr::Column { table: Some(first), name: second, loc });
         }
-        Ok(Expr::Column { table: None, name: first })
+        Ok(Expr::Column { table: None, name: first, loc })
+    }
+
+    /// FILTER (WHERE ...) after an aggregate call; OVER is not supported yet.
+    fn parse_agg_suffix(&mut self, f: Expr) -> Result<Expr> {
+        if self.at_kw("filter") && self.peek_n(1) == &Token::LParen {
+            self.next();
+            self.next();
+            self.expect_kw("where")?;
+            let cond = self.parse_expr()?;
+            self.expect(&Token::RParen)?;
+            let Expr::Function { name, mut args, distinct, star, loc } = f else { unreachable!() };
+            // encoded as an extra trailing argument of a "__filter__" wrapper
+            args.push(cond);
+            return Ok(Expr::Function { name: format!("__filter__{name}"), args, distinct, star, loc });
+        }
+        if self.at_kw("over") {
+            return Err(PgError::new("0A000", "OVER clause is not supported yet").at_loc(self.here()));
+        }
+        Ok(f)
     }
 
     fn at_kws_order_by(&self) -> bool {

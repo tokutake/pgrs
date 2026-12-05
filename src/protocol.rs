@@ -117,11 +117,13 @@ impl<'a> Reader<'a> {
 }
 
 struct Prepared {
+    sql: String,
     stmt: Statement,
     param_types: Vec<u32>,
 }
 
 struct Portal {
+    sql: String,
     stmt: Statement,
     params: Vec<Value>,
     result_formats: Vec<i16>,
@@ -136,6 +138,8 @@ struct Connection {
     prepared: HashMap<String, Prepared>,
     portals: HashMap<String, Portal>,
     pid: u32,
+    /// Query text that error positions refer to.
+    cur_sql: String,
 }
 
 impl Connection {
@@ -149,6 +153,7 @@ impl Connection {
             session: Session::new(engine),
             prepared: HashMap::new(),
             portals: HashMap::new(),
+            cur_sql: String::new(),
             pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
         })
     }
@@ -313,10 +318,24 @@ impl Connection {
     }
 
     fn send_error(&mut self, e: &PgError) -> std::io::Result<()> {
-        self.send_notice_or_error(b'E', e.severity, &e.code, &e.message, e.detail.as_deref(), e.hint.as_deref())
+        // The protocol reports 1-based character positions.
+        let pos = e.position.map(|b| {
+            let b = b.min(self.cur_sql.len());
+            let mut b = b;
+            while !self.cur_sql.is_char_boundary(b) {
+                b -= 1;
+            }
+            self.cur_sql[..b].chars().count() + 1
+        });
+        self.send_notice_or_error_pos(b'E', e.severity, &e.code, &e.message, e.detail.as_deref(), e.hint.as_deref(), pos)
     }
 
     fn send_notice_or_error(&mut self, tag: u8, severity: &str, code: &str, msg: &str, detail: Option<&str>, hint: Option<&str>) -> std::io::Result<()> {
+        self.send_notice_or_error_pos(tag, severity, code, msg, detail, hint, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_notice_or_error_pos(&mut self, tag: u8, severity: &str, code: &str, msg: &str, detail: Option<&str>, hint: Option<&str>, pos: Option<usize>) -> std::io::Result<()> {
         let mut m = Msg::new(tag);
         m.u8(b'S').cstr(severity);
         m.u8(b'V').cstr(severity);
@@ -327,6 +346,9 @@ impl Connection {
         }
         if let Some(h) = hint {
             m.u8(b'H').cstr(h);
+        }
+        if let Some(p) = pos {
+            m.u8(b'P').cstr(&p.to_string());
         }
         m.u8(0);
         self.send(&m)
@@ -384,6 +406,7 @@ impl Connection {
         if sql.trim().trim_matches(';').trim().is_empty() {
             return self.send(&Msg::new(b'I'));
         }
+        self.cur_sql = sql.to_string();
         let results = self.session.execute(sql);
         for r in results {
             match r {
@@ -416,6 +439,7 @@ impl Connection {
         for _ in 0..n {
             param_types.push(r.i32()? as u32);
         }
+        self.cur_sql = sql.clone();
         let stmt = match Session::parse(&sql) {
             Ok(s) => s,
             Err(e) => return Ok(Err(e)),
@@ -423,7 +447,7 @@ impl Connection {
         if !name.is_empty() && self.prepared.contains_key(&name) {
             return Ok(Err(PgError::new("42P05", format!("prepared statement \"{name}\" already exists"))));
         }
-        self.prepared.insert(name, Prepared { stmt, param_types });
+        self.prepared.insert(name, Prepared { sql, stmt, param_types });
         self.send(&Msg::new(b'1'))?;
         Ok(Ok(()))
     }
@@ -467,7 +491,9 @@ impl Connection {
             result_formats.push(r.i16()?);
         }
         let stmt = prep.stmt.clone();
-        self.portals.insert(portal, Portal { stmt, params, result_formats, described_cols: None });
+        let sql = prep.sql.clone();
+        self.cur_sql = sql.clone();
+        self.portals.insert(portal, Portal { sql, stmt, params, result_formats, described_cols: None });
         self.send(&Msg::new(b'2'))?;
         Ok(Ok(()))
     }
@@ -481,6 +507,7 @@ impl Connection {
                 return Ok(Err(PgError::new("26000", format!("prepared statement \"{name}\" does not exist"))));
             };
             let stmt = prep.stmt.clone();
+            self.cur_sql = prep.sql.clone();
             let declared = prep.param_types.clone();
             let (ptypes, cols) = match self.session.describe(&stmt) {
                 Ok(d) => d,
@@ -509,6 +536,7 @@ impl Connection {
                 return Ok(Err(PgError::new("34000", format!("portal \"{name}\" does not exist"))));
             };
             let stmt = portal.stmt.clone();
+            self.cur_sql = portal.sql.clone();
             let formats = portal.result_formats.clone();
             let cols = match self.session.describe(&stmt) {
                 Ok((_, c)) => c,
@@ -537,6 +565,7 @@ impl Connection {
             return Ok(Ok(()));
         }
         let stmt = portal.stmt.clone();
+        self.cur_sql = portal.sql.clone();
         let params = portal.params.clone();
         let formats = portal.result_formats.clone();
         match self.session.run_statement(&stmt, &params) {

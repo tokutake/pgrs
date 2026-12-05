@@ -57,6 +57,7 @@ impl Enc {
             DataType::Varchar(n) => (9, n.map(|n| n + 1).unwrap_or(0)),
             DataType::Char(n) => (10, n.map(|n| n + 1).unwrap_or(0)),
             DataType::Unknown => (11, 0),
+            DataType::Uuid => (12, 0),
         };
         self.u8(tag);
         self.u32(len);
@@ -77,10 +78,9 @@ impl Enc {
                 self.u8(3);
                 self.f64(*f);
             }
-            Value::Numeric(f, s) => {
+            Value::Numeric(n) => {
                 self.u8(4);
-                self.f64(*f);
-                self.u32(s.map(|s| s + 1).unwrap_or(0));
+                self.str(&n.to_string());
             }
             Value::Text(s) => {
                 self.u8(5);
@@ -160,6 +160,7 @@ impl<'a> Dec<'a> {
             8 => DataType::Text,
             9 => DataType::Varchar(n),
             10 => DataType::Char(n),
+            12 => DataType::Uuid,
             11 => DataType::Unknown,
             _ => return Err(corrupt()),
         })
@@ -170,11 +171,7 @@ impl<'a> Dec<'a> {
             1 => Value::Bool(self.u8()? != 0),
             2 => Value::Int(self.i64()?),
             3 => Value::Float(self.f64()?),
-            4 => {
-                let f = self.f64()?;
-                let s = self.u32()?;
-                Value::Numeric(f, if s == 0 { None } else { Some(s - 1) })
-            }
+            4 => Value::Numeric(crate::numeric::Numeric::parse(&self.str()?).map_err(|_| corrupt())?),
             5 => Value::Text(self.str()?),
             _ => return Err(corrupt()),
         })
@@ -221,7 +218,7 @@ mod tests {
             Value::Bool(true),
             Value::Int(-5),
             Value::Float(1.5),
-            Value::Numeric(2.25, Some(2)),
+            Value::Numeric(crate::numeric::Numeric::parse("2.25").unwrap()),
             Value::Text("héllo".into()),
         ];
         let mut e = Enc::new();

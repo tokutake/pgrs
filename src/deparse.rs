@@ -30,16 +30,16 @@ fn type_sql(t: DataType) -> String {
 
 pub fn expr_to_sql(e: &Expr) -> String {
     match e {
-        Expr::Literal(v) => literal(v),
-        Expr::Column { table: Some(t), name } => format!("{}.{}", quote_ident(t), quote_ident(name)),
-        Expr::Column { table: None, name } => quote_ident(name),
+        Expr::Literal(v, _) => literal(v),
+        Expr::Column { table: Some(t), name, .. } => format!("{}.{}", quote_ident(t), quote_ident(name)),
+        Expr::Column { table: None, name, .. } => quote_ident(name),
         Expr::Param(n) => format!("${n}"),
-        Expr::Unary { op, expr } => match op {
+        Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => format!("(NOT {})", expr_to_sql(expr)),
             UnaryOp::Neg => format!("(- {})", expr_to_sql(expr)),
             UnaryOp::Plus => format!("(+ {})", expr_to_sql(expr)),
         },
-        Expr::Binary { op, left, right } => {
+        Expr::Binary { op, left, right, .. } => {
             format!("({} {} {})", expr_to_sql(left), op.symbol(), expr_to_sql(right))
         }
         Expr::IsNull { expr, negated } => {
@@ -96,9 +96,9 @@ pub fn expr_to_sql(e: &Expr) -> String {
             s.push_str(" END");
             s
         }
-        Expr::Cast { expr, ty: DataType::Unknown } => expr_to_sql(expr),
-        Expr::Cast { expr, ty } => format!("CAST({} AS {})", expr_to_sql(expr), type_sql(*ty)),
-        Expr::Function { name, args, distinct, star } => {
+        Expr::Cast { expr, ty: DataType::Unknown, .. } => expr_to_sql(expr),
+        Expr::Cast { expr, ty, .. } => format!("CAST({} AS {})", expr_to_sql(expr), type_sql(*ty)),
+        Expr::Function { name, args, distinct, star, .. } => {
             if *star {
                 return format!("{name}(*)");
             }
@@ -110,7 +110,7 @@ pub fn expr_to_sql(e: &Expr) -> String {
             )
         }
         // Subqueries are rejected in DEFAULT expressions before we get here.
-        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => "NULL".into(),
+        Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(..) => "NULL".into(),
     }
 }
 

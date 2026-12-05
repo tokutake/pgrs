@@ -15,6 +15,8 @@ use crate::types::{DataType, Value, NUMERIC};
 struct CteInfo {
     id: usize,
     cols: Vec<ColInfo>,
+    /// the self-reference inside a recursive CTE (reads the work table)
+    work: bool,
 }
 
 struct AggState {
@@ -43,6 +45,11 @@ pub struct Planner<'a> {
     pub param_types: Vec<DataType>,
     /// Output aliases of the current select list (for GROUP BY alias lookup).
     _dummy: (),
+    /// Clause being bound, for "aggregate functions are not allowed in ...".
+    expr_kind: Option<&'static str>,
+    /// Keep unknown-type output columns unresolved (set-operation leaves,
+    /// INSERT ... SELECT); consumed by the next plan_select.
+    pub keep_unknown: bool,
 }
 
 pub struct PlannedQuery {
@@ -51,6 +58,7 @@ pub struct PlannedQuery {
 }
 
 fn is_agg_name(n: &str) -> bool {
+    let n = n.strip_prefix("__filter__").unwrap_or(n);
     matches!(n, "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "string_agg")
 }
 
@@ -58,7 +66,7 @@ fn is_agg_name(n: &str) -> bool {
 fn contains_agg(e: &Expr) -> bool {
     match e {
         Expr::Function { name, args, .. } => is_agg_name(name) || args.iter().any(contains_agg),
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Param(_) => false,
+        Expr::Literal(..) | Expr::Column { .. } | Expr::Param(_) => false,
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::Cast { expr, .. } => {
             contains_agg(expr)
         }
@@ -68,7 +76,7 @@ fn contains_agg(e: &Expr) -> bool {
         Expr::Between { expr, low, high, .. } => contains_agg(expr) || contains_agg(low) || contains_agg(high),
         Expr::InList { expr, list, .. } => contains_agg(expr) || list.iter().any(contains_agg),
         Expr::InSubquery { expr, .. } => contains_agg(expr),
-        Expr::Exists { .. } | Expr::ScalarSubquery(_) => false,
+        Expr::Exists { .. } | Expr::ScalarSubquery(..) => false,
         Expr::Like { expr, pattern, .. } => contains_agg(expr) || contains_agg(pattern),
         Expr::Case { operand, whens, else_expr } => {
             operand.as_deref().is_some_and(contains_agg)
@@ -93,6 +101,8 @@ impl<'a> Planner<'a> {
             sub_frames: Vec::new(),
             param_types: Vec::new(),
             _dummy: (),
+            expr_kind: None,
+            keep_unknown: false,
         }
     }
 
@@ -139,7 +149,11 @@ impl<'a> Planner<'a> {
                 if let Some(t) = table {
                     // table exists at this level but not column?
                     if level.scope.cols.iter().any(|c| c.table.as_deref() == Some(t)) {
-                        return Err(PgError::new("42703", format!("column {t}.{name} does not exist")));
+                        let mut err = PgError::new("42703", format!("column {t}.{name} does not exist"));
+                        if let Some(h) = self.fuzzy_column_hint(table, name) {
+                            err = err.with_hint(h);
+                        }
+                        return Err(err);
                     }
                 }
                 continue;
@@ -175,6 +189,14 @@ impl<'a> Planner<'a> {
         let full = match table {
             Some(t) => {
                 if !self.levels.iter().any(|l| l.scope.cols.iter().any(|c| c.table.as_deref() == Some(t))) {
+                    // referenced by its real name although it has an alias?
+                    let aliased = self.levels.iter().rev().find_map(|l| {
+                        l.scope.cols.iter().find(|c| c.relname.as_deref() == Some(t) && c.table.as_deref() != Some(t)).and_then(|c| c.table.clone())
+                    });
+                    if let Some(alias) = aliased {
+                        return Err(PgError::new("42P01", format!("invalid reference to FROM-clause entry for table \"{t}\""))
+                            .with_hint(format!("Perhaps you meant to reference the table alias \"{alias}\".")));
+                    }
                     return Err(PgError::new(
                         "42P01",
                         format!("missing FROM-clause entry for table \"{t}\""),
@@ -184,18 +206,75 @@ impl<'a> Planner<'a> {
             }
             None => name.to_string(),
         };
-        Err(PgError::new("42703", format!("column \"{full}\" does not exist")))
+        let mut err = PgError::new("42703", format!("column \"{full}\" does not exist"));
+        if table.is_some() {
+            err.message = format!("column {full} does not exist");
+        }
+        if let Some(h) = self.fuzzy_column_hint(table, name) {
+            err = err.with_hint(h);
+        }
+        Err(err)
+    }
+
+    /// errorMissingColumn(): suggest columns within a small edit distance.
+    fn fuzzy_column_hint(&self, table: Option<&str>, name: &str) -> Option<String> {
+        const MAX_FUZZY_DISTANCE: usize = 3;
+        let mut best = MAX_FUZZY_DISTANCE + 1;
+        let mut found: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for level in self.levels.iter().rev() {
+            for c in &level.scope.cols {
+                let Some(alias) = &c.table else { continue };
+                if c.unqualified_only || !seen.insert((alias.clone(), c.name.clone())) {
+                    continue;
+                }
+                let penalty = match table {
+                    Some(t) if t != alias => levenshtein(t, alias),
+                    _ => 0,
+                };
+                if penalty > MAX_FUZZY_DISTANCE {
+                    continue;
+                }
+                let d = levenshtein(&c.name, name);
+                if d > name.chars().count() / 2 {
+                    continue;
+                }
+                let d = d + penalty;
+                if d < best {
+                    best = d;
+                    found = vec![(alias.clone(), c.name.clone())];
+                } else if d == best && !found.is_empty() {
+                    if found.len() >= 2 {
+                        found.clear();
+                        best = d.saturating_sub(1);
+                    } else {
+                        found.push((alias.clone(), c.name.clone()));
+                    }
+                }
+            }
+        }
+        match found.as_slice() {
+            [(t, c)] => Some(format!("Perhaps you meant to reference the column \"{t}.{c}\".")),
+            [(t1, c1), (t2, c2)] => Some(format!(
+                "Perhaps you meant to reference the column \"{t1}.{c1}\" or the column \"{t2}.{c2}\"."
+            )),
+            _ => None,
+        }
     }
 
     // ------------------------------------------------------------ expressions
 
     pub fn bind_expr(&mut self, e: &Expr) -> Result<(BExpr, DataType)> {
+        self.bind_expr_inner(e).map_err(|err| err.at_loc(expr_loc(e)))
+    }
+
+    fn bind_expr_inner(&mut self, e: &Expr) -> Result<(BExpr, DataType)> {
         // Whole-expression match against GROUP BY expressions.
         if let Some(level) = self.levels.last() {
             if let Some(agg) = &level.agg {
                 if !agg.in_agg_arg {
                     if let Some(gi) = agg.group_ast.iter().position(|g| g == e) {
-                        if !matches!(e, Expr::Literal(_)) {
+                        if !matches!(e, Expr::Literal(..)) {
                             return Ok((BExpr::Col { depth: 0, idx: gi }, agg.group_types[gi]));
                         }
                     }
@@ -203,7 +282,11 @@ impl<'a> Planner<'a> {
             }
         }
         match e {
-            Expr::Literal(v) => {
+            Expr::Cast { expr: inner, ty: DataType::Unknown, .. } if matches!(inner.as_ref(), Expr::Literal(Value::Text(_), _)) => {
+                let Expr::Literal(Value::Text(t), loc) = inner.as_ref() else { unreachable!() };
+                Ok((BExpr::UnknownLit(t.clone(), loc.0), DataType::Unknown))
+            }
+            Expr::Literal(v, _) => {
                 let ty = match v {
                     Value::Null => DataType::Unknown,
                     Value::Bool(_) => DataType::Bool,
@@ -220,7 +303,7 @@ impl<'a> Planner<'a> {
                 };
                 Ok((BExpr::Const(v.clone()), ty))
             }
-            Expr::Column { table, name } => self.resolve_column(table.as_deref(), name),
+            Expr::Column { table, name, .. } => self.resolve_column(table.as_deref(), name),
             Expr::Param(n) => {
                 let i = *n as usize;
                 if i == 0 {
@@ -231,7 +314,7 @@ impl<'a> Planner<'a> {
                 }
                 Ok((BExpr::Param(i - 1), self.param_types[i - 1]))
             }
-            Expr::Unary { op, expr } => {
+            Expr::Unary { op, expr, .. } => {
                 let (b, ty) = self.bind_expr(expr)?;
                 match op {
                     UnaryOp::Not => {
@@ -240,7 +323,7 @@ impl<'a> Planner<'a> {
                     }
                     _ => {
                         let (b, ty) = if ty == DataType::Unknown {
-                            (self.cast_unknown(b, NUMERIC), NUMERIC)
+                            (self.cast_unknown(b, NUMERIC)?, NUMERIC)
                         } else {
                             (b, ty)
                         };
@@ -254,7 +337,7 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
-            Expr::Binary { op, left, right } => self.bind_binary(*op, left, right),
+            Expr::Binary { op, left, right, .. } => self.bind_binary(*op, left, right),
             Expr::IsNull { expr, negated } => {
                 let (b, _) = self.bind_expr(expr)?;
                 Ok((BExpr::IsNull { expr: Box::new(b), negated: *negated }, DataType::Bool))
@@ -269,10 +352,11 @@ impl<'a> Planner<'a> {
                 Ok((BExpr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, DataType::Bool))
             }
             Expr::Between { expr, low, high, negated } => {
-                let ge = Expr::Binary { op: BinaryOp::GtEq, left: expr.clone(), right: low.clone() };
-                let le = Expr::Binary { op: BinaryOp::LtEq, left: expr.clone(), right: high.clone() };
-                let and = Expr::Binary { op: BinaryOp::And, left: Box::new(ge), right: Box::new(le) };
-                let e = if *negated { Expr::Unary { op: UnaryOp::Not, expr: Box::new(and) } } else { and };
+                let n = Loc::none();
+                let ge = Expr::Binary { op: BinaryOp::GtEq, left: expr.clone(), right: low.clone(), loc: n };
+                let le = Expr::Binary { op: BinaryOp::LtEq, left: expr.clone(), right: high.clone(), loc: n };
+                let and = Expr::Binary { op: BinaryOp::And, left: Box::new(ge), right: Box::new(le), loc: n };
+                let e = if *negated { Expr::Unary { op: UnaryOp::Not, expr: Box::new(and), loc: n } } else { and };
                 self.bind_expr(&e)
             }
             Expr::InList { expr, list, negated } => {
@@ -300,23 +384,23 @@ impl<'a> Planner<'a> {
                 }
                 Ok((BExpr::InList { expr: Box::new(b), list: out, negated: *negated }, DataType::Bool))
             }
-            Expr::InSubquery { expr, query, negated } => {
+            Expr::InSubquery { expr, query, negated, .. } => {
                 let (b, ty) = self.bind_expr(expr)?;
                 let (sub, cols) = self.bind_subquery(query)?;
                 if cols.len() != 1 {
                     return Err(PgError::new("42601", "subquery has too many columns"));
                 }
-                let b = if ty == DataType::Unknown { self.cast_unknown(b, cols[0].ty) } else { b };
+                let b = if ty == DataType::Unknown { self.cast_unknown(b, cols[0].ty)? } else { b };
                 if DataType::common(ty, cols[0].ty).is_none() {
                     return Err(type_mismatch("=", ty, cols[0].ty));
                 }
                 Ok((BExpr::InSub { expr: Box::new(b), sub: Box::new(sub), negated: *negated }, DataType::Bool))
             }
-            Expr::Exists { query, negated } => {
+            Expr::Exists { query, negated, .. } => {
                 let (sub, _) = self.bind_subquery(query)?;
                 Ok((BExpr::Exists { sub: Box::new(sub), negated: *negated }, DataType::Bool))
             }
-            Expr::ScalarSubquery(q) => {
+            Expr::ScalarSubquery(q, _) => {
                 let (sub, cols) = self.bind_subquery(q)?;
                 if cols.len() != 1 {
                     return Err(PgError::new("42601", "subquery must return only one column"));
@@ -334,8 +418,16 @@ impl<'a> Planner<'a> {
                 ))
             }
             Expr::Case { operand, whens, else_expr } => self.bind_case(operand.as_deref(), whens, else_expr.as_deref()),
-            Expr::Cast { expr, ty } => {
+            Expr::Cast { expr, ty, .. } => {
                 let (b, from) = self.bind_expr(expr)?;
+                if let BExpr::UnknownLit(..) = &b {
+                    if *ty == DataType::Unknown {
+                        return Ok((b, DataType::Unknown));
+                    }
+                    let c = self.cast_unknown(b, *ty)?;
+                    let c = if ty.without_typmod() != *ty { BExpr::Cast { expr: Box::new(c), ty: *ty } } else { c };
+                    return Ok((c, *ty));
+                }
                 if *ty == DataType::Unknown {
                     // bare string literal: stays "unknown" until context decides
                     return Ok((b, if from == DataType::Unknown { DataType::Unknown } else { from }));
@@ -346,6 +438,13 @@ impl<'a> Planner<'a> {
                     }
                 }
                 check_castable(from, *ty)?;
+                let b = if matches!(from, DataType::Char(_)) && matches!(ty, DataType::Text | DataType::Varchar(_)) { bpchar_trim(b) } else { b };
+                // float4 -> numeric keeps 6 significant digits (float4_numeric)
+                let b = if from == DataType::Float4 && matches!(ty, DataType::Numeric(_)) {
+                    BExpr::Func { name: "__float4_numeric__".into(), args: vec![b], ty: NUMERIC }
+                } else {
+                    b
+                };
                 Ok((BExpr::Cast { expr: Box::new(b), ty: *ty }, *ty))
             }
             Expr::Function { name, args, .. } if name.starts_with("__any__") || name.starts_with("__all__") => {
@@ -361,7 +460,7 @@ impl<'a> Planner<'a> {
                     _ => return Err(PgError::syntax("bad ANY/ALL operator")),
                 };
                 let (b, ty) = self.bind_expr(&args[0])?;
-                let Expr::ScalarSubquery(q) = &args[1] else { unreachable!() };
+                let Expr::ScalarSubquery(q, _) = &args[1] else { unreachable!() };
                 let (sub, cols) = self.bind_subquery(q)?;
                 if cols.len() != 1 {
                     return Err(PgError::new("42601", "subquery has too many columns"));
@@ -369,24 +468,35 @@ impl<'a> Planner<'a> {
                 if DataType::common(ty, cols[0].ty).is_none() {
                     return Err(type_mismatch(opname, ty, cols[0].ty));
                 }
-                let b = if ty == DataType::Unknown { self.cast_unknown(b, cols[0].ty) } else { b };
+                let b = if ty == DataType::Unknown { self.cast_unknown(b, cols[0].ty)? } else { b };
                 Ok((BExpr::AnyAll { op, all, expr: Box::new(b), sub: Box::new(sub) }, DataType::Bool))
             }
-            Expr::Function { name, args, distinct, star } => self.bind_function(e, name, args, *distinct, *star),
+            Expr::Function { name, args, distinct, star, .. } => self.bind_function(e, name, args, *distinct, *star),
         }
     }
 
-    fn cast_unknown(&mut self, b: BExpr, ty: DataType) -> BExpr {
+    /// Coerce an unknown-typed expression. String literals are converted
+    /// right away (as PostgreSQL does), reporting errors at the literal.
+    pub fn cast_unknown(&mut self, b: BExpr, ty: DataType) -> Result<BExpr> {
         if let BExpr::Param(i) = &b {
             if self.param_types[*i] == DataType::Unknown {
                 self.param_types[*i] = ty;
             }
         }
         if ty == DataType::Unknown {
-            return b;
+            return Ok(b);
         }
-        // fold constant casts eagerly would hide errors' timing; keep as cast
-        BExpr::Cast { expr: Box::new(b), ty }
+        if let BExpr::UnknownLit(text, loc) = b {
+            // The input function runs without the typmod; length/precision
+            // coercion happens afterwards (and reports no position).
+            let base = ty.without_typmod();
+            let v = Value::Text(text).cast(base).map_err(|e| match loc {
+                Some(p) => e.at(p),
+                None => e,
+            })?;
+            return Ok(BExpr::Const(v));
+        }
+        Ok(BExpr::Cast { expr: Box::new(b), ty })
     }
 
     /// Implicit coercion of an expression to `to`.
@@ -395,9 +505,12 @@ impl<'a> Planner<'a> {
             return Ok(b);
         }
         if from == DataType::Unknown {
-            return Ok(self.cast_unknown(b, to));
+            return self.cast_unknown(b, to);
         }
         let ok = (from.is_numeric() && to.is_numeric()) || (from.is_string() && to.is_string());
+        if ok && matches!(from, DataType::Char(_)) && !matches!(to, DataType::Char(_)) {
+            return Ok(BExpr::Cast { expr: Box::new(bpchar_trim(b)), ty: to });
+        }
         if !ok {
             if to == DataType::Bool {
                 return Err(PgError::new(
@@ -428,6 +541,9 @@ impl<'a> Planner<'a> {
         } else {
             r
         };
+        if matches!(common, DataType::Char(_)) {
+            return Ok((bpchar_trim(l), bpchar_trim(r), common));
+        }
         Ok((l, r, common))
     }
 
@@ -438,8 +554,8 @@ impl<'a> Planner<'a> {
                 let (l, lt) = self.bind_expr(left)?;
                 let (r, rt) = self.bind_expr(right)?;
                 let name = if op == And { "AND" } else { "OR" };
-                let l = self.coerce(l, lt, DataType::Bool, name)?;
-                let r = self.coerce(r, rt, DataType::Bool, name)?;
+                let l = self.coerce(l, lt, DataType::Bool, name).map_err(|e| e.at_loc(left.start_loc()))?;
+                let r = self.coerce(r, rt, DataType::Bool, name).map_err(|e| e.at_loc(right.start_loc()))?;
                 Ok((BExpr::Binary { op, left: Box::new(l), right: Box::new(r), ty: DataType::Bool }, DataType::Bool))
             }
             Eq | NotEq | Lt | LtEq | Gt | GtEq => {
@@ -452,8 +568,10 @@ impl<'a> Planner<'a> {
                 if !lt.is_string() && !rt.is_string() && lt != DataType::Unknown && rt != DataType::Unknown {
                     return Err(type_mismatch("||", lt, rt));
                 }
-                let l = if lt == DataType::Unknown { self.cast_unknown(l, DataType::Text) } else { l };
-                let r = if rt == DataType::Unknown { self.cast_unknown(r, DataType::Text) } else { r };
+                let l = if lt == DataType::Unknown { self.cast_unknown(l, DataType::Text)? } else { l };
+                let r = if rt == DataType::Unknown { self.cast_unknown(r, DataType::Text)? } else { r };
+                let l = if matches!(lt, DataType::Char(_)) { bpchar_trim(l) } else { l };
+                let r = if matches!(rt, DataType::Char(_)) { bpchar_trim(r) } else { r };
                 Ok((BExpr::Binary { op, left: Box::new(l), right: Box::new(r), ty: DataType::Text }, DataType::Text))
             }
             Add | Sub | Mul | Div | Mod | Pow => {
@@ -468,8 +586,8 @@ impl<'a> Planner<'a> {
                 if !lt2.is_numeric() || !rt2.is_numeric() {
                     return Err(type_mismatch(op.symbol(), lt, rt));
                 }
-                let l = if lt == DataType::Unknown { self.cast_unknown(l, lt2) } else { l };
-                let r = if rt == DataType::Unknown { self.cast_unknown(r, rt2) } else { r };
+                let l = if lt == DataType::Unknown { self.cast_unknown(l, lt2)? } else { l };
+                let r = if rt == DataType::Unknown { self.cast_unknown(r, rt2)? } else { r };
                 let mut ty = DataType::common(lt2, rt2).unwrap();
                 if ty == DataType::Int2 {
                     ty = DataType::Int2;
@@ -536,15 +654,19 @@ impl<'a> Planner<'a> {
             None => None,
         };
         let operand_b = match op {
-            Some((b, ot)) => Some(Box::new(if ot == DataType::Unknown { self.cast_unknown(b, DataType::Text) } else { b })),
+            Some((b, ot)) => Some(Box::new(if ot == DataType::Unknown { self.cast_unknown(b, DataType::Text)? } else { b })),
             None => None,
         };
         Ok((BExpr::Case { operand: operand_b, whens: whens_b, else_expr: else_b }, ty))
     }
 
     fn bind_function(&mut self, whole: &Expr, name: &str, args: &[Expr], distinct: bool, star: bool) -> Result<(BExpr, DataType)> {
+        if let Some(real) = name.strip_prefix("__filter__") {
+            let (cond, rest) = args.split_last().unwrap();
+            return self.bind_aggregate(whole, real, rest, distinct, star, Some(cond));
+        }
         if is_agg_name(name) {
-            return self.bind_aggregate(whole, name, args, distinct, star);
+            return self.bind_aggregate(whole, name, args, distinct, star, None);
         }
         if star || distinct {
             return Err(PgError::new("42809", format!("{name}(*) specified, but {name} is not an aggregate function")));
@@ -569,9 +691,9 @@ impl<'a> Planner<'a> {
             ("btrim" | "ltrim" | "rtrim", 2) => (vec![text, text], text),
             ("length" | "char_length" | "character_length" | "octet_length" | "ascii", 1) => (vec![text], DataType::Int4),
             ("chr", 1) => (vec![DataType::Int4], text),
-            ("strpos", 2) => (vec![text, text], DataType::Int4),
-            ("substr", 2) => (vec![text, DataType::Int4], text),
-            ("substr", 3) => (vec![text, DataType::Int4, DataType::Int4], text),
+            ("strpos" | "position", 2) => (vec![text, text], DataType::Int4),
+            ("substr" | "substring", 2) => (vec![text, DataType::Int4], text),
+            ("substr" | "substring", 3) => (vec![text, DataType::Int4, DataType::Int4], text),
             ("left" | "right" | "repeat", 2) => (vec![text, DataType::Int4], text),
             ("lpad" | "rpad", 2) => (vec![text, DataType::Int4], text),
             ("lpad" | "rpad", 3) => (vec![text, DataType::Int4, text], text),
@@ -601,6 +723,13 @@ impl<'a> Planner<'a> {
                 (vec![t], t)
             }
             ("round" | "trunc", 2) => (vec![NUMERIC, DataType::Int4], NUMERIC),
+            ("sqrt" | "exp" | "ln" | "log", 1) if matches!(types[0], DataType::Numeric(_)) => (vec![NUMERIC], NUMERIC),
+            ("log", 2) if types.iter().all(|t| t.is_numeric() || *t == DataType::Unknown) => (vec![NUMERIC, NUMERIC], NUMERIC),
+            ("power" | "pow", 2) if types.iter().any(|t| matches!(t, DataType::Numeric(_)))
+                && types.iter().all(|t| t.is_numeric() && !matches!(t, DataType::Float4 | DataType::Float8) || *t == DataType::Unknown) =>
+            {
+                (vec![NUMERIC, NUMERIC], NUMERIC)
+            }
             ("sqrt" | "exp" | "ln" | "cbrt" | "sin" | "cos" | "tan" | "degrees" | "radians", 1) => {
                 (vec![DataType::Float8], DataType::Float8)
             }
@@ -638,7 +767,7 @@ impl<'a> Planner<'a> {
             }
             ("pg_typeof", 1) => (vec![types[0]], text),
             ("to_hex", 1) => (vec![DataType::Int8], text),
-            ("gen_random_uuid", 0) => (vec![], text),
+            ("gen_random_uuid", 0) => (vec![], DataType::Uuid),
             ("__default__", 0) => return Err(PgError::new("42601", "DEFAULT is not allowed in this context")),
             _ => return Err(bad()),
         };
@@ -652,7 +781,7 @@ impl<'a> Planner<'a> {
             let b = if t == target {
                 b
             } else if t == DataType::Unknown {
-                self.cast_unknown(b, target)
+                self.cast_unknown(b, target)?
             } else if (t.is_numeric() && target.is_numeric()) || (t.is_string() && target.is_string()) {
                 BExpr::Cast { expr: Box::new(b), ty: target }
             } else if name == "concat" || name == "concat_ws" {
@@ -665,14 +794,22 @@ impl<'a> Planner<'a> {
         if name == "pg_typeof" {
             return Ok((out.pop().unwrap(), text));
         }
-        Ok((BExpr::Func { name: name.to_string(), args: out, ty: ret }, ret))
+        let fname = match name {
+            "position" => "strpos",
+            "substring" => "substr",
+            n => n,
+        };
+        Ok((BExpr::Func { name: fname.to_string(), args: out, ty: ret }, ret))
     }
 
-    fn bind_aggregate(&mut self, whole: &Expr, name: &str, args: &[Expr], distinct: bool, star: bool) -> Result<(BExpr, DataType)> {
+    fn bind_aggregate(&mut self, whole: &Expr, name: &str, args: &[Expr], distinct: bool, star: bool, filter: Option<&Expr>) -> Result<(BExpr, DataType)> {
         let li = self.levels.len().checked_sub(1);
         let has_agg_level = li.is_some_and(|i| self.levels[i].agg.is_some());
         if !has_agg_level {
-            return Err(PgError::new("42803", "aggregate functions are not allowed in this context"));
+            return Err(PgError::new(
+                "42803",
+                format!("aggregate functions are not allowed in {}", self.expr_kind.unwrap_or("this context")),
+            ));
         }
         let li = li.unwrap();
         {
@@ -691,15 +828,26 @@ impl<'a> Planner<'a> {
             for a in args {
                 bargs.push(self.bind_expr(a)?);
             }
-            Ok::<_, PgError>(bargs)
+            let f = match filter {
+                Some(c) => {
+                    let (b, t) = self.bind_expr(c)?;
+                    Some(self.coerce(b, t, DataType::Bool, "FILTER").map_err(|e| e.at_loc(expr_loc(c)))?)
+                }
+                None => None,
+            };
+            Ok::<_, PgError>((bargs, f))
         })();
         self.levels[li].agg.as_mut().unwrap().in_agg_arg = false;
-        let mut bargs = r?;
+        let (mut bargs, filter_b) = r?;
         let at = bargs.first().map(|(_, t)| *t);
         let bad = || {
             let names: Vec<String> = bargs_types(args.len(), at);
             PgError::new("42883", format!("function {name}({}) does not exist", names.join(", ")))
         };
+        if matches!(name, "sum" | "avg") && !star && at == Some(DataType::Unknown) {
+            return Err(PgError::new("42725", format!("function {name}(unknown) is not unique"))
+                .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."));
+        }
         let (func, ty) = match (name, star, bargs.len()) {
             ("count", true, 0) => (AggFunc::CountStar, DataType::Int8),
             ("count", false, 1) => (AggFunc::Count, DataType::Int8),
@@ -743,10 +891,10 @@ impl<'a> Planner<'a> {
         }
         if matches!(func, AggFunc::Sum | AggFunc::Avg) && at == Some(DataType::Unknown) {
             let (b, _) = bargs.remove(0);
-            bargs.insert(0, (self.cast_unknown(b, NUMERIC), NUMERIC));
+            bargs.insert(0, (self.cast_unknown(b, NUMERIC)?, NUMERIC));
         }
         let agg = self.levels[li].agg.as_mut().unwrap();
-        agg.aggs.push(AggSpec { func, args: bargs.into_iter().map(|(b, _)| b).collect(), distinct, ty });
+        agg.aggs.push(AggSpec { func, args: bargs.into_iter().map(|(b, _)| b).collect(), distinct, ty, filter: filter_b });
         agg.agg_types.push(ty);
         agg.agg_ast.push(whole.clone());
         let idx = agg.groups.len() + agg.aggs.len() - 1;
@@ -764,25 +912,105 @@ impl<'a> Planner<'a> {
 
     // ------------------------------------------------------------ queries
 
+    /// WITH RECURSIVE name AS (non-recursive term UNION [ALL] recursive term)
+    fn plan_recursive_cte(&mut self, cte: &Cte, id: usize) -> Result<PlannedQuery> {
+        let q = &cte.query;
+        let SetExpr::SetOp { op: SetOp::Union, all, left, right } = &q.body else {
+            return Err(PgError::new(
+                "42P19",
+                format!("recursive query \"{}\" does not have the form non-recursive-term UNION [ALL] recursive-term", cte.name),
+            )
+            .at_loc(cte.loc));
+        };
+        if !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
+            return Err(PgError::new("0A000", "ORDER BY/LIMIT/OFFSET in a recursive query is not implemented"));
+        }
+        let mut nonrec = match left.as_ref() {
+            SetExpr::Select(s) => self.plan_select(s, &[])?,
+            other => self.plan_set_expr(other)?,
+        };
+        for c in nonrec.cols.iter_mut() {
+            if c.ty == DataType::Unknown {
+                c.ty = DataType::Text;
+            }
+        }
+        let nonrec = apply_cte_columns(cte, nonrec)?;
+        // the recursive term sees the CTE as the work table
+        self.cte_frames.last_mut().unwrap().insert(cte.name.clone(), CteInfo { id, cols: nonrec.cols.clone(), work: true });
+        let rec = match right.as_ref() {
+            SetExpr::Select(s) => {
+                self.keep_unknown = true;
+                self.plan_select(s, &[])
+            }
+            other => self.plan_set_expr(other),
+        };
+        self.cte_frames.last_mut().unwrap().remove(&cte.name);
+        let mut rec = rec?;
+        if rec.cols.len() != nonrec.cols.len() {
+            return Err(PgError::new("42601", "each UNION query must have the same number of columns")
+                .at_loc(set_expr_first_loc(right)));
+        }
+        for (k, (a, b)) in nonrec.cols.iter().zip(rec.cols.clone()).enumerate() {
+            if b.ty == DataType::Unknown {
+                if self.coerce_output(&mut rec.plan, k, a.ty)? {
+                    rec.cols[k].ty = a.ty;
+                }
+                continue;
+            }
+            if a.ty.without_typmod() != b.ty.without_typmod() {
+                return Err(PgError::new(
+                    "42804",
+                    format!(
+                        "recursive query \"{}\" column {} has type {} in non-recursive term but type {} overall",
+                        cte.name,
+                        k + 1,
+                        a.ty.name(),
+                        DataType::common(a.ty, b.ty).unwrap_or(b.ty).name()
+                    ),
+                )
+                .with_hint("Cast the output of the non-recursive term to the correct type.")
+                .at_loc(set_expr_col_loc(left, k)));
+            }
+        }
+        let rec_plan = cast_plan(rec.plan, &rec.cols, &nonrec.cols.iter().map(|c| c.ty).collect::<Vec<_>>());
+        Ok(PlannedQuery {
+            plan: Plan::RecursiveUnion { id, nonrec: Box::new(nonrec.plan), rec: Box::new(rec_plan), all: *all },
+            cols: nonrec.cols,
+        })
+    }
+
     pub fn plan_query(&mut self, q: &Query) -> Result<PlannedQuery> {
+        let keep = std::mem::take(&mut self.keep_unknown);
         let mut cte_plans = Vec::new();
         if !q.ctes.is_empty() {
             self.cte_frames.push(HashMap::new());
-            for (name, cq) in &q.ctes {
-                let pq = match self.plan_query(cq) {
+            for cte in &q.ctes {
+                let id = self.next_cte_id;
+                self.next_cte_id += 1;
+                let r = if q.recursive && references_table(&cte.query, &cte.name) {
+                    self.plan_recursive_cte(cte, id)
+                } else {
+                    self.plan_query(&cte.query)
+                };
+                let mut pq = match r.and_then(|pq| apply_cte_columns(cte, pq)) {
                     Ok(p) => p,
                     Err(e) => {
                         self.cte_frames.pop();
                         return Err(e);
                     }
                 };
-                let id = self.next_cte_id;
-                self.next_cte_id += 1;
-                self.cte_frames.last_mut().unwrap().insert(name.clone(), CteInfo { id, cols: pq.cols.clone() });
-                cte_plans.push((id, name.clone(), pq.plan));
+                for c in pq.cols.iter_mut() {
+                    if c.ty == DataType::Unknown {
+                        c.ty = DataType::Text;
+                    }
+                }
+                self.cte_frames.last_mut().unwrap().insert(cte.name.clone(), CteInfo { id, cols: pq.cols.clone(), work: false });
+                cte_plans.push((id, cte.name.clone(), pq.plan));
             }
         }
+        self.keep_unknown = keep;
         let r = self.plan_query_body(q);
+        self.keep_unknown = false;
         if !q.ctes.is_empty() {
             self.cte_frames.pop();
         }
@@ -797,6 +1025,7 @@ impl<'a> Planner<'a> {
         let mut pq = match &q.body {
             SetExpr::Select(sel) => self.plan_select(sel, &q.order_by)?,
             body => {
+                self.keep_unknown = false;
                 let mut pq = self.plan_set_expr(body)?;
                 if !q.order_by.is_empty() {
                     // ORDER BY over the output columns only
@@ -808,14 +1037,14 @@ impl<'a> Planner<'a> {
                             let e = self.resolve_output_ref(&ob.expr, &pq.cols)?;
                             let expr = match e {
                                 Some(i) => BExpr::Col { depth: 0, idx: i },
-                                None => self.bind_expr(&ob.expr).map_err(|e| {
-                                    if e.code == "42703" {
-                                        PgError::new("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
-                                            .with_detail("Only result column names can be used, not expressions or functions.")
-                                    } else {
-                                        e
-                                    }
-                                })?.0,
+                                None => {
+                                    // only output column names/numbers are allowed
+                                    self.bind_expr(&ob.expr)?;
+                                    return Err(PgError::new("0A000", "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
+                                        .with_detail("Only result column names can be used, not expressions or functions.")
+                                        .with_hint("Add the expression/function to every SELECT, or move the UNION into a FROM clause.")
+                                        .at_loc(ob.expr.start_loc()));
+                                }
                             };
                             keys.push(SortKey { expr, asc: ob.asc, nulls_first: ob.nulls_first.unwrap_or(!ob.asc) });
                         }
@@ -854,13 +1083,13 @@ impl<'a> Planner<'a> {
     /// ORDER BY / GROUP BY item referring to an output column by ordinal or name.
     fn resolve_output_ref(&self, e: &Expr, cols: &[ColInfo]) -> Result<Option<usize>> {
         match e {
-            Expr::Literal(Value::Int(k)) => {
+            Expr::Literal(Value::Int(k), loc) => {
                 if *k < 1 || *k as usize > cols.len() {
-                    return Err(PgError::new("42P10", format!("ORDER BY position {k} is not in select list")));
+                    return Err(PgError::new("42P10", format!("ORDER BY position {k} is not in select list")).at_loc(*loc));
                 }
                 Ok(Some(*k as usize - 1))
             }
-            Expr::Column { table: None, name } => {
+            Expr::Column { table: None, name, .. } => {
                 let matches: Vec<usize> = cols.iter().enumerate().filter(|(_, c)| &c.name == name).map(|(i, _)| i).collect();
                 match matches.len() {
                     0 => Ok(None),
@@ -874,8 +1103,14 @@ impl<'a> Planner<'a> {
 
     fn plan_set_expr(&mut self, body: &SetExpr) -> Result<PlannedQuery> {
         match body {
-            SetExpr::Select(sel) => self.plan_select(sel, &[]),
-            SetExpr::Query(q) => self.plan_query(q),
+            SetExpr::Select(sel) => {
+                self.keep_unknown = true;
+                self.plan_select(sel, &[])
+            }
+            SetExpr::Query(q) => {
+                self.keep_unknown = true;
+                self.plan_query(q)
+            }
             SetExpr::Values(rows) => self.plan_values(rows),
             SetExpr::SetOp { op, all, left, right } => {
                 let l = self.plan_set_expr(left)?;
@@ -886,17 +1121,35 @@ impl<'a> Planner<'a> {
                     SetOp::Except => "EXCEPT",
                 };
                 if l.cols.len() != r.cols.len() {
-                    return Err(PgError::new("42601", format!("each {opname} query must have the same number of columns")));
+                    return Err(PgError::new("42601", format!("each {opname} query must have the same number of columns"))
+                        .at_loc(set_expr_first_loc(right)));
                 }
                 let mut types = Vec::new();
-                for (a, b) in l.cols.iter().zip(&r.cols) {
-                    let t = DataType::common(a.ty, b.ty).ok_or_else(|| {
-                        PgError::new("42804", format!("{opname} types {} and {} cannot be matched", a.ty.name(), b.ty.name()))
-                    })?;
-                    types.push(if t == DataType::Unknown { DataType::Text } else { t });
+                for (k, (a, b)) in l.cols.iter().zip(&r.cols).enumerate() {
+                    let t = match (a.ty, b.ty) {
+                        (DataType::Unknown, DataType::Unknown) => DataType::Text,
+                        (DataType::Unknown, t) | (t, DataType::Unknown) => t,
+                        (x, y) => DataType::common(x, y).ok_or_else(|| {
+                            PgError::new("42804", format!("{opname} types {} and {} cannot be matched", x.name(), y.name()))
+                                .at_loc(set_expr_col_loc(right, k))
+                        })?,
+                    };
+                    types.push(t);
                 }
-                let lp = cast_plan(l.plan, &l.cols, &types);
-                let rp = cast_plan(r.plan, &r.cols, &types);
+                let mut lp = l.plan;
+                let mut rp = r.plan;
+                let mut lcols = l.cols.clone();
+                let mut rcols = r.cols.clone();
+                for (k, t) in types.iter().enumerate() {
+                    if lcols[k].ty == DataType::Unknown && self.coerce_output(&mut lp, k, *t)? {
+                        lcols[k].ty = *t;
+                    }
+                    if rcols[k].ty == DataType::Unknown && self.coerce_output(&mut rp, k, *t)? {
+                        rcols[k].ty = *t;
+                    }
+                }
+                let lp = cast_plan(lp, &lcols, &types);
+                let rp = cast_plan(rp, &rcols, &types);
                 let cols = l.cols.iter().zip(&types).map(|(c, t)| ColInfo::new(None, c.name.clone(), *t)).collect();
                 Ok(PlannedQuery { plan: Plan::SetOp { op: *op, all: *all, left: Box::new(lp), right: Box::new(rp) }, cols })
             }
@@ -950,18 +1203,31 @@ impl<'a> Planner<'a> {
 
     fn plan_table_ref(&mut self, t: &TableRef) -> Result<(Plan, Scope)> {
         match t {
-            TableRef::Table { name, alias } => {
+            TableRef::Table { name, alias, loc } => {
                 // CTE reference?
                 for frame in self.cte_frames.iter().rev() {
                     if let Some(info) = frame.get(name) {
                         let tname = alias.clone().unwrap_or_else(|| name.clone());
-                        let cols = info.cols.iter().map(|c| ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty)).collect();
-                        return Ok((Plan::CteScan { id: info.id, name: name.clone() }, Scope::new(cols)));
+                        let plan = if info.work {
+                            Plan::WorkTableScan { id: info.id, name: name.clone() }
+                        } else {
+                            Plan::CteScan { id: info.id, name: name.clone() }
+                        };
+                        let cols = info
+                            .cols
+                            .iter()
+                            .map(|c| ColInfo { relname: Some(name.clone()), ..ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty) })
+                            .collect();
+                        return Ok((plan, Scope::new(cols)));
                     }
                 }
-                let def = self.table_def(name)?;
+                let def = self.table_def(name).map_err(|e| e.at_loc(*loc))?;
                 let tname = alias.clone().unwrap_or_else(|| name.clone());
-                let cols = def.columns.iter().map(|c| ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty)).collect();
+                let cols = def
+                    .columns
+                    .iter()
+                    .map(|c| ColInfo { relname: Some(name.clone()), ..ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty) })
+                    .collect();
                 Ok((Plan::SeqScan { oid: def.oid, name: if alias.is_some() { format!("{} {}", name, tname) } else { name.clone() }, with_tid: false }, Scope::new(cols)))
             }
             TableRef::Subquery { query, alias, column_aliases } => {
@@ -977,7 +1243,10 @@ impl<'a> Planner<'a> {
                     .cols
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| ColInfo::new(Some(alias.clone()), column_aliases.get(i).cloned().unwrap_or_else(|| c.name.clone()), c.ty))
+                    .map(|(i, c)| {
+                        let t = if alias.is_empty() { None } else { Some(alias.clone()) };
+                        ColInfo::new(t, column_aliases.get(i).cloned().unwrap_or_else(|| c.name.clone()), c.ty)
+                    })
                     .collect();
                 Ok((pq.plan, Scope::new(cols)))
             }
@@ -1022,10 +1291,12 @@ impl<'a> Planner<'a> {
                 let mut cond = and_all(cond_parts);
                 if let JoinConstraint::On(e) = constraint {
                     self.push_scope(scope.clone());
+                    let saved = self.expr_kind.replace("JOIN conditions");
                     let r = self.bind_expr(e);
+                    self.expr_kind = saved;
                     self.pop_scope();
                     let (b, t) = r?;
-                    let b = self.coerce(b, t, DataType::Bool, "JOIN/ON")?;
+                    let b = self.coerce(b, t, DataType::Bool, "JOIN/ON").map_err(|er| er.at_loc(e.start_loc()))?;
                     cond = Some(b);
                 }
                 let mut plan = make_join(lp, rp, *kind, cond, lw, rw);
@@ -1073,10 +1344,12 @@ impl<'a> Planner<'a> {
             let scope = Scope::default();
             if let Some(w) = selection {
                 self.push_scope(scope.clone());
+                let saved = self.expr_kind.replace("WHERE");
                 let r = self.bind_expr(w);
+                self.expr_kind = saved;
                 self.pop_scope();
                 let (b, t) = r?;
-                let b = self.coerce(b, t, DataType::Bool, "WHERE")?;
+                let b = self.coerce(b, t, DataType::Bool, "WHERE").map_err(|e| e.at_loc(w.start_loc()))?;
                 return Ok((Plan::Filter { input: Box::new(plan), pred: b }, scope));
             }
             return Ok((plan, scope));
@@ -1116,10 +1389,12 @@ impl<'a> Planner<'a> {
         let mut conjuncts = Vec::new();
         if let Some(w) = selection {
             self.push_scope(scope.clone());
+            let saved = self.expr_kind.replace("WHERE");
             let r = self.bind_expr(w);
+            self.expr_kind = saved;
             self.pop_scope();
             let (b, t) = r?;
-            let b = self.coerce(b, t, DataType::Bool, "WHERE")?;
+            let b = self.coerce(b, t, DataType::Bool, "WHERE").map_err(|e| e.at_loc(w.start_loc()))?;
             split_and(b, &mut conjuncts);
         }
         // classify conjuncts
@@ -1239,21 +1514,53 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_select(&mut self, sel: &Select, order_by: &[OrderByItem]) -> Result<PlannedQuery> {
+        let keep = std::mem::take(&mut self.keep_unknown);
         let (input, scope) = self.plan_from_where(&sel.from, sel.selection.as_ref(), false)?;
         let agg_mode = !sel.group_by.is_empty()
             || sel.having.is_some()
             || sel.projection.iter().any(|p| matches!(p, SelectItem::Expr { expr, .. } if contains_agg(expr)))
             || order_by.iter().any(|o| contains_agg(&o.expr));
-        if sel.selection.as_ref().is_some_and(contains_agg) {
-            return Err(PgError::new("42803", "aggregate functions are not allowed in WHERE"));
-        }
         self.push_scope(scope);
-        let r = self.plan_select_inner(sel, order_by, input, agg_mode);
+        let r = self.plan_select_inner(sel, order_by, input, agg_mode, keep);
         self.pop_scope();
         r
     }
 
-    fn plan_select_inner(&mut self, sel: &Select, order_by: &[OrderByItem], input: Plan, agg_mode: bool) -> Result<PlannedQuery> {
+    /// Rough row-count estimate mirroring PostgreSQL's for never-analyzed tables.
+    fn est_rows(&self, plan: &Plan) -> f64 {
+        match plan {
+            Plan::Result => 1.0,
+            Plan::SeqScan { oid, .. } | Plan::IndexScan { oid, .. } => {
+                let width: i64 = self
+                    .st
+                    .rel(*oid)
+                    .map(|r| r.def.columns.iter().map(|c| type_avg_width(c.ty)).sum())
+                    .unwrap_or(32);
+                let density = (8192 - 24) / (width + 28);
+                let rows = (density * 10) as f64;
+                if matches!(plan, Plan::IndexScan { .. }) { 1.0f64.max(rows * 0.005) } else { rows }
+            }
+            Plan::Values { rows } => rows.len() as f64,
+            Plan::Filter { input, .. } => self.est_rows(input),
+            Plan::Project { input, .. } => self.est_rows(input),
+            Plan::NestedLoop { left, right, .. } | Plan::HashJoin { left, right, .. } => {
+                self.est_rows(left) * self.est_rows(right)
+            }
+            _ => 1000.0,
+        }
+    }
+
+    fn plan_select_inner(&mut self, sel: &Select, order_by: &[OrderByItem], input: Plan, agg_mode: bool, keep_unknown: bool) -> Result<PlannedQuery> {
+        let est_groups = {
+            let rows = self.est_rows(&input);
+            // estimate_num_groups(): 200 distinct values per column without
+            // statistics, clamped to the input size (or a tenth of it, but not
+            // below the largest single-column estimate, for several columns)
+            let k = sel.group_by.len().max(1);
+            let maxnd = 200f64.min(rows);
+            let clamp = if k > 1 { (rows * 0.1).max(maxnd).min(rows) } else { rows };
+            200f64.powi(k as i32).min(clamp).max(1.0) as usize
+        };
         let mut plan = input;
         let li = self.levels.len() - 1;
         // projection item ASTs (with * expanded later)
@@ -1262,14 +1569,14 @@ impl<'a> Planner<'a> {
             let mut group_ast = Vec::new();
             for g in &sel.group_by {
                 let ast = match g {
-                    Expr::Literal(Value::Int(k)) => {
+                    Expr::Literal(Value::Int(k), loc) => {
                         let k = *k as usize;
                         match sel.projection.get(k.wrapping_sub(1)) {
                             Some(SelectItem::Expr { expr, .. }) => expr.clone(),
-                            _ => return Err(PgError::new("42P10", format!("GROUP BY position {k} is not in select list"))),
+                            _ => return Err(PgError::new("42P10", format!("GROUP BY position {k} is not in select list")).at_loc(*loc)),
                         }
                     }
-                    Expr::Column { table: None, name }
+                    Expr::Column { table: None, name, .. }
                         if Self::resolve_in_scope(&self.levels[li].scope, None, name)?.is_none() =>
                     {
                         // output alias
@@ -1286,10 +1593,10 @@ impl<'a> Planner<'a> {
             let mut groups = Vec::new();
             let mut group_types = Vec::new();
             for g in &group_ast {
-                if contains_agg(g) {
-                    return Err(PgError::new("42803", "aggregate functions are not allowed in GROUP BY"));
-                }
-                let (b, t) = self.bind_expr(g)?;
+                let saved = self.expr_kind.replace("GROUP BY");
+                let r = self.bind_expr(g);
+                self.expr_kind = saved;
+                let (b, t) = r?;
                 groups.push(b);
                 group_types.push(if t == DataType::Unknown { DataType::Text } else { t });
             }
@@ -1336,7 +1643,7 @@ impl<'a> Planner<'a> {
                     };
                     for i in idxs {
                         let c = &scope.cols[i];
-                        let e = Expr::Column { table: c.table.clone().filter(|_| !c.unqualified_only), name: c.name.clone() };
+                        let e = Expr::Column { table: c.table.clone().filter(|_| !c.unqualified_only), name: c.name.clone(), loc: Loc::none() };
                         let (b, t) = if self.levels[li].agg.is_some() {
                             self.bind_expr(&e)?
                         } else {
@@ -1348,7 +1655,7 @@ impl<'a> Planner<'a> {
                 }
                 SelectItem::Expr { expr, alias } => {
                     let (b, t) = self.bind_expr(expr)?;
-                    let t = if t == DataType::Unknown { DataType::Text } else { t };
+                    let t = if t == DataType::Unknown && !keep_unknown { DataType::Text } else { t };
                     exprs.push(b);
                     cols.push(ColInfo::new(None, alias.clone().unwrap_or_else(|| expr.default_name()), t));
                 }
@@ -1360,7 +1667,7 @@ impl<'a> Planner<'a> {
         let having = match &sel.having {
             Some(h) => {
                 let (b, t) = self.bind_expr(h)?;
-                Some(self.coerce(b, t, DataType::Bool, "HAVING")?)
+                Some(self.coerce(b, t, DataType::Bool, "HAVING").map_err(|e| e.at_loc(h.start_loc()))?)
             }
             None => None,
         };
@@ -1369,8 +1676,8 @@ impl<'a> Planner<'a> {
         let mut sort_keys = Vec::new();
         for ob in order_by {
             let out_ref = match &ob.expr {
-                Expr::Literal(Value::Int(_)) => self.resolve_output_ref(&ob.expr, &cols)?,
-                Expr::Column { table: None, name } => {
+                Expr::Literal(Value::Int(_), _) => self.resolve_output_ref(&ob.expr, &cols)?,
+                Expr::Column { table: None, name, .. } => {
                     let n = cols.iter().filter(|c| &c.name == name).count();
                     if n > 1 {
                         // ambiguous only if they're different expressions
@@ -1392,7 +1699,8 @@ impl<'a> Planner<'a> {
                         Some(p) => p,
                         None => {
                             if !matches!(sel.distinct, Distinct::None) && matches!(sel.distinct, Distinct::All) {
-                                return Err(PgError::new("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"));
+                                return Err(PgError::new("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+                                    .at_loc(ob.expr.start_loc()));
                             }
                             let (b, _) = self.bind_expr(&ob.expr)?;
                             exprs.push(b);
@@ -1438,7 +1746,8 @@ impl<'a> Planner<'a> {
         }
 
         if let Some(agg) = self.levels[li].agg.take() {
-            plan = Plan::Aggregate { input: Box::new(plan), groups: agg.groups, aggs: agg.aggs };
+            let hash = if agg.groups.is_empty() { None } else { Some((agg.group_types.clone(), est_groups)) };
+            plan = Plan::Aggregate { input: Box::new(plan), groups: agg.groups, aggs: agg.aggs, hash };
         }
         if let Some(h) = having {
             plan = Plan::Filter { input: Box::new(plan), pred: h };
@@ -1470,12 +1779,34 @@ impl<'a> Planner<'a> {
         Ok(PlannedQuery { plan, cols })
     }
 
+    /// Coerce output column `k` of an unknown type (a string literal or
+    /// NULL in the select list) to `ty`, folding literals like PostgreSQL
+    /// does so that bad input is reported at the literal.
+    pub fn coerce_output(&mut self, plan: &mut Plan, k: usize, ty: DataType) -> Result<bool> {
+        match plan {
+            Plan::Project { exprs, .. } => {
+                let e = std::mem::replace(&mut exprs[k], BExpr::Const(Value::Null));
+                exprs[k] = match e {
+                    BExpr::Const(Value::Null) => BExpr::Const(Value::Null),
+                    e => self.cast_unknown(e, ty)?,
+                };
+                Ok(true)
+            }
+            Plan::Distinct { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Trim { input, .. } => self.coerce_output(input, k, ty),
+            Plan::WithCte { body, .. } => self.coerce_output(body, k, ty),
+            _ => Ok(false),
+        }
+    }
+
     // ------------------------------------------------------------ DML helpers
 
     /// Plan a scan of one table (with optional WHERE) producing rows with a
     /// trailing tid column. Used by UPDATE and DELETE.
     pub fn plan_modify_scan(&mut self, table: &str, alias: Option<&str>, selection: Option<&Expr>) -> Result<(Plan, Scope)> {
-        let tref = TableRef::Table { name: table.to_string(), alias: alias.map(|s| s.to_string()) };
+        let tref = TableRef::Table { name: table.to_string(), alias: alias.map(|s| s.to_string()), loc: Loc::none() };
         let (plan, scope) = self.plan_from_where(std::slice::from_ref(&tref), selection, true)?;
         Ok((plan, scope))
     }
@@ -1506,7 +1837,8 @@ fn num_arg(t: DataType) -> Option<DataType> {
     if t.is_numeric() {
         Some(t)
     } else if t == DataType::Unknown {
-        Some(NUMERIC)
+        // float8 is the preferred type of the numeric category
+        Some(DataType::Float8)
     } else {
         None
     }
@@ -1552,6 +1884,7 @@ fn eq_const(p: &BExpr) -> Option<(usize, &BExpr)> {
 fn clone_simple(e: &BExpr) -> BExpr {
     match e {
         BExpr::Const(v) => BExpr::Const(v.clone()),
+        BExpr::UnknownLit(t, l) => BExpr::UnknownLit(t.clone(), *l),
         BExpr::Col { depth, idx } => BExpr::Col { depth: *depth, idx: *idx },
         BExpr::Param(i) => BExpr::Param(*i),
         BExpr::Unary { op, expr, ty } => BExpr::Unary { op: *op, expr: Box::new(clone_simple(expr)), ty: *ty },
@@ -1686,4 +2019,120 @@ fn cast_plan(plan: Plan, cols: &[ColInfo], types: &[DataType]) -> Plan {
         })
         .collect();
     Plan::Project { input: Box::new(plan), exprs }
+}
+
+/// Location used for errors raised while binding this expression.
+fn expr_loc(e: &Expr) -> Loc {
+    match e {
+        Expr::Literal(_, l) | Expr::ScalarSubquery(_, l) => *l,
+        Expr::Column { loc, .. }
+        | Expr::Unary { loc, .. }
+        | Expr::Binary { loc, .. }
+        | Expr::InSubquery { loc, .. }
+        | Expr::Exists { loc, .. }
+        | Expr::Cast { loc, .. }
+        | Expr::Function { loc, .. } => *loc,
+        _ => Loc::none(),
+    }
+}
+
+/// Location of output expression `k` of a set-operation branch.
+fn set_expr_col_loc(body: &SetExpr, k: usize) -> Loc {
+    match body {
+        SetExpr::SetOp { left, .. } => set_expr_col_loc(left, k),
+        SetExpr::Query(q) => set_expr_col_loc(&q.body, k),
+        SetExpr::Select(s) => match s.projection.get(k) {
+            Some(SelectItem::Expr { expr, .. }) => expr.start_loc(),
+            _ => Loc::none(),
+        },
+        SetExpr::Values(rows) => rows.first().and_then(|r| r.get(k)).map(|e| e.start_loc()).unwrap_or_default(),
+    }
+}
+
+/// Location of the first output expression of a set-operation branch.
+fn set_expr_first_loc(body: &SetExpr) -> Loc {
+    match body {
+        SetExpr::SetOp { left, .. } => set_expr_first_loc(left),
+        SetExpr::Query(q) => set_expr_first_loc(&q.body),
+        SetExpr::Select(s) => match s.projection.first() {
+            Some(SelectItem::Expr { expr, .. }) => expr.start_loc(),
+            _ => Loc::none(),
+        },
+        SetExpr::Values(rows) => rows.first().and_then(|r| r.first()).map(|e| e.start_loc()).unwrap_or_default(),
+    }
+}
+
+/// bpchar values compare and convert to text without trailing spaces.
+fn bpchar_trim(b: BExpr) -> BExpr {
+    BExpr::Func { name: "__bpchar_trim__".into(), args: vec![b], ty: DataType::Text }
+}
+
+/// get_typavgwidth() for types without statistics.
+fn type_avg_width(ty: DataType) -> i64 {
+    match ty {
+        DataType::Bool => 1,
+        DataType::Int2 => 2,
+        DataType::Int4 | DataType::Float4 => 4,
+        DataType::Int8 | DataType::Float8 => 8,
+        DataType::Char(Some(n)) => n as i64 * 4 + 4,
+        DataType::Varchar(Some(n)) => {
+            let max = n as i64 * 4 + 4;
+            if max <= 32 {
+                max
+            } else if max < 1000 {
+                32 + (max - 32) / 2
+            } else {
+                32 + (1000 - 32) / 2
+            }
+        }
+        DataType::Numeric(Some((p, _))) => {
+            // numeric_maximum_size(): header + base-10000 digits
+            let ndigits = (p as i64 + 3) / 4 + 1;
+            let max = 8 + ndigits * 2;
+            if max <= 32 { max } else { 32 + (max - 32) / 2 }
+        }
+        _ => 32,
+    }
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut cur = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let sub = prev[j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            cur[j] = sub.min(prev[j] + 1).min(cur[j - 1] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// Rename the output columns of a CTE according to its column list.
+fn apply_cte_columns(cte: &Cte, mut pq: PlannedQuery) -> Result<PlannedQuery> {
+    if cte.columns.len() > pq.cols.len() {
+        return Err(PgError::new(
+            "42P10",
+            format!(
+                "WITH query \"{}\" has {} columns available but {} columns specified",
+                cte.name,
+                pq.cols.len(),
+                cte.columns.len()
+            ),
+        )
+        .at_loc(cte.loc));
+    }
+    for (c, n) in pq.cols.iter_mut().zip(&cte.columns) {
+        c.name = n.clone();
+    }
+    Ok(pq)
+}
+
+/// Does the query mention table `name` anywhere (used to detect
+/// self-references in WITH RECURSIVE)?
+fn references_table(q: &Query, name: &str) -> bool {
+    let needle = format!("Table {{ name: {:?},", name);
+    format!("{q:?}").contains(&needle)
 }

@@ -18,11 +18,13 @@ pub struct ColInfo {
     pub qualified_only: bool,
     /// Only visible to unqualified references.
     pub unqualified_only: bool,
+    /// Underlying relation name when `table` is an alias for a table/CTE.
+    pub relname: Option<String>,
 }
 
 impl ColInfo {
     pub fn new(table: Option<String>, name: impl Into<String>, ty: DataType) -> Self {
-        ColInfo { table, name: name.into(), ty, qualified_only: false, unqualified_only: false }
+        ColInfo { table, name: name.into(), ty, qualified_only: false, unqualified_only: false, relname: None }
     }
 }
 
@@ -66,11 +68,15 @@ pub struct AggSpec {
     pub args: Vec<BExpr>,
     pub distinct: bool,
     pub ty: DataType,
+    /// FILTER (WHERE ...) condition.
+    pub filter: Option<BExpr>,
 }
 
 #[derive(Debug)]
 pub enum BExpr {
     Const(Value),
+    /// A string literal whose type is not yet decided (text at run time).
+    UnknownLit(String, Option<usize>),
     Col { depth: usize, idx: usize },
     Param(usize),
     Unary { op: UnaryOp, expr: Box<BExpr>, ty: DataType },
@@ -105,7 +111,7 @@ impl BExpr {
     /// including inside correlated subplans (adjusting depth).
     pub fn walk_cols(&self, base: usize, f: &mut dyn FnMut(usize, usize)) {
         match self {
-            BExpr::Const(_) | BExpr::Param(_) => {}
+            BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) => {}
             BExpr::Col { depth, idx } => {
                 if *depth >= base {
                     f(depth - base, *idx)
@@ -162,7 +168,7 @@ impl BExpr {
 
     pub fn map_cols(&mut self, base: usize, f: &mut dyn FnMut(usize) -> usize) {
         match self {
-            BExpr::Const(_) | BExpr::Param(_) => {}
+            BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) => {}
             BExpr::Col { depth, idx } => {
                 if *depth == base {
                     *idx = f(*idx)
@@ -214,7 +220,7 @@ impl BExpr {
     pub fn has_subplan(&self) -> bool {
         match self {
             BExpr::InSub { .. } | BExpr::Exists { .. } | BExpr::ScalarSub(_) | BExpr::AnyAll { .. } => true,
-            BExpr::Const(_) | BExpr::Param(_) | BExpr::Col { .. } => false,
+            BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) | BExpr::Col { .. } => false,
             BExpr::Unary { expr, .. }
             | BExpr::IsNull { expr, .. }
             | BExpr::IsBool { expr, .. }
@@ -268,7 +274,9 @@ pub enum Plan {
         lwidth: usize,
         rwidth: usize,
     },
-    Aggregate { input: Box<Plan>, groups: Vec<BExpr>, aggs: Vec<AggSpec> },
+    /// `hash`: group key types and estimated group count, used to emit
+    /// groups in PostgreSQL's hash-table order.
+    Aggregate { input: Box<Plan>, groups: Vec<BExpr>, aggs: Vec<AggSpec>, hash: Option<(Vec<DataType>, usize)> },
     Sort { input: Box<Plan>, keys: Vec<SortKey> },
     Limit { input: Box<Plan>, limit: Option<BExpr>, offset: Option<BExpr> },
     /// Keep the first row of each group of equal `key_cols` (DISTINCT [ON]).
@@ -277,6 +285,9 @@ pub enum Plan {
     /// Keep only the first `n` columns.
     Trim { input: Box<Plan>, n: usize },
     WithCte { ctes: Vec<(usize, String, Plan)>, body: Box<Plan> },
+    /// WITH RECURSIVE: iterate `rec` over the work table until no new rows.
+    RecursiveUnion { id: usize, nonrec: Box<Plan>, rec: Box<Plan>, all: bool },
+    WorkTableScan { id: usize, name: String },
 }
 
 impl Plan {
@@ -292,7 +303,11 @@ impl Plan {
 
     fn for_each_child(&self, f: &mut dyn FnMut(&Plan)) {
         match self {
-            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } => {}
+            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                f(nonrec);
+                f(rec);
+            }
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
@@ -315,7 +330,11 @@ impl Plan {
 
     fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Plan)) {
         match self {
-            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } => {}
+            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                f(nonrec);
+                f(rec);
+            }
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
             | Plan::Aggregate { input, .. }
@@ -439,6 +458,12 @@ impl Plan {
                 child(left, out);
                 child(right, out);
             }
+            Plan::RecursiveUnion { nonrec, rec, .. } => {
+                out.push(format!("{pad}Recursive Union"));
+                child(nonrec, out);
+                child(rec, out);
+            }
+            Plan::WorkTableScan { name, .. } => out.push(format!("{pad}WorkTable Scan on {name}")),
             Plan::WithCte { ctes, body } => {
                 body.explain(out, indent);
                 for (_, name, p) in ctes {
