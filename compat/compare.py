@@ -195,16 +195,17 @@ def write_report(results, path):
         row("**既存機能の合計(未実装分類を除く)**", existing)
     row("**全体**", results)
     lines.append("")
-    lines.append("## 不一致の詳細")
+    lines.append("## 完全一致しなかった文の詳細")
     for (fname, title), rs in cats.items():
-        diffs = [r for r in rs if classify(r[4], r[5]) == "different"]
+        diffs = [r for r in rs if classify(r[4], r[5]) != "exact"]
         if not diffs:
             continue
         lines.append("")
         lines.append(f"### {title} (`{fname}`)")
         for r in diffs:
             lines.append("")
-            lines.append(f"**#{r[2]}** `{r[3].strip()}`")
+            kind = "位置情報のみ差" if classify(r[4], r[5]) == "position-only" else "不一致"
+            lines.append(f"**#{r[2]}** ({kind}) `{r[3].strip()}`")
             lines.append("")
             lines.append("PostgreSQL:")
             lines.append("```")

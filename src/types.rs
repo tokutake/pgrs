@@ -25,6 +25,16 @@ pub enum DataType {
 }
 
 impl DataType {
+    /// The same type with any length/precision modifier removed.
+    pub fn without_typmod(self) -> DataType {
+        match self {
+            DataType::Varchar(_) => DataType::Varchar(None),
+            DataType::Char(_) => DataType::Char(None),
+            DataType::Numeric(_) => DataType::Numeric(None),
+            t => t,
+        }
+    }
+
     /// PostgreSQL type OID (as defined in pg_type.dat).
     pub fn oid(&self) -> u32 {
         match self {
@@ -528,4 +538,24 @@ pub fn check_int_range(v: i64, ty: DataType) -> Result<()> {
     } else {
         Err(out_of_range(ty))
     }
+}
+
+/// Negate a numeric literal value (used when folding `-<literal>`).
+pub fn negate_numeric(v: &Value) -> Value {
+    match v {
+        Value::Numeric(f, s) => Value::Numeric(-f, *s),
+        Value::Int(i) => Value::Int(-i),
+        Value::Float(f) => Value::Float(-f),
+        o => o.clone(),
+    }
+}
+
+/// Parse a decimal literal token (e.g. `1.50`, `1e10`) to a numeric value.
+pub fn parse_numeric_literal(s: &str) -> Option<Value> {
+    let f: f64 = s.parse().ok()?;
+    let scale = match s.find(['e', 'E']) {
+        Some(_) => None,
+        None => Some(s.find('.').map(|p| (s.len() - p - 1) as u32).unwrap_or(0)),
+    };
+    Some(Value::Numeric(f, scale))
 }

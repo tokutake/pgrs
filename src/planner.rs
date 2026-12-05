@@ -51,6 +51,7 @@ pub struct PlannedQuery {
 }
 
 fn is_agg_name(n: &str) -> bool {
+    let n = n.strip_prefix("__filter__").unwrap_or(n);
     matches!(n, "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "string_agg")
 }
 
@@ -58,7 +59,7 @@ fn is_agg_name(n: &str) -> bool {
 fn contains_agg(e: &Expr) -> bool {
     match e {
         Expr::Function { name, args, .. } => is_agg_name(name) || args.iter().any(contains_agg),
-        Expr::Literal(_) | Expr::Column { .. } | Expr::Param(_) => false,
+        Expr::Literal(..) | Expr::Column { .. } | Expr::Param(_) => false,
         Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::Cast { expr, .. } => {
             contains_agg(expr)
         }
@@ -68,7 +69,7 @@ fn contains_agg(e: &Expr) -> bool {
         Expr::Between { expr, low, high, .. } => contains_agg(expr) || contains_agg(low) || contains_agg(high),
         Expr::InList { expr, list, .. } => contains_agg(expr) || list.iter().any(contains_agg),
         Expr::InSubquery { expr, .. } => contains_agg(expr),
-        Expr::Exists { .. } | Expr::ScalarSubquery(_) => false,
+        Expr::Exists { .. } | Expr::ScalarSubquery(..) => false,
         Expr::Like { expr, pattern, .. } => contains_agg(expr) || contains_agg(pattern),
         Expr::Case { operand, whens, else_expr } => {
             operand.as_deref().is_some_and(contains_agg)
@@ -190,12 +191,16 @@ impl<'a> Planner<'a> {
     // ------------------------------------------------------------ expressions
 
     pub fn bind_expr(&mut self, e: &Expr) -> Result<(BExpr, DataType)> {
+        self.bind_expr_inner(e).map_err(|err| err.at_loc(expr_loc(e)))
+    }
+
+    fn bind_expr_inner(&mut self, e: &Expr) -> Result<(BExpr, DataType)> {
         // Whole-expression match against GROUP BY expressions.
         if let Some(level) = self.levels.last() {
             if let Some(agg) = &level.agg {
                 if !agg.in_agg_arg {
                     if let Some(gi) = agg.group_ast.iter().position(|g| g == e) {
-                        if !matches!(e, Expr::Literal(_)) {
+                        if !matches!(e, Expr::Literal(..)) {
                             return Ok((BExpr::Col { depth: 0, idx: gi }, agg.group_types[gi]));
                         }
                     }
@@ -203,7 +208,11 @@ impl<'a> Planner<'a> {
             }
         }
         match e {
-            Expr::Literal(v) => {
+            Expr::Cast { expr: inner, ty: DataType::Unknown, .. } if matches!(inner.as_ref(), Expr::Literal(Value::Text(_), _)) => {
+                let Expr::Literal(Value::Text(t), loc) = inner.as_ref() else { unreachable!() };
+                Ok((BExpr::UnknownLit(t.clone(), loc.0), DataType::Unknown))
+            }
+            Expr::Literal(v, _) => {
                 let ty = match v {
                     Value::Null => DataType::Unknown,
                     Value::Bool(_) => DataType::Bool,
@@ -220,7 +229,7 @@ impl<'a> Planner<'a> {
                 };
                 Ok((BExpr::Const(v.clone()), ty))
             }
-            Expr::Column { table, name } => self.resolve_column(table.as_deref(), name),
+            Expr::Column { table, name, .. } => self.resolve_column(table.as_deref(), name),
             Expr::Param(n) => {
                 let i = *n as usize;
                 if i == 0 {
@@ -231,7 +240,7 @@ impl<'a> Planner<'a> {
                 }
                 Ok((BExpr::Param(i - 1), self.param_types[i - 1]))
             }
-            Expr::Unary { op, expr } => {
+            Expr::Unary { op, expr, .. } => {
                 let (b, ty) = self.bind_expr(expr)?;
                 match op {
                     UnaryOp::Not => {
@@ -240,7 +249,7 @@ impl<'a> Planner<'a> {
                     }
                     _ => {
                         let (b, ty) = if ty == DataType::Unknown {
-                            (self.cast_unknown(b, NUMERIC), NUMERIC)
+                            (self.cast_unknown(b, NUMERIC)?, NUMERIC)
                         } else {
                             (b, ty)
                         };
@@ -254,7 +263,7 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
-            Expr::Binary { op, left, right } => self.bind_binary(*op, left, right),
+            Expr::Binary { op, left, right, .. } => self.bind_binary(*op, left, right),
             Expr::IsNull { expr, negated } => {
                 let (b, _) = self.bind_expr(expr)?;
                 Ok((BExpr::IsNull { expr: Box::new(b), negated: *negated }, DataType::Bool))
@@ -269,10 +278,11 @@ impl<'a> Planner<'a> {
                 Ok((BExpr::IsDistinct { left: Box::new(l), right: Box::new(r), negated: *negated }, DataType::Bool))
             }
             Expr::Between { expr, low, high, negated } => {
-                let ge = Expr::Binary { op: BinaryOp::GtEq, left: expr.clone(), right: low.clone() };
-                let le = Expr::Binary { op: BinaryOp::LtEq, left: expr.clone(), right: high.clone() };
-                let and = Expr::Binary { op: BinaryOp::And, left: Box::new(ge), right: Box::new(le) };
-                let e = if *negated { Expr::Unary { op: UnaryOp::Not, expr: Box::new(and) } } else { and };
+                let n = Loc::none();
+                let ge = Expr::Binary { op: BinaryOp::GtEq, left: expr.clone(), right: low.clone(), loc: n };
+                let le = Expr::Binary { op: BinaryOp::LtEq, left: expr.clone(), right: high.clone(), loc: n };
+                let and = Expr::Binary { op: BinaryOp::And, left: Box::new(ge), right: Box::new(le), loc: n };
+                let e = if *negated { Expr::Unary { op: UnaryOp::Not, expr: Box::new(and), loc: n } } else { and };
                 self.bind_expr(&e)
             }
             Expr::InList { expr, list, negated } => {
@@ -300,23 +310,23 @@ impl<'a> Planner<'a> {
                 }
                 Ok((BExpr::InList { expr: Box::new(b), list: out, negated: *negated }, DataType::Bool))
             }
-            Expr::InSubquery { expr, query, negated } => {
+            Expr::InSubquery { expr, query, negated, .. } => {
                 let (b, ty) = self.bind_expr(expr)?;
                 let (sub, cols) = self.bind_subquery(query)?;
                 if cols.len() != 1 {
                     return Err(PgError::new("42601", "subquery has too many columns"));
                 }
-                let b = if ty == DataType::Unknown { self.cast_unknown(b, cols[0].ty) } else { b };
+                let b = if ty == DataType::Unknown { self.cast_unknown(b, cols[0].ty)? } else { b };
                 if DataType::common(ty, cols[0].ty).is_none() {
                     return Err(type_mismatch("=", ty, cols[0].ty));
                 }
                 Ok((BExpr::InSub { expr: Box::new(b), sub: Box::new(sub), negated: *negated }, DataType::Bool))
             }
-            Expr::Exists { query, negated } => {
+            Expr::Exists { query, negated, .. } => {
                 let (sub, _) = self.bind_subquery(query)?;
                 Ok((BExpr::Exists { sub: Box::new(sub), negated: *negated }, DataType::Bool))
             }
-            Expr::ScalarSubquery(q) => {
+            Expr::ScalarSubquery(q, _) => {
                 let (sub, cols) = self.bind_subquery(q)?;
                 if cols.len() != 1 {
                     return Err(PgError::new("42601", "subquery must return only one column"));
@@ -334,8 +344,14 @@ impl<'a> Planner<'a> {
                 ))
             }
             Expr::Case { operand, whens, else_expr } => self.bind_case(operand.as_deref(), whens, else_expr.as_deref()),
-            Expr::Cast { expr, ty } => {
+            Expr::Cast { expr, ty, .. } => {
                 let (b, from) = self.bind_expr(expr)?;
+                if let BExpr::UnknownLit(..) = &b {
+                    if *ty == DataType::Unknown {
+                        return Ok((b, DataType::Unknown));
+                    }
+                    return Ok((self.cast_unknown(b, *ty)?, *ty));
+                }
                 if *ty == DataType::Unknown {
                     // bare string literal: stays "unknown" until context decides
                     return Ok((b, if from == DataType::Unknown { DataType::Unknown } else { from }));
@@ -361,7 +377,7 @@ impl<'a> Planner<'a> {
                     _ => return Err(PgError::syntax("bad ANY/ALL operator")),
                 };
                 let (b, ty) = self.bind_expr(&args[0])?;
-                let Expr::ScalarSubquery(q) = &args[1] else { unreachable!() };
+                let Expr::ScalarSubquery(q, _) = &args[1] else { unreachable!() };
                 let (sub, cols) = self.bind_subquery(q)?;
                 if cols.len() != 1 {
                     return Err(PgError::new("42601", "subquery has too many columns"));
@@ -369,24 +385,36 @@ impl<'a> Planner<'a> {
                 if DataType::common(ty, cols[0].ty).is_none() {
                     return Err(type_mismatch(opname, ty, cols[0].ty));
                 }
-                let b = if ty == DataType::Unknown { self.cast_unknown(b, cols[0].ty) } else { b };
+                let b = if ty == DataType::Unknown { self.cast_unknown(b, cols[0].ty)? } else { b };
                 Ok((BExpr::AnyAll { op, all, expr: Box::new(b), sub: Box::new(sub) }, DataType::Bool))
             }
-            Expr::Function { name, args, distinct, star } => self.bind_function(e, name, args, *distinct, *star),
+            Expr::Function { name, args, distinct, star, .. } => self.bind_function(e, name, args, *distinct, *star),
         }
     }
 
-    fn cast_unknown(&mut self, b: BExpr, ty: DataType) -> BExpr {
+    /// Coerce an unknown-typed expression. String literals are converted
+    /// right away (as PostgreSQL does), reporting errors at the literal.
+    pub fn cast_unknown(&mut self, b: BExpr, ty: DataType) -> Result<BExpr> {
         if let BExpr::Param(i) = &b {
             if self.param_types[*i] == DataType::Unknown {
                 self.param_types[*i] = ty;
             }
         }
         if ty == DataType::Unknown {
-            return b;
+            return Ok(b);
         }
-        // fold constant casts eagerly would hide errors' timing; keep as cast
-        BExpr::Cast { expr: Box::new(b), ty }
+        if let BExpr::UnknownLit(text, loc) = b {
+            // The input function runs without the typmod; length/precision
+            // coercion happens afterwards (and reports no position).
+            let base = ty.without_typmod();
+            let v = Value::Text(text).cast(base).map_err(|e| match loc {
+                Some(p) => e.at(p),
+                None => e,
+            })?;
+            let c = BExpr::Const(v);
+            return Ok(if base != ty { BExpr::Cast { expr: Box::new(c), ty } } else { c });
+        }
+        Ok(BExpr::Cast { expr: Box::new(b), ty })
     }
 
     /// Implicit coercion of an expression to `to`.
@@ -395,7 +423,7 @@ impl<'a> Planner<'a> {
             return Ok(b);
         }
         if from == DataType::Unknown {
-            return Ok(self.cast_unknown(b, to));
+            return self.cast_unknown(b, to);
         }
         let ok = (from.is_numeric() && to.is_numeric()) || (from.is_string() && to.is_string());
         if !ok {
@@ -438,8 +466,8 @@ impl<'a> Planner<'a> {
                 let (l, lt) = self.bind_expr(left)?;
                 let (r, rt) = self.bind_expr(right)?;
                 let name = if op == And { "AND" } else { "OR" };
-                let l = self.coerce(l, lt, DataType::Bool, name)?;
-                let r = self.coerce(r, rt, DataType::Bool, name)?;
+                let l = self.coerce(l, lt, DataType::Bool, name).map_err(|e| e.at_loc(left.start_loc()))?;
+                let r = self.coerce(r, rt, DataType::Bool, name).map_err(|e| e.at_loc(right.start_loc()))?;
                 Ok((BExpr::Binary { op, left: Box::new(l), right: Box::new(r), ty: DataType::Bool }, DataType::Bool))
             }
             Eq | NotEq | Lt | LtEq | Gt | GtEq => {
@@ -452,8 +480,8 @@ impl<'a> Planner<'a> {
                 if !lt.is_string() && !rt.is_string() && lt != DataType::Unknown && rt != DataType::Unknown {
                     return Err(type_mismatch("||", lt, rt));
                 }
-                let l = if lt == DataType::Unknown { self.cast_unknown(l, DataType::Text) } else { l };
-                let r = if rt == DataType::Unknown { self.cast_unknown(r, DataType::Text) } else { r };
+                let l = if lt == DataType::Unknown { self.cast_unknown(l, DataType::Text)? } else { l };
+                let r = if rt == DataType::Unknown { self.cast_unknown(r, DataType::Text)? } else { r };
                 Ok((BExpr::Binary { op, left: Box::new(l), right: Box::new(r), ty: DataType::Text }, DataType::Text))
             }
             Add | Sub | Mul | Div | Mod | Pow => {
@@ -468,8 +496,8 @@ impl<'a> Planner<'a> {
                 if !lt2.is_numeric() || !rt2.is_numeric() {
                     return Err(type_mismatch(op.symbol(), lt, rt));
                 }
-                let l = if lt == DataType::Unknown { self.cast_unknown(l, lt2) } else { l };
-                let r = if rt == DataType::Unknown { self.cast_unknown(r, rt2) } else { r };
+                let l = if lt == DataType::Unknown { self.cast_unknown(l, lt2)? } else { l };
+                let r = if rt == DataType::Unknown { self.cast_unknown(r, rt2)? } else { r };
                 let mut ty = DataType::common(lt2, rt2).unwrap();
                 if ty == DataType::Int2 {
                     ty = DataType::Int2;
@@ -536,15 +564,19 @@ impl<'a> Planner<'a> {
             None => None,
         };
         let operand_b = match op {
-            Some((b, ot)) => Some(Box::new(if ot == DataType::Unknown { self.cast_unknown(b, DataType::Text) } else { b })),
+            Some((b, ot)) => Some(Box::new(if ot == DataType::Unknown { self.cast_unknown(b, DataType::Text)? } else { b })),
             None => None,
         };
         Ok((BExpr::Case { operand: operand_b, whens: whens_b, else_expr: else_b }, ty))
     }
 
     fn bind_function(&mut self, whole: &Expr, name: &str, args: &[Expr], distinct: bool, star: bool) -> Result<(BExpr, DataType)> {
+        if let Some(real) = name.strip_prefix("__filter__") {
+            let (cond, rest) = args.split_last().unwrap();
+            return self.bind_aggregate(whole, real, rest, distinct, star, Some(cond));
+        }
         if is_agg_name(name) {
-            return self.bind_aggregate(whole, name, args, distinct, star);
+            return self.bind_aggregate(whole, name, args, distinct, star, None);
         }
         if star || distinct {
             return Err(PgError::new("42809", format!("{name}(*) specified, but {name} is not an aggregate function")));
@@ -569,9 +601,9 @@ impl<'a> Planner<'a> {
             ("btrim" | "ltrim" | "rtrim", 2) => (vec![text, text], text),
             ("length" | "char_length" | "character_length" | "octet_length" | "ascii", 1) => (vec![text], DataType::Int4),
             ("chr", 1) => (vec![DataType::Int4], text),
-            ("strpos", 2) => (vec![text, text], DataType::Int4),
-            ("substr", 2) => (vec![text, DataType::Int4], text),
-            ("substr", 3) => (vec![text, DataType::Int4, DataType::Int4], text),
+            ("strpos" | "position", 2) => (vec![text, text], DataType::Int4),
+            ("substr" | "substring", 2) => (vec![text, DataType::Int4], text),
+            ("substr" | "substring", 3) => (vec![text, DataType::Int4, DataType::Int4], text),
             ("left" | "right" | "repeat", 2) => (vec![text, DataType::Int4], text),
             ("lpad" | "rpad", 2) => (vec![text, DataType::Int4], text),
             ("lpad" | "rpad", 3) => (vec![text, DataType::Int4, text], text),
@@ -652,7 +684,7 @@ impl<'a> Planner<'a> {
             let b = if t == target {
                 b
             } else if t == DataType::Unknown {
-                self.cast_unknown(b, target)
+                self.cast_unknown(b, target)?
             } else if (t.is_numeric() && target.is_numeric()) || (t.is_string() && target.is_string()) {
                 BExpr::Cast { expr: Box::new(b), ty: target }
             } else if name == "concat" || name == "concat_ws" {
@@ -665,10 +697,15 @@ impl<'a> Planner<'a> {
         if name == "pg_typeof" {
             return Ok((out.pop().unwrap(), text));
         }
-        Ok((BExpr::Func { name: name.to_string(), args: out, ty: ret }, ret))
+        let fname = match name {
+            "position" => "strpos",
+            "substring" => "substr",
+            n => n,
+        };
+        Ok((BExpr::Func { name: fname.to_string(), args: out, ty: ret }, ret))
     }
 
-    fn bind_aggregate(&mut self, whole: &Expr, name: &str, args: &[Expr], distinct: bool, star: bool) -> Result<(BExpr, DataType)> {
+    fn bind_aggregate(&mut self, whole: &Expr, name: &str, args: &[Expr], distinct: bool, star: bool, filter: Option<&Expr>) -> Result<(BExpr, DataType)> {
         let li = self.levels.len().checked_sub(1);
         let has_agg_level = li.is_some_and(|i| self.levels[i].agg.is_some());
         if !has_agg_level {
@@ -691,10 +728,17 @@ impl<'a> Planner<'a> {
             for a in args {
                 bargs.push(self.bind_expr(a)?);
             }
-            Ok::<_, PgError>(bargs)
+            let f = match filter {
+                Some(c) => {
+                    let (b, t) = self.bind_expr(c)?;
+                    Some(self.coerce(b, t, DataType::Bool, "FILTER").map_err(|e| e.at_loc(expr_loc(c)))?)
+                }
+                None => None,
+            };
+            Ok::<_, PgError>((bargs, f))
         })();
         self.levels[li].agg.as_mut().unwrap().in_agg_arg = false;
-        let mut bargs = r?;
+        let (mut bargs, filter_b) = r?;
         let at = bargs.first().map(|(_, t)| *t);
         let bad = || {
             let names: Vec<String> = bargs_types(args.len(), at);
@@ -743,10 +787,10 @@ impl<'a> Planner<'a> {
         }
         if matches!(func, AggFunc::Sum | AggFunc::Avg) && at == Some(DataType::Unknown) {
             let (b, _) = bargs.remove(0);
-            bargs.insert(0, (self.cast_unknown(b, NUMERIC), NUMERIC));
+            bargs.insert(0, (self.cast_unknown(b, NUMERIC)?, NUMERIC));
         }
         let agg = self.levels[li].agg.as_mut().unwrap();
-        agg.aggs.push(AggSpec { func, args: bargs.into_iter().map(|(b, _)| b).collect(), distinct, ty });
+        agg.aggs.push(AggSpec { func, args: bargs.into_iter().map(|(b, _)| b).collect(), distinct, ty, filter: filter_b });
         agg.agg_types.push(ty);
         agg.agg_ast.push(whole.clone());
         let idx = agg.groups.len() + agg.aggs.len() - 1;
@@ -854,13 +898,13 @@ impl<'a> Planner<'a> {
     /// ORDER BY / GROUP BY item referring to an output column by ordinal or name.
     fn resolve_output_ref(&self, e: &Expr, cols: &[ColInfo]) -> Result<Option<usize>> {
         match e {
-            Expr::Literal(Value::Int(k)) => {
+            Expr::Literal(Value::Int(k), loc) => {
                 if *k < 1 || *k as usize > cols.len() {
-                    return Err(PgError::new("42P10", format!("ORDER BY position {k} is not in select list")));
+                    return Err(PgError::new("42P10", format!("ORDER BY position {k} is not in select list")).at_loc(*loc));
                 }
                 Ok(Some(*k as usize - 1))
             }
-            Expr::Column { table: None, name } => {
+            Expr::Column { table: None, name, .. } => {
                 let matches: Vec<usize> = cols.iter().enumerate().filter(|(_, c)| &c.name == name).map(|(i, _)| i).collect();
                 match matches.len() {
                     0 => Ok(None),
@@ -886,7 +930,8 @@ impl<'a> Planner<'a> {
                     SetOp::Except => "EXCEPT",
                 };
                 if l.cols.len() != r.cols.len() {
-                    return Err(PgError::new("42601", format!("each {opname} query must have the same number of columns")));
+                    return Err(PgError::new("42601", format!("each {opname} query must have the same number of columns"))
+                        .at_loc(set_expr_first_loc(right)));
                 }
                 let mut types = Vec::new();
                 for (a, b) in l.cols.iter().zip(&r.cols) {
@@ -950,7 +995,7 @@ impl<'a> Planner<'a> {
 
     fn plan_table_ref(&mut self, t: &TableRef) -> Result<(Plan, Scope)> {
         match t {
-            TableRef::Table { name, alias } => {
+            TableRef::Table { name, alias, loc } => {
                 // CTE reference?
                 for frame in self.cte_frames.iter().rev() {
                     if let Some(info) = frame.get(name) {
@@ -959,7 +1004,7 @@ impl<'a> Planner<'a> {
                         return Ok((Plan::CteScan { id: info.id, name: name.clone() }, Scope::new(cols)));
                     }
                 }
-                let def = self.table_def(name)?;
+                let def = self.table_def(name).map_err(|e| e.at_loc(*loc))?;
                 let tname = alias.clone().unwrap_or_else(|| name.clone());
                 let cols = def.columns.iter().map(|c| ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty)).collect();
                 Ok((Plan::SeqScan { oid: def.oid, name: if alias.is_some() { format!("{} {}", name, tname) } else { name.clone() }, with_tid: false }, Scope::new(cols)))
@@ -1025,7 +1070,7 @@ impl<'a> Planner<'a> {
                     let r = self.bind_expr(e);
                     self.pop_scope();
                     let (b, t) = r?;
-                    let b = self.coerce(b, t, DataType::Bool, "JOIN/ON")?;
+                    let b = self.coerce(b, t, DataType::Bool, "JOIN/ON").map_err(|er| er.at_loc(e.start_loc()))?;
                     cond = Some(b);
                 }
                 let mut plan = make_join(lp, rp, *kind, cond, lw, rw);
@@ -1076,7 +1121,7 @@ impl<'a> Planner<'a> {
                 let r = self.bind_expr(w);
                 self.pop_scope();
                 let (b, t) = r?;
-                let b = self.coerce(b, t, DataType::Bool, "WHERE")?;
+                let b = self.coerce(b, t, DataType::Bool, "WHERE").map_err(|e| e.at_loc(w.start_loc()))?;
                 return Ok((Plan::Filter { input: Box::new(plan), pred: b }, scope));
             }
             return Ok((plan, scope));
@@ -1119,7 +1164,7 @@ impl<'a> Planner<'a> {
             let r = self.bind_expr(w);
             self.pop_scope();
             let (b, t) = r?;
-            let b = self.coerce(b, t, DataType::Bool, "WHERE")?;
+            let b = self.coerce(b, t, DataType::Bool, "WHERE").map_err(|e| e.at_loc(w.start_loc()))?;
             split_and(b, &mut conjuncts);
         }
         // classify conjuncts
@@ -1262,14 +1307,14 @@ impl<'a> Planner<'a> {
             let mut group_ast = Vec::new();
             for g in &sel.group_by {
                 let ast = match g {
-                    Expr::Literal(Value::Int(k)) => {
+                    Expr::Literal(Value::Int(k), loc) => {
                         let k = *k as usize;
                         match sel.projection.get(k.wrapping_sub(1)) {
                             Some(SelectItem::Expr { expr, .. }) => expr.clone(),
-                            _ => return Err(PgError::new("42P10", format!("GROUP BY position {k} is not in select list"))),
+                            _ => return Err(PgError::new("42P10", format!("GROUP BY position {k} is not in select list")).at_loc(*loc)),
                         }
                     }
-                    Expr::Column { table: None, name }
+                    Expr::Column { table: None, name, .. }
                         if Self::resolve_in_scope(&self.levels[li].scope, None, name)?.is_none() =>
                     {
                         // output alias
@@ -1336,7 +1381,7 @@ impl<'a> Planner<'a> {
                     };
                     for i in idxs {
                         let c = &scope.cols[i];
-                        let e = Expr::Column { table: c.table.clone().filter(|_| !c.unqualified_only), name: c.name.clone() };
+                        let e = Expr::Column { table: c.table.clone().filter(|_| !c.unqualified_only), name: c.name.clone(), loc: Loc::none() };
                         let (b, t) = if self.levels[li].agg.is_some() {
                             self.bind_expr(&e)?
                         } else {
@@ -1360,7 +1405,7 @@ impl<'a> Planner<'a> {
         let having = match &sel.having {
             Some(h) => {
                 let (b, t) = self.bind_expr(h)?;
-                Some(self.coerce(b, t, DataType::Bool, "HAVING")?)
+                Some(self.coerce(b, t, DataType::Bool, "HAVING").map_err(|e| e.at_loc(h.start_loc()))?)
             }
             None => None,
         };
@@ -1369,8 +1414,8 @@ impl<'a> Planner<'a> {
         let mut sort_keys = Vec::new();
         for ob in order_by {
             let out_ref = match &ob.expr {
-                Expr::Literal(Value::Int(_)) => self.resolve_output_ref(&ob.expr, &cols)?,
-                Expr::Column { table: None, name } => {
+                Expr::Literal(Value::Int(_), _) => self.resolve_output_ref(&ob.expr, &cols)?,
+                Expr::Column { table: None, name, .. } => {
                     let n = cols.iter().filter(|c| &c.name == name).count();
                     if n > 1 {
                         // ambiguous only if they're different expressions
@@ -1392,7 +1437,8 @@ impl<'a> Planner<'a> {
                         Some(p) => p,
                         None => {
                             if !matches!(sel.distinct, Distinct::None) && matches!(sel.distinct, Distinct::All) {
-                                return Err(PgError::new("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list"));
+                                return Err(PgError::new("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+                                    .at_loc(ob.expr.start_loc()));
                             }
                             let (b, _) = self.bind_expr(&ob.expr)?;
                             exprs.push(b);
@@ -1475,7 +1521,7 @@ impl<'a> Planner<'a> {
     /// Plan a scan of one table (with optional WHERE) producing rows with a
     /// trailing tid column. Used by UPDATE and DELETE.
     pub fn plan_modify_scan(&mut self, table: &str, alias: Option<&str>, selection: Option<&Expr>) -> Result<(Plan, Scope)> {
-        let tref = TableRef::Table { name: table.to_string(), alias: alias.map(|s| s.to_string()) };
+        let tref = TableRef::Table { name: table.to_string(), alias: alias.map(|s| s.to_string()), loc: Loc::none() };
         let (plan, scope) = self.plan_from_where(std::slice::from_ref(&tref), selection, true)?;
         Ok((plan, scope))
     }
@@ -1552,6 +1598,7 @@ fn eq_const(p: &BExpr) -> Option<(usize, &BExpr)> {
 fn clone_simple(e: &BExpr) -> BExpr {
     match e {
         BExpr::Const(v) => BExpr::Const(v.clone()),
+        BExpr::UnknownLit(t, l) => BExpr::UnknownLit(t.clone(), *l),
         BExpr::Col { depth, idx } => BExpr::Col { depth: *depth, idx: *idx },
         BExpr::Param(i) => BExpr::Param(*i),
         BExpr::Unary { op, expr, ty } => BExpr::Unary { op: *op, expr: Box::new(clone_simple(expr)), ty: *ty },
@@ -1686,4 +1733,32 @@ fn cast_plan(plan: Plan, cols: &[ColInfo], types: &[DataType]) -> Plan {
         })
         .collect();
     Plan::Project { input: Box::new(plan), exprs }
+}
+
+/// Location used for errors raised while binding this expression.
+fn expr_loc(e: &Expr) -> Loc {
+    match e {
+        Expr::Literal(_, l) | Expr::ScalarSubquery(_, l) => *l,
+        Expr::Column { loc, .. }
+        | Expr::Unary { loc, .. }
+        | Expr::Binary { loc, .. }
+        | Expr::InSubquery { loc, .. }
+        | Expr::Exists { loc, .. }
+        | Expr::Cast { loc, .. }
+        | Expr::Function { loc, .. } => *loc,
+        _ => Loc::none(),
+    }
+}
+
+/// Location of the first output expression of a set-operation branch.
+fn set_expr_first_loc(body: &SetExpr) -> Loc {
+    match body {
+        SetExpr::SetOp { left, .. } => set_expr_first_loc(left),
+        SetExpr::Query(q) => set_expr_first_loc(&q.body),
+        SetExpr::Select(s) => match s.projection.first() {
+            Some(SelectItem::Expr { expr, .. }) => expr.start_loc(),
+            _ => Loc::none(),
+        },
+        SetExpr::Values(rows) => rows.first().and_then(|r| r.first()).map(|e| e.start_loc()).unwrap_or_default(),
+    }
 }

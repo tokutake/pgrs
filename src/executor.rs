@@ -362,6 +362,11 @@ impl<'a> Executor<'a> {
                 }
             };
             for (ai, spec) in aggs.iter().enumerate() {
+                if let Some(f) = &spec.filter {
+                    if self.eval(f, &e)? != Value::Bool(true) {
+                        continue;
+                    }
+                }
                 let mut args = Vec::with_capacity(spec.args.len());
                 for a in &spec.args {
                     args.push(self.eval(a, &e)?);
@@ -395,6 +400,7 @@ impl<'a> Executor<'a> {
     pub fn eval(&mut self, e: &BExpr, env: &Env) -> Result<Value> {
         match e {
             BExpr::Const(v) => Ok(v.clone()),
+            BExpr::UnknownLit(t, _) => Ok(Value::Text(t.clone())),
             BExpr::Col { depth, idx } => env.lookup(*depth, *idx),
             BExpr::Param(i) => self
                 .params

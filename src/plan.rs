@@ -66,11 +66,15 @@ pub struct AggSpec {
     pub args: Vec<BExpr>,
     pub distinct: bool,
     pub ty: DataType,
+    /// FILTER (WHERE ...) condition.
+    pub filter: Option<BExpr>,
 }
 
 #[derive(Debug)]
 pub enum BExpr {
     Const(Value),
+    /// A string literal whose type is not yet decided (text at run time).
+    UnknownLit(String, Option<usize>),
     Col { depth: usize, idx: usize },
     Param(usize),
     Unary { op: UnaryOp, expr: Box<BExpr>, ty: DataType },
@@ -105,7 +109,7 @@ impl BExpr {
     /// including inside correlated subplans (adjusting depth).
     pub fn walk_cols(&self, base: usize, f: &mut dyn FnMut(usize, usize)) {
         match self {
-            BExpr::Const(_) | BExpr::Param(_) => {}
+            BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) => {}
             BExpr::Col { depth, idx } => {
                 if *depth >= base {
                     f(depth - base, *idx)
@@ -162,7 +166,7 @@ impl BExpr {
 
     pub fn map_cols(&mut self, base: usize, f: &mut dyn FnMut(usize) -> usize) {
         match self {
-            BExpr::Const(_) | BExpr::Param(_) => {}
+            BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) => {}
             BExpr::Col { depth, idx } => {
                 if *depth == base {
                     *idx = f(*idx)
@@ -214,7 +218,7 @@ impl BExpr {
     pub fn has_subplan(&self) -> bool {
         match self {
             BExpr::InSub { .. } | BExpr::Exists { .. } | BExpr::ScalarSub(_) | BExpr::AnyAll { .. } => true,
-            BExpr::Const(_) | BExpr::Param(_) | BExpr::Col { .. } => false,
+            BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) | BExpr::Col { .. } => false,
             BExpr::Unary { expr, .. }
             | BExpr::IsNull { expr, .. }
             | BExpr::IsBool { expr, .. }

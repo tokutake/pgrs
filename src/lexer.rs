@@ -46,12 +46,19 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn tokenize(src: &str) -> Result<Vec<Token>> {
+        Ok(Self::tokenize_pos(src)?.into_iter().map(|(t, _)| t).collect())
+    }
+
+    /// Tokens with the byte offset where each starts.
+    pub fn tokenize_pos(src: &str) -> Result<Vec<(Token, usize)>> {
         let mut lx = Lexer::new(src);
         let mut out = Vec::new();
         loop {
-            let t = lx.next_token()?;
+            lx.skip_ws_and_comments()?;
+            let start = lx.pos;
+            let t = lx.next_token().map_err(|e| if e.position.is_none() { e.at(start) } else { e })?;
             let eof = t == Token::Eof;
-            out.push(t);
+            out.push((t, start));
             if eof {
                 break;
             }
@@ -353,26 +360,31 @@ impl<'a> Lexer<'a> {
     }
 }
 
+/// The tokens of one statement, with positions.
+pub struct StmtTokens {
+    pub tokens: Vec<Token>,
+    pub pos: Vec<usize>,
+    /// Whether the statement was terminated by a semicolon (at `pos` of the
+    /// final Eof token).
+    pub semicolon: bool,
+}
+
 /// Split a query string into individual statements on top-level semicolons.
-pub fn split_statements(sql: &str) -> Result<Vec<Vec<Token>>> {
-    let tokens = Lexer::tokenize(sql)?;
+pub fn split_statements(sql: &str) -> Result<Vec<StmtTokens>> {
+    let tokens = Lexer::tokenize_pos(sql)?;
     let mut out = Vec::new();
-    let mut cur = Vec::new();
-    for t in tokens {
+    let mut cur: Vec<(Token, usize)> = Vec::new();
+    for (t, p) in tokens {
         match t {
-            Token::Semicolon => {
+            Token::Semicolon | Token::Eof => {
                 if !cur.is_empty() {
-                    cur.push(Token::Eof);
-                    out.push(std::mem::take(&mut cur));
+                    let semicolon = t == Token::Semicolon;
+                    cur.push((Token::Eof, p));
+                    let (tokens, pos) = std::mem::take(&mut cur).into_iter().unzip();
+                    out.push(StmtTokens { tokens, pos, semicolon });
                 }
             }
-            Token::Eof => {
-                if !cur.is_empty() {
-                    cur.push(Token::Eof);
-                    out.push(std::mem::take(&mut cur));
-                }
-            }
-            t => cur.push(t),
+            t => cur.push((t, p)),
         }
     }
     Ok(out)
