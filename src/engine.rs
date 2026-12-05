@@ -583,7 +583,7 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
     let def = st
         .table(&ins.table)
         .cloned()
-        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", ins.table)))?;
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", ins.table)).at_loc(ins.table_loc))?;
     // target columns
     let targets: Vec<usize> = match &ins.columns {
         Some(cols) => {
@@ -754,7 +754,7 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
     let def = st
         .table(&up.table)
         .cloned()
-        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", up.table)))?;
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", up.table)).at_loc(up.table_loc))?;
     let alias = up.alias.clone().unwrap_or_else(|| up.table.clone());
     let returning = expand_returning(&up.returning, &def, &alias);
     let (plan, assigns, ret_exprs, ret_cols) = {
@@ -823,7 +823,7 @@ fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[V
     let def = st
         .table(&del.table)
         .cloned()
-        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", del.table)))?;
+        .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", del.table)).at_loc(del.table_loc))?;
     let alias = del.alias.clone().unwrap_or_else(|| del.table.clone());
     let returning = expand_returning(&del.returning, &def, &alias);
     let (plan, ret_exprs, ret_cols) = {

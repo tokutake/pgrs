@@ -19,54 +19,22 @@ python3 compat/compare.py --pg-port 55433
 * 「位置情報のみ差」は、PostgreSQL がエラーに付ける `LINE n:` とキャレット (`^`) の行を除けば一致するものです。
 * pgrs は文字列をバイト順で比べるため、参照側のロケールは C にそろえています。
 
+* `--cases-dir DIR` を付けると、別のディレクトリの `*.sql` を同じ方法で比べられます (使い捨ての確認用)。
+
 ## 結果 (2026-12-05、PostgreSQL 16.15 と比較)
 
-520 文のうち、既存機能の 492 文 (未実装機能の分類を除く) では次の結果でした。
+既存機能の 492 文 (未実装機能の分類を除く) は、エラー位置の `LINE n:` とキャレットも含めて **492 文すべて完全一致** しました (修正前の初回測定は 384 文、78.0%)。
 
-* 完全一致: 384 文 (78.0%)
-* 位置情報を除けば一致: 432 文 (87.8%)
-* 不一致: 60 文
+主に次の違いを直しました。
 
-NULL と三値論理の分類は 100% 一致しました。SELECT の基本、結合、トランザクションも 95% 前後一致しています。
-
-### 既存機能で見つかった非互換
-
-**値の違い (結果が変わるもの)**
-
-1. numeric を内部で f64 にしているため、精度が足りません。`0.1 + 0.2 = 0.3` が `f` になります。`1 / 3.0` の桁数、20 桁の整数、`1e100` の表示も違います (10 文)。
-2. float8 から integer への変換で、2.5 が 2 ではなく 3 になります (PostgreSQL は偶数への丸め)。
-3. `char(n)` の末尾の空白が、連結で落ちません (`'abc'::char(5) || '|'` が `abc  |` になります)。
-4. `true::text` が `true` ではなく `t` になります。
-5. `(-0.0)::float8` が `0` ではなく `-0` になります。
-6. `select null union select 1` や、`null` を含む `UNION` がエラーになります。型が決まっていないリテラルの扱いが PostgreSQL と違うためです。
-7. `DEFAULT 'x' || 'y'` が構文エラーになります。`current_schema()` (括弧付き) も構文エラーになります。
-8. `select * from (select 1)` (別名なしの FROM サブクエリ、PostgreSQL 16 から可) がエラーになります。
-9. `UNION` の `ORDER BY` に式を書くと、PostgreSQL はエラーにしますが pgrs は通ってしまいます。
-10. 型エラーで失敗した INSERT でも serial の値を 1 つ消費します。PostgreSQL は解析の段階でエラーにするので消費しません。
-11. `gen_random_uuid()` が uuid 型ではなく text 型を返します。
-
-**列名の違い**
-
-12. `'42'::int` の列名が `int4` ではなく `?column?` になります。同じことが `::bool`、`cast(... as bigint)`、`'NaN'::float8` などで起きます。
-13. `substring(...)` と `position(...)` の列名が `substr` と `strpos` になります。`::varchar(n)` と `::char(n)` の列名は `varchar` と `bpchar` になるべきところです。
-14. `x > all (...)` と `x = any (...)` の列名が `__all__>` のような内部名になります。
-
-**エラーメッセージの違い**
-
-15. エラーの位置情報 (`LINE n:` とキャレット) を返していません。48 文はこの違いだけです。
-16. 文の終わりで構文エラーになったとき、PostgreSQL は `syntax error at or near ";"` を返しますが、pgrs は `syntax error at end of input` を返します。
-17. NOT NULL 違反で `DETAIL:  Failing row contains (...)` が付きません。
-18. ヒントがありません (例: `Perhaps you meant to reference the column ...`)。メッセージが違うものもあります。
-    * `aggregate functions are not allowed in WHERE`
-    * `invalid reference to FROM-clause entry`
-    * `value "3000000000" is out of range for type integer`
-    * `function sum(unknown) is not unique`
-
-**その他**
-
-19. `START TRANSACTION` のコマンドタグが `BEGIN` になります。`SHOW DateStyle` の列名が小文字になります。
-20. 既存の分類の中にある未対応の構文: 集約の `FILTER`、`WITH RECURSIVE`。
+* エラーの位置情報: ErrorResponse に位置 (P フィールド) を付け、PostgreSQL と同じ字句 (列参照、演算子、関数、リテラル、INSERT の列や値など) を指すようにしました。
+* numeric を f64 から任意精度の十進数に置き換えました。表示桁数 (dscale)、割り算の桁数 (select_div_scale)、`^`、`sqrt`、`ln`、`exp`、`log` の桁数は PostgreSQL の規則どおりです。
+* 型の決まっていない文字列リテラルを、PostgreSQL と同じく解析時に変換します (`UNION`、`INSERT ... SELECT`、型の不正はリテラルの位置で報告)。
+* 列名を FigureColname の規則どおりにしました (`::int` は `int4`、`CASE` は ELSE の名前など)。
+* GROUP BY の結果を、PostgreSQL の HashAggregate と同じ順番で返します (PostgreSQL のハッシュ関数と simplehash の走査順を再現)。
+* ヒントと詳細 (`Perhaps you meant to reference the column ...`、`Failing row contains (...)` など) を付けるようにしました。
+* 集約の `FILTER`、`WITH RECURSIVE`、CTE の列名リスト、別名なしの FROM サブクエリ、uuid 型、`START TRANSACTION` のタグなどに対応しました。
 
 ### 未実装機能 (参考)
 
-日付と時刻の型、ウィンドウ関数、配列、json、bytea、正規表現、`generate_series`、`pg_catalog`、`information_schema`、`SAVEPOINT`、`LATERAL`、`UPDATE ... FROM`、行コンストラクタは未対応です。28 文中 1 文だけ一致しました。
+日付と時刻の型、ウィンドウ関数、配列、json、bytea、正規表現、`generate_series`、`pg_catalog`、`information_schema`、`SAVEPOINT`、`LATERAL`、`UPDATE ... FROM`、行コンストラクタは未対応です。

@@ -100,6 +100,7 @@ pub struct CreateIndex {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Insert {
     pub table: String,
+    pub table_loc: Loc,
     pub columns: Option<Vec<String>>,
     pub column_locs: Vec<Loc>,
     pub source: InsertSource,
@@ -117,6 +118,7 @@ pub enum InsertSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Update {
     pub table: String,
+    pub table_loc: Loc,
     pub alias: Option<String>,
     pub assignments: Vec<(String, Expr)>,
     pub assignment_locs: Vec<Loc>,
@@ -127,6 +129,7 @@ pub struct Update {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Delete {
     pub table: String,
+    pub table_loc: Loc,
     pub alias: Option<String>,
     pub selection: Option<Expr>,
     pub returning: Vec<SelectItem>,

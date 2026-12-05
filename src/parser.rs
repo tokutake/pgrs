@@ -49,9 +49,6 @@ impl Parser {
     }
 
     /// Byte offset of the previous token.
-    fn prev_loc(&self) -> Loc {
-        Loc::at(self.positions[self.pos.saturating_sub(1).min(self.positions.len() - 1)])
-    }
 
     fn peek(&self) -> &Token {
         &self.tokens[self.pos.min(self.tokens.len() - 1)]
@@ -581,6 +578,7 @@ impl Parser {
     fn parse_insert(&mut self) -> Result<Statement> {
         self.expect_kw("insert")?;
         self.expect_kw("into")?;
+        let table_loc = self.here();
         let table = self.object_name()?;
         if self.eat_kw("as") {
             self.ident()?;
@@ -626,6 +624,7 @@ impl Parser {
         let returning = self.parse_returning()?;
         Ok(Statement::Insert(Insert {
             table,
+            table_loc,
             columns,
             column_locs,
             source,
@@ -650,6 +649,7 @@ impl Parser {
     fn parse_update(&mut self) -> Result<Statement> {
         self.expect_kw("update")?;
         self.eat_kw("only");
+        let table_loc = self.here();
         let table = self.object_name()?;
         let alias = self.parse_opt_alias()?;
         self.expect_kw("set")?;
@@ -685,6 +685,7 @@ impl Parser {
         let returning = self.parse_returning()?;
         Ok(Statement::Update(Update {
             table,
+            table_loc,
             alias,
             assignments,
             assignment_locs,
@@ -697,6 +698,7 @@ impl Parser {
         self.expect_kw("delete")?;
         self.expect_kw("from")?;
         self.eat_kw("only");
+        let table_loc = self.here();
         let table = self.object_name()?;
         let alias = self.parse_opt_alias()?;
         let selection = if self.eat_kw("where") {
@@ -707,6 +709,7 @@ impl Parser {
         let returning = self.parse_returning()?;
         Ok(Statement::Delete(Delete {
             table,
+            table_loc,
             alias,
             selection,
             returning,

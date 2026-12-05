@@ -632,6 +632,12 @@ impl<'a> Executor<'a> {
         // functions that handle NULL themselves
         match name {
             "__assign__" => return a[0].assign(ty),
+            "__float4_numeric__" => {
+                return Ok(match &a[0] {
+                    Value::Float(f) => Value::Numeric(crate::numeric::Numeric::from_f32(*f)?),
+                    v => v.clone(),
+                })
+            }
             "__bpchar_trim__" => {
                 return Ok(match &a[0] {
                     Value::Text(t) => Value::Text(t.trim_end_matches(' ').to_string()),
@@ -1256,7 +1262,8 @@ impl AggWithState {
                     None => true,
                     Some(c) => {
                         let o = v.sql_cmp(c)?.unwrap_or(Ordering::Equal);
-                        (spec.func == AggFunc::Min && o == Ordering::Less) || (spec.func == AggFunc::Max && o == Ordering::Greater)
+                        // ties take the newer value, like numeric_larger/text_larger
+                        (spec.func == AggFunc::Min && o != Ordering::Greater) || (spec.func == AggFunc::Max && o != Ordering::Less)
                     }
                 };
                 if replace {

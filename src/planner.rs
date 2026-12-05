@@ -439,6 +439,12 @@ impl<'a> Planner<'a> {
                 }
                 check_castable(from, *ty)?;
                 let b = if matches!(from, DataType::Char(_)) && matches!(ty, DataType::Text | DataType::Varchar(_)) { bpchar_trim(b) } else { b };
+                // float4 -> numeric keeps 6 significant digits (float4_numeric)
+                let b = if from == DataType::Float4 && matches!(ty, DataType::Numeric(_)) {
+                    BExpr::Func { name: "__float4_numeric__".into(), args: vec![b], ty: NUMERIC }
+                } else {
+                    b
+                };
                 Ok((BExpr::Cast { expr: Box::new(b), ty: *ty }, *ty))
             }
             Expr::Function { name, args, .. } if name.starts_with("__any__") || name.starts_with("__all__") => {
@@ -1831,7 +1837,8 @@ fn num_arg(t: DataType) -> Option<DataType> {
     if t.is_numeric() {
         Some(t)
     } else if t == DataType::Unknown {
-        Some(NUMERIC)
+        // float8 is the preferred type of the numeric category
+        Some(DataType::Float8)
     } else {
         None
     }
