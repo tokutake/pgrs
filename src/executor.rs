@@ -423,7 +423,7 @@ impl<'a> Executor<'a> {
                             Ok(Value::Int(n))
                         }
                         Value::Float(f) => Ok(Value::Float(-f)),
-                        Value::Numeric(f, s) => Ok(Value::Numeric(-f, s)),
+                        Value::Numeric(n) => Ok(Value::Numeric(n.neg())),
                         other => Err(PgError::new("42883", format!("operator does not exist: - {}", other.type_name()))),
                     },
                 }
@@ -594,6 +594,12 @@ impl<'a> Executor<'a> {
         // functions that handle NULL themselves
         match name {
             "__assign__" => return a[0].assign(ty),
+            "__bpchar_trim__" => {
+                return Ok(match &a[0] {
+                    Value::Text(t) => Value::Text(t.trim_end_matches(' ').to_string()),
+                    v => v.clone(),
+                })
+            }
             "coalesce" => return Ok(a.into_iter().find(|v| !v.is_null()).unwrap_or(Value::Null)),
             "nullif" => {
                 return Ok(if !a[0].is_null() && a[0].sql_cmp(&a[1])? == Some(Ordering::Equal) {
@@ -656,6 +662,8 @@ impl<'a> Executor<'a> {
         let s = |i: usize| a[i].to_text();
         let int = |i: usize| a[i].as_i64().unwrap_or(0);
         let fl = |i: usize| a[i].as_f64().unwrap_or(0.0);
+        let num = |i: usize| to_numeric(&a[i]);
+        let is_num = matches!(ty, DataType::Numeric(_));
         Ok(match name {
             "lower" => Value::Text(s(0).to_lowercase()),
             "upper" => Value::Text(s(0).to_uppercase()),
@@ -779,30 +787,42 @@ impl<'a> Executor<'a> {
                     Value::Int(r)
                 }
                 Value::Float(f) => Value::Float(f.abs()),
-                Value::Numeric(f, sc) => Value::Numeric(f.abs(), *sc),
+                Value::Numeric(n) => Value::Numeric(n.abs()),
                 v => v.clone(),
             },
             "sign" => {
-                let f = fl(0);
-                let r = if f > 0.0 { 1.0 } else if f < 0.0 { -1.0 } else { 0.0 };
-                if matches!(ty, DataType::Numeric(_)) { Value::Numeric(r, Some(0)) } else { Value::Float(r) }
+                if is_num {
+                    Value::Numeric(num(0)?.sign())
+                } else {
+                    let f = fl(0);
+                    Value::Float(if f > 0.0 { 1.0 } else if f < 0.0 { -1.0 } else { 0.0 })
+                }
             }
             "round" | "trunc" => {
-                let f = fl(0);
                 let d = if a.len() > 1 { int(1) } else { 0 };
-                let m = 10f64.powi(d as i32);
-                let r = if name == "round" {
-                    if ty == DataType::Float8 { (f * m).round_ties_even() / m } else { (f * m).round() / m }
+                if is_num {
+                    let n = num(0)?;
+                    Value::Numeric(if name == "round" { n.round(d) } else { n.trunc(d) })
                 } else {
-                    (f * m).trunc() / m
-                };
-                if ty == DataType::Float8 { Value::Float(r) } else { Value::Numeric(r, Some(d.max(0) as u32)) }
+                    let f = fl(0);
+                    Value::Float(if name == "round" { f.round_ties_even() } else { f.trunc() })
+                }
             }
             "ceil" | "ceiling" | "floor" => {
-                let f = fl(0);
-                let r = if name == "floor" { f.floor() } else { f.ceil() };
-                if ty == DataType::Float8 { Value::Float(r) } else { Value::Numeric(r, Some(0)) }
+                if is_num {
+                    let n = num(0)?;
+                    Value::Numeric(if name == "floor" { n.floor() } else { n.ceil() })
+                } else {
+                    let f = fl(0);
+                    Value::Float(if name == "floor" { f.floor() } else { f.ceil() })
+                }
             }
+            "sqrt" if is_num => Value::Numeric(num(0)?.sqrt()?),
+            "exp" if is_num => Value::Numeric(num(0)?.exp()?),
+            "ln" if is_num => Value::Numeric(num(0)?.ln()?),
+            "log" if is_num && a.len() == 1 => Value::Numeric(crate::numeric::Numeric::log(&crate::numeric::Numeric::from_i64(10), &num(0)?)?),
+            "log" if is_num => Value::Numeric(crate::numeric::Numeric::log(&num(0)?, &num(1)?)?),
+            "power" | "pow" if is_num => Value::Numeric(num(0)?.pow(&num(1)?)?),
             "sqrt" => {
                 if fl(0) < 0.0 {
                     return Err(PgError::new("2201F", "cannot take square root of a negative number"));
@@ -839,10 +859,7 @@ impl<'a> Executor<'a> {
             }
             "mod" => binary_op(BinaryOp::Mod, a[0].clone(), a[1].clone(), ty)?,
             "div" => {
-                if fl(1) == 0.0 {
-                    return Err(PgError::new("22012", "division by zero"));
-                }
-                Value::Numeric((fl(0) / fl(1)).trunc(), Some(0))
+                Value::Numeric(num(0)?.div_trunc(&num(1)?)?)
             }
             "to_hex" => Value::Text(format!("{:x}", int(0))),
             "nextval" => {
@@ -873,26 +890,15 @@ fn out_of_range(ty: DataType) -> PgError {
     PgError::new("22003", format!("{} out of range", ty.name()))
 }
 
-fn numeric_scale(v: &Value) -> u32 {
+pub fn to_numeric(v: &Value) -> Result<crate::numeric::Numeric> {
+    use crate::numeric::Numeric;
     match v {
-        Value::Numeric(_, Some(s)) => *s,
-        Value::Numeric(f, None) | Value::Float(f) => {
-            // derive a display scale from the shortest representation
-            let t = format!("{f}");
-            t.find('.').map(|p| (t.len() - p - 1) as u32).unwrap_or(0)
-        }
-        _ => 0,
+        Value::Numeric(n) => Ok(n.clone()),
+        Value::Int(i) => Ok(Numeric::from_i64(*i)),
+        Value::Float(f) => Numeric::from_f64(*f),
+        Value::Text(t) => Numeric::parse(t),
+        other => Err(PgError::new("42846", format!("cannot cast type {} to numeric", other.type_name()))),
     }
-}
-
-/// PostgreSQL's select_div_scale().
-fn div_scale(l: &Value, r: &Value, lf: f64, rf: f64) -> u32 {
-    fn weight(x: f64) -> i32 {
-        if x == 0.0 { 0 } else { (x.abs().log10() / 4.0).floor() as i32 }
-    }
-    let qweight = weight(lf) - weight(rf);
-    let rscale = 16 - qweight * 4;
-    rscale.max(numeric_scale(l) as i32).max(numeric_scale(r) as i32).clamp(0, 1000) as u32
 }
 
 pub fn binary_op(op: BinaryOp, l: Value, r: Value, ty: DataType) -> Result<Value> {
@@ -981,35 +987,17 @@ pub fn binary_op(op: BinaryOp, l: Value, r: Value, ty: DataType) -> Result<Value
             }
             _ => {
                 // numeric
-                let (a, b) = (l.as_f64().unwrap_or(0.0), r.as_f64().unwrap_or(0.0));
-                let (sa, sb) = (numeric_scale(&l), numeric_scale(&r));
-                let (res, scale) = match op {
-                    Add => (a + b, sa.max(sb)),
-                    Sub => (a - b, sa.max(sb)),
-                    Mul => (a * b, sa + sb),
-                    Div => {
-                        if b == 0.0 {
-                            return Err(PgError::new("22012", "division by zero"));
-                        }
-                        (a / b, div_scale(&l, &r, a, b))
-                    }
-                    Mod => {
-                        if b == 0.0 {
-                            return Err(PgError::new("22012", "division by zero"));
-                        }
-                        (a % b, sa.max(sb))
-                    }
-                    Pow => {
-                        if a == 0.0 && b < 0.0 {
-                            return Err(PgError::new("2201F", "zero raised to a negative power is undefined"));
-                        }
-                        let r = a.powf(b);
-                        let sc = if b.fract() == 0.0 && b >= 0.0 { (sa as f64 * b) as u32 } else { 16 };
-                        (r, sc.max(16))
-                    }
+                let (a, b) = (to_numeric(&l)?, to_numeric(&r)?);
+                let res = match op {
+                    Add => a.add(&b),
+                    Sub => a.sub(&b),
+                    Mul => a.mul(&b),
+                    Div => a.div(&b)?,
+                    Mod => a.rem(&b)?,
+                    Pow => a.pow(&b)?,
                     _ => unreachable!(),
                 };
-                Ok(Value::Numeric(res, Some(scale)))
+                Ok(Value::Numeric(res))
             }
         },
     }
@@ -1151,8 +1139,10 @@ pub fn like_match(s: &str, p: &str) -> Result<bool> {
 enum AggAcc {
     Count(i64),
     SumInt(i128, bool),
-    SumFloat(f64, bool, u32),
-    Avg(f64, i64, u32),
+    SumFloat(f64, bool),
+    SumNum(crate::numeric::Numeric, bool),
+    Avg(f64, i64),
+    AvgNum(crate::numeric::Numeric, i64),
     MinMax(Option<Value>),
     Bool(Option<bool>),
     Str(Option<String>),
@@ -1164,9 +1154,13 @@ impl AggAcc {
             AggFunc::Count | AggFunc::CountStar => AggAcc::Count(0),
             AggFunc::Sum => match spec.ty {
                 DataType::Int8 => AggAcc::SumInt(0, false),
-                _ => AggAcc::SumFloat(0.0, false, 0),
+                DataType::Numeric(_) => AggAcc::SumNum(crate::numeric::Numeric::zero(), false),
+                _ => AggAcc::SumFloat(0.0, false),
             },
-            AggFunc::Avg => AggAcc::Avg(0.0, 0, 0),
+            AggFunc::Avg => match spec.ty {
+                DataType::Numeric(_) => AggAcc::AvgNum(crate::numeric::Numeric::zero(), 0),
+                _ => AggAcc::Avg(0.0, 0),
+            },
             AggFunc::Min | AggFunc::Max => AggAcc::MinMax(None),
             AggFunc::BoolAnd | AggFunc::BoolOr => AggAcc::Bool(None),
             AggFunc::StringAgg => AggAcc::Str(None),
@@ -1203,15 +1197,21 @@ impl AggWithState {
                 *s += v.as_i64().unwrap_or(0) as i128;
                 *any = true;
             }
-            AggAcc::SumFloat(s, any, scale) => {
+            AggAcc::SumFloat(s, any) => {
                 *s += v.as_f64().unwrap_or(0.0);
                 *any = true;
-                *scale = (*scale).max(numeric_scale(&v));
             }
-            AggAcc::Avg(s, n, scale) => {
+            AggAcc::SumNum(s, any) => {
+                *s = s.add(&to_numeric(&v)?);
+                *any = true;
+            }
+            AggAcc::Avg(s, n) => {
                 *s += v.as_f64().unwrap_or(0.0);
                 *n += 1;
-                *scale = (*scale).max(numeric_scale(&v));
+            }
+            AggAcc::AvgNum(s, n) => {
+                *s = s.add(&to_numeric(&v)?);
+                *n += 1;
             }
             AggAcc::MinMax(cur) => {
                 let replace = match cur {
@@ -1258,25 +1258,32 @@ impl AggWithState {
                     Value::Int(v)
                 }
             }
-            AggAcc::SumFloat(s, any, scale) => {
+            AggAcc::SumFloat(s, any) => {
                 if !any {
                     Value::Null
-                } else if matches!(spec.ty, DataType::Numeric(_)) {
-                    Value::Numeric(s, Some(scale))
                 } else {
                     Value::Float(if spec.ty == DataType::Float4 { s as f32 as f64 } else { s })
                 }
             }
-            AggAcc::Avg(s, n, scale) => {
+            AggAcc::SumNum(s, any) => {
+                if !any {
+                    Value::Null
+                } else {
+                    Value::Numeric(s)
+                }
+            }
+            AggAcc::Avg(s, n) => {
                 if n == 0 {
                     Value::Null
-                } else if matches!(spec.ty, DataType::Numeric(_)) {
-                    let q = s / n as f64;
-                    let sv = Value::Numeric(s, Some(scale));
-                    let nv = Value::Int(n);
-                    Value::Numeric(q, Some(div_scale(&sv, &nv, s, n as f64)))
                 } else {
                     Value::Float(s / n as f64)
+                }
+            }
+            AggAcc::AvgNum(s, n) => {
+                if n == 0 {
+                    Value::Null
+                } else {
+                    Value::Numeric(s.div(&crate::numeric::Numeric::from_i64(n))?)
                 }
             }
             AggAcc::MinMax(v) => v.unwrap_or(Value::Null),

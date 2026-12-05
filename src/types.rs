@@ -4,6 +4,8 @@
 use std::cmp::Ordering;
 use std::fmt;
 
+pub use crate::numeric::Numeric;
+
 use crate::error::{PgError, Result};
 
 pub const NUMERIC: DataType = DataType::Numeric(None);
@@ -75,7 +77,7 @@ impl DataType {
             DataType::Text => "text".into(),
             DataType::Varchar(None) => "character varying".into(),
             DataType::Varchar(Some(n)) => format!("character varying({n})"),
-            DataType::Char(None) => "character".into(),
+            DataType::Char(None) => "bpchar".into(),
             DataType::Char(Some(n)) => format!("character({n})"),
             DataType::Unknown => "unknown".into(),
         }
@@ -92,7 +94,8 @@ impl DataType {
             "numeric" | "decimal" => DataType::Numeric(None),
             "text" => DataType::Text,
             "varchar" | "character varying" => DataType::Varchar(len),
-            "char" | "character" | "bpchar" => DataType::Char(Some(len.unwrap_or(1))),
+            "char" | "character" => DataType::Char(Some(len.unwrap_or(1))),
+            "bpchar" => DataType::Char(len),
             other => {
                 return Err(PgError::new(
                     "42704",
@@ -153,8 +156,8 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
-    /// Numeric is stored as f64 for now with an explicit scale for display.
-    Numeric(f64, Option<u32>),
+    /// Arbitrary-precision decimal.
+    Numeric(Numeric),
     Text(String),
 }
 
@@ -178,7 +181,8 @@ impl Value {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Int(i) => Some(*i as f64),
-            Value::Float(f) | Value::Numeric(f, _) => Some(*f),
+            Value::Float(f) => Some(*f),
+            Value::Numeric(n) => Some(n.to_f64()),
             Value::Text(s) => s.trim().parse().ok(),
             _ => None,
         }
@@ -187,7 +191,8 @@ impl Value {
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Value::Int(i) => Some(*i),
-            Value::Float(f) | Value::Numeric(f, _) => Some(f.round() as i64),
+            Value::Float(f) => Some(f.round_ties_even() as i64),
+            Value::Numeric(n) => n.to_i64(),
             Value::Text(s) => s.trim().parse().ok(),
             _ => None,
         }
@@ -239,17 +244,36 @@ impl Value {
             DataType::Int2 | DataType::Int4 | DataType::Int8 => {
                 let v = match self {
                     Value::Int(i) => *i,
-                    Value::Float(f) | Value::Numeric(f, _) => {
-                        if f.is_nan() || f.is_infinite() {
+                    Value::Float(f) => {
+                        // rint(): round half to even
+                        let r = f.round_ties_even();
+                        if r.is_nan() || r.is_infinite() || r.abs() >= 9.3e18 {
                             return Err(out_of_range(ty));
                         }
-                        // PostgreSQL rounds half away from zero (rint for floats)
-                        f.round() as i64
+                        r as i64
+                    }
+                    Value::Numeric(n) => {
+                        if n.is_nan() {
+                            return Err(PgError::new("0A000", format!("cannot convert NaN to {}", ty.name())));
+                        }
+                        if !matches!(n, Numeric::Fin(_)) {
+                            return Err(PgError::new("0A000", format!("cannot convert infinity to {}", ty.name())));
+                        }
+                        n.to_i64().ok_or_else(|| out_of_range(ty))?
                     }
                     Value::Bool(b) if ty == DataType::Int4 => *b as i64,
-                    Value::Text(s) => s.trim().parse::<i64>().map_err(|_| invalid(self))?,
+                    Value::Text(s) => parse_int_text(s).map_err(|over| {
+                        if over {
+                            PgError::new("22003", format!("value \"{}\" is out of range for type {}", s, ty.name()))
+                        } else {
+                            invalid(self)
+                        }
+                    })?,
                     _ => return Err(cannot_cast(self, ty)),
                 };
+                if matches!(self, Value::Text(_)) && check_int_range(v, ty).is_err() {
+                    return Err(PgError::new("22003", format!("value \"{}\" is out of range for type {}", self.to_text(), ty.name())));
+                }
                 check_int_range(v, ty)?;
                 Ok(Value::Int(v))
             }
@@ -265,48 +289,16 @@ impl Value {
                 }))
             }
             DataType::Numeric(typmod) => {
-                let v = match self {
-                    Value::Numeric(..) => self.clone(),
-                    Value::Int(i) => Value::Numeric(*i as f64, Some(0)),
-                    Value::Float(f) => {
-                        if f.is_infinite() {
-                            return Err(PgError::new("22003", "cannot convert infinity to numeric"));
-                        }
-                        Value::Numeric(*f, None)
-                    }
-                    Value::Text(s) => {
-                        let t = s.trim();
-                        if t.eq_ignore_ascii_case("nan") {
-                            Value::Numeric(f64::NAN, None)
-                        } else {
-                            let ok = !t.is_empty()
-                                && t.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c))
-                                && t.chars().any(|c| c.is_ascii_digit());
-                            let f: f64 = if ok { t.parse().map_err(|_| invalid(self))? } else { return Err(invalid(self)) };
-                            let scale = if t.contains(['e', 'E']) {
-                                None
-                            } else {
-                                Some(t.find('.').map(|p| (t.len() - p - 1) as u32).unwrap_or(0))
-                            };
-                            Value::Numeric(f, scale.or(Some(0)))
-                        }
-                    }
+                let n = match self {
+                    Value::Numeric(n) => n.clone(),
+                    Value::Int(i) => Numeric::from_i64(*i),
+                    Value::Float(f) => Numeric::from_f64(*f)?,
+                    Value::Text(s) => Numeric::parse(s)?,
                     _ => return Err(cannot_cast(self, ty)),
                 };
-                match (typmod, v) {
-                    (Some((p, s)), Value::Numeric(f, _)) if !f.is_nan() => {
-                        let m = 10f64.powi(s as i32);
-                        let r = (f * m).round() / m;
-                        let limit = 10f64.powi(p as i32 - s as i32);
-                        if r.abs() >= limit {
-                            return Err(PgError::new("22003", "numeric field overflow").with_detail(format!(
-                                "A field with precision {p}, scale {s} must round to an absolute value less than {}.",
-                                if p == s { "1".to_string() } else { format!("10^{}", p - s) }
-                            )));
-                        }
-                        Ok(Value::Numeric(r, Some(s as u32)))
-                    }
-                    (_, v) => Ok(v),
+                match typmod {
+                    Some((p, s)) => Ok(Value::Numeric(n.apply_typmod(p, s)?)),
+                    None => Ok(Value::Numeric(n)),
                 }
             }
             DataType::Text => Ok(Value::Text(self.to_text())),
@@ -328,7 +320,10 @@ impl Value {
             }
             DataType::Char(len) => {
                 let s = self.to_text();
-                let n = len.unwrap_or(1) as usize;
+                let Some(n) = len else {
+                    return Ok(Value::Text(s));
+                };
+                let n = n as usize;
                 let count = s.chars().count();
                 if count > n {
                     let rest: String = s.chars().skip(n).collect();
@@ -353,10 +348,7 @@ impl Value {
             Value::Bool(false) => "f".into(),
             Value::Int(i) => i.to_string(),
             Value::Float(f) => format_float(*f),
-            Value::Numeric(f, scale) => match scale {
-                Some(s) => format_numeric(*f, *s),
-                None => format_float(*f),
-            },
+            Value::Numeric(n) => n.to_string(),
             Value::Text(s) => s.clone(),
         }
     }
@@ -376,6 +368,9 @@ impl Value {
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Text(a), Value::Text(b)) => Some(a.cmp(b)),
+            (Value::Numeric(a), Value::Numeric(b)) => Some(a.cmp(b)),
+            (Value::Numeric(a), Value::Int(b)) => Some(a.cmp(&Numeric::from_i64(*b))),
+            (Value::Int(a), Value::Numeric(b)) => Some(Numeric::from_i64(*a).cmp(b)),
             (Value::Text(s), Value::Bool(b)) => Some(parse_bool(s)?.cmp(b)),
             (Value::Bool(b), Value::Text(s)) => Some(b.cmp(&parse_bool(s)?)),
             (a, b) => {
@@ -413,8 +408,19 @@ impl Value {
     pub fn group_key(&self) -> String {
         match self {
             Value::Null => "\0N".into(),
-            Value::Int(i) => format!("n{}", *i as f64),
-            Value::Float(f) | Value::Numeric(f, _) => format!("n{}", f),
+            Value::Int(i) => format!("n{i}"),
+            Value::Float(f) => {
+                if *f == 0.0 {
+                    "n0".into()
+                } else {
+                    format!("n{f}")
+                }
+            }
+            Value::Numeric(n) => {
+                let s = n.to_string();
+                let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
+                if s == "-0" { "n0".into() } else { format!("n{s}") }
+            }
             Value::Bool(b) => format!("b{b}"),
             Value::Text(s) => format!("s{s}"),
         }
@@ -543,7 +549,7 @@ pub fn check_int_range(v: i64, ty: DataType) -> Result<()> {
 /// Negate a numeric literal value (used when folding `-<literal>`).
 pub fn negate_numeric(v: &Value) -> Value {
     match v {
-        Value::Numeric(f, s) => Value::Numeric(-f, *s),
+        Value::Numeric(n) => Value::Numeric(n.neg()),
         Value::Int(i) => Value::Int(-i),
         Value::Float(f) => Value::Float(-f),
         o => o.clone(),
@@ -552,10 +558,28 @@ pub fn negate_numeric(v: &Value) -> Value {
 
 /// Parse a decimal literal token (e.g. `1.50`, `1e10`) to a numeric value.
 pub fn parse_numeric_literal(s: &str) -> Option<Value> {
-    let f: f64 = s.parse().ok()?;
-    let scale = match s.find(['e', 'E']) {
-        Some(_) => None,
-        None => Some(s.find('.').map(|p| (s.len() - p - 1) as u32).unwrap_or(0)),
+    Numeric::parse(s).ok().map(Value::Numeric)
+}
+
+/// int4in/int8in: Err(true) when the text is a valid integer out of range.
+fn parse_int_text(s: &str) -> std::result::Result<i64, bool> {
+    let t = s.trim();
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
     };
-    Some(Value::Numeric(f, scale))
+    let digits: String = digits.chars().filter(|c| *c != '_').collect();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(false);
+    }
+    let mut v: i128 = 0;
+    for b in digits.bytes() {
+        v = v * 10 + (b - b'0') as i128;
+        if v > (i64::MAX as i128) + 1 {
+            return Err(true);
+        }
+    }
+    let v = if neg { -v } else { v };
+    i64::try_from(v).map_err(|_| true)
 }

@@ -10,6 +10,7 @@ pub mod engine;
 pub mod error;
 pub mod executor;
 pub mod lexer;
+pub mod numeric;
 pub mod parser;
 pub mod plan;
 pub mod planner;

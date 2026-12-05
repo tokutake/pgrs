@@ -350,7 +350,9 @@ impl<'a> Planner<'a> {
                     if *ty == DataType::Unknown {
                         return Ok((b, DataType::Unknown));
                     }
-                    return Ok((self.cast_unknown(b, *ty)?, *ty));
+                    let c = self.cast_unknown(b, *ty)?;
+                    let c = if ty.without_typmod() != *ty { BExpr::Cast { expr: Box::new(c), ty: *ty } } else { c };
+                    return Ok((c, *ty));
                 }
                 if *ty == DataType::Unknown {
                     // bare string literal: stays "unknown" until context decides
@@ -362,6 +364,7 @@ impl<'a> Planner<'a> {
                     }
                 }
                 check_castable(from, *ty)?;
+                let b = if matches!(from, DataType::Char(_)) && matches!(ty, DataType::Text | DataType::Varchar(_)) { bpchar_trim(b) } else { b };
                 Ok((BExpr::Cast { expr: Box::new(b), ty: *ty }, *ty))
             }
             Expr::Function { name, args, .. } if name.starts_with("__any__") || name.starts_with("__all__") => {
@@ -411,8 +414,7 @@ impl<'a> Planner<'a> {
                 Some(p) => e.at(p),
                 None => e,
             })?;
-            let c = BExpr::Const(v);
-            return Ok(if base != ty { BExpr::Cast { expr: Box::new(c), ty } } else { c });
+            return Ok(BExpr::Const(v));
         }
         Ok(BExpr::Cast { expr: Box::new(b), ty })
     }
@@ -426,6 +428,9 @@ impl<'a> Planner<'a> {
             return self.cast_unknown(b, to);
         }
         let ok = (from.is_numeric() && to.is_numeric()) || (from.is_string() && to.is_string());
+        if ok && matches!(from, DataType::Char(_)) && !matches!(to, DataType::Char(_)) {
+            return Ok(BExpr::Cast { expr: Box::new(bpchar_trim(b)), ty: to });
+        }
         if !ok {
             if to == DataType::Bool {
                 return Err(PgError::new(
@@ -456,6 +461,9 @@ impl<'a> Planner<'a> {
         } else {
             r
         };
+        if matches!(common, DataType::Char(_)) {
+            return Ok((bpchar_trim(l), bpchar_trim(r), common));
+        }
         Ok((l, r, common))
     }
 
@@ -482,6 +490,8 @@ impl<'a> Planner<'a> {
                 }
                 let l = if lt == DataType::Unknown { self.cast_unknown(l, DataType::Text)? } else { l };
                 let r = if rt == DataType::Unknown { self.cast_unknown(r, DataType::Text)? } else { r };
+                let l = if matches!(lt, DataType::Char(_)) { bpchar_trim(l) } else { l };
+                let r = if matches!(rt, DataType::Char(_)) { bpchar_trim(r) } else { r };
                 Ok((BExpr::Binary { op, left: Box::new(l), right: Box::new(r), ty: DataType::Text }, DataType::Text))
             }
             Add | Sub | Mul | Div | Mod | Pow => {
@@ -633,6 +643,13 @@ impl<'a> Planner<'a> {
                 (vec![t], t)
             }
             ("round" | "trunc", 2) => (vec![NUMERIC, DataType::Int4], NUMERIC),
+            ("sqrt" | "exp" | "ln" | "log", 1) if matches!(types[0], DataType::Numeric(_)) => (vec![NUMERIC], NUMERIC),
+            ("log", 2) if types.iter().all(|t| t.is_numeric() || *t == DataType::Unknown) => (vec![NUMERIC, NUMERIC], NUMERIC),
+            ("power" | "pow", 2) if types.iter().any(|t| matches!(t, DataType::Numeric(_)))
+                && types.iter().all(|t| t.is_numeric() && !matches!(t, DataType::Float4 | DataType::Float8) || *t == DataType::Unknown) =>
+            {
+                (vec![NUMERIC, NUMERIC], NUMERIC)
+            }
             ("sqrt" | "exp" | "ln" | "cbrt" | "sin" | "cos" | "tan" | "degrees" | "radians", 1) => {
                 (vec![DataType::Float8], DataType::Float8)
             }
@@ -1761,4 +1778,9 @@ fn set_expr_first_loc(body: &SetExpr) -> Loc {
         },
         SetExpr::Values(rows) => rows.first().and_then(|r| r.first()).map(|e| e.start_loc()).unwrap_or_default(),
     }
+}
+
+/// bpchar values compare and convert to text without trailing spaces.
+fn bpchar_trim(b: BExpr) -> BExpr {
+    BExpr::Func { name: "__bpchar_trim__".into(), args: vec![b], ty: DataType::Text }
 }

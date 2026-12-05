@@ -101,7 +101,7 @@ fn casts() {
     assert_eq!(val(&mut s, "select cast('t' as boolean)"), "t");
     assert_eq!(val(&mut s, "select 3.7::int"), "4");
     assert_eq!(val(&mut s, "select 'abc'::varchar(2)"), "ab");
-    assert_eq!(val(&mut s, "select 'ab'::char(4) || '|'"), "ab  |");
+    assert_eq!(val(&mut s, "select 'ab'::char(4) || '|'"), "ab|");
     assert_eq!(err(&mut s, "select 'x'::int").message, "invalid input syntax for type integer: \"x\"");
     assert_eq!(val(&mut s, "select pg_typeof(1.5)"), "numeric");
     assert_eq!(val(&mut s, "select pg_typeof(1::int8 + 1)"), "bigint");
