@@ -430,7 +430,8 @@ impl Storage {
                         "null value in column \"{}\" of relation \"{}\" violates not-null constraint",
                         c.name, def.name
                     ),
-                ));
+                )
+                .with_detail(format!("Failing row contains ({}).", row_description(def, values))));
             }
         }
         Ok(())
@@ -1041,4 +1042,25 @@ fn decode_op(d: &mut Dec) -> Result<WalOp> {
 /// Make a column definition (helper for executor / tests).
 pub fn column(name: &str, ty: crate::types::DataType) -> Column {
     Column { name: name.into(), ty, not_null: false, default: None }
+}
+
+/// ExecBuildSlotValueDescription(): values as text, each clipped to 64 characters.
+pub fn row_description(def: &TableDef, values: &[Value]) -> String {
+    def.columns
+        .iter()
+        .zip(values)
+        .map(|(c, v)| {
+            if v.is_null() {
+                "null".to_string()
+            } else {
+                let t = v.to_text_typed(c.ty);
+                if t.chars().count() > 64 {
+                    format!("{}...", t.chars().take(64).collect::<String>())
+                } else {
+                    t
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }

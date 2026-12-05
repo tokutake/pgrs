@@ -653,7 +653,18 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
                 Src::Rows(out)
             }
             InsertSource::Query(q) => {
-                let pq = p.plan_query(q)?;
+                p.keep_unknown = true;
+                let mut pq = p.plan_query(q)?;
+                for k in 0..pq.cols.len().min(targets.len()) {
+                    if pq.cols[k].ty == DataType::Unknown {
+                        let ty = def.columns[targets[k]].ty.without_typmod();
+                        if p.coerce_output(&mut pq.plan, k, ty)? {
+                            pq.cols[k].ty = ty;
+                        } else {
+                            pq.cols[k].ty = DataType::Text;
+                        }
+                    }
+                }
                 if pq.cols.len() > targets.len() {
                     return Err(PgError::new("42601", "INSERT has more expressions than target columns")
                         .at_loc(query_target_loc(q, targets.len())));

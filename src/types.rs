@@ -301,9 +301,9 @@ impl Value {
                     None => Ok(Value::Numeric(n)),
                 }
             }
-            DataType::Text => Ok(Value::Text(self.to_text())),
+            DataType::Text => Ok(Value::Text(self.text_for_cast())),
             DataType::Varchar(len) => {
-                let s = self.to_text();
+                let s = self.text_for_cast();
                 if let Some(n) = len {
                     if s.chars().count() > n as usize {
                         let trimmed: String = s.chars().skip(n as usize).collect();
@@ -319,7 +319,7 @@ impl Value {
                 Ok(Value::Text(s))
             }
             DataType::Char(len) => {
-                let s = self.to_text();
+                let s = self.text_for_cast();
                 let Some(n) = len else {
                     return Ok(Value::Text(s));
                 };
@@ -337,6 +337,15 @@ impl Value {
                 }
                 Ok(Value::Text(format!("{s}{}", " ".repeat(n - count))))
             }
+        }
+    }
+
+    /// Text produced by a cast to a string type (bool casts spell out
+    /// true/false, unlike boolout).
+    fn text_for_cast(&self) -> String {
+        match self {
+            Value::Bool(b) => if *b { "true".into() } else { "false".into() },
+            v => v.to_text(),
         }
     }
 

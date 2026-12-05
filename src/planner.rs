@@ -43,6 +43,11 @@ pub struct Planner<'a> {
     pub param_types: Vec<DataType>,
     /// Output aliases of the current select list (for GROUP BY alias lookup).
     _dummy: (),
+    /// Clause being bound, for "aggregate functions are not allowed in ...".
+    expr_kind: Option<&'static str>,
+    /// Keep unknown-type output columns unresolved (set-operation leaves,
+    /// INSERT ... SELECT); consumed by the next plan_select.
+    pub keep_unknown: bool,
 }
 
 pub struct PlannedQuery {
@@ -94,6 +99,8 @@ impl<'a> Planner<'a> {
             sub_frames: Vec::new(),
             param_types: Vec::new(),
             _dummy: (),
+            expr_kind: None,
+            keep_unknown: false,
         }
     }
 
@@ -726,7 +733,10 @@ impl<'a> Planner<'a> {
         let li = self.levels.len().checked_sub(1);
         let has_agg_level = li.is_some_and(|i| self.levels[i].agg.is_some());
         if !has_agg_level {
-            return Err(PgError::new("42803", "aggregate functions are not allowed in this context"));
+            return Err(PgError::new(
+                "42803",
+                format!("aggregate functions are not allowed in {}", self.expr_kind.unwrap_or("this context")),
+            ));
         }
         let li = li.unwrap();
         {
@@ -761,6 +771,10 @@ impl<'a> Planner<'a> {
             let names: Vec<String> = bargs_types(args.len(), at);
             PgError::new("42883", format!("function {name}({}) does not exist", names.join(", ")))
         };
+        if matches!(name, "sum" | "avg") && !star && at == Some(DataType::Unknown) {
+            return Err(PgError::new("42725", format!("function {name}(unknown) is not unique"))
+                .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."));
+        }
         let (func, ty) = match (name, star, bargs.len()) {
             ("count", true, 0) => (AggFunc::CountStar, DataType::Int8),
             ("count", false, 1) => (AggFunc::Count, DataType::Int8),
@@ -826,6 +840,7 @@ impl<'a> Planner<'a> {
     // ------------------------------------------------------------ queries
 
     pub fn plan_query(&mut self, q: &Query) -> Result<PlannedQuery> {
+        let keep = std::mem::take(&mut self.keep_unknown);
         let mut cte_plans = Vec::new();
         if !q.ctes.is_empty() {
             self.cte_frames.push(HashMap::new());
@@ -843,7 +858,9 @@ impl<'a> Planner<'a> {
                 cte_plans.push((id, name.clone(), pq.plan));
             }
         }
+        self.keep_unknown = keep;
         let r = self.plan_query_body(q);
+        self.keep_unknown = false;
         if !q.ctes.is_empty() {
             self.cte_frames.pop();
         }
@@ -858,6 +875,7 @@ impl<'a> Planner<'a> {
         let mut pq = match &q.body {
             SetExpr::Select(sel) => self.plan_select(sel, &q.order_by)?,
             body => {
+                self.keep_unknown = false;
                 let mut pq = self.plan_set_expr(body)?;
                 if !q.order_by.is_empty() {
                     // ORDER BY over the output columns only
@@ -935,8 +953,14 @@ impl<'a> Planner<'a> {
 
     fn plan_set_expr(&mut self, body: &SetExpr) -> Result<PlannedQuery> {
         match body {
-            SetExpr::Select(sel) => self.plan_select(sel, &[]),
-            SetExpr::Query(q) => self.plan_query(q),
+            SetExpr::Select(sel) => {
+                self.keep_unknown = true;
+                self.plan_select(sel, &[])
+            }
+            SetExpr::Query(q) => {
+                self.keep_unknown = true;
+                self.plan_query(q)
+            }
             SetExpr::Values(rows) => self.plan_values(rows),
             SetExpr::SetOp { op, all, left, right } => {
                 let l = self.plan_set_expr(left)?;
@@ -951,14 +975,31 @@ impl<'a> Planner<'a> {
                         .at_loc(set_expr_first_loc(right)));
                 }
                 let mut types = Vec::new();
-                for (a, b) in l.cols.iter().zip(&r.cols) {
-                    let t = DataType::common(a.ty, b.ty).ok_or_else(|| {
-                        PgError::new("42804", format!("{opname} types {} and {} cannot be matched", a.ty.name(), b.ty.name()))
-                    })?;
-                    types.push(if t == DataType::Unknown { DataType::Text } else { t });
+                for (k, (a, b)) in l.cols.iter().zip(&r.cols).enumerate() {
+                    let t = match (a.ty, b.ty) {
+                        (DataType::Unknown, DataType::Unknown) => DataType::Text,
+                        (DataType::Unknown, t) | (t, DataType::Unknown) => t,
+                        (x, y) => DataType::common(x, y).ok_or_else(|| {
+                            PgError::new("42804", format!("{opname} types {} and {} cannot be matched", x.name(), y.name()))
+                                .at_loc(set_expr_col_loc(right, k))
+                        })?,
+                    };
+                    types.push(t);
                 }
-                let lp = cast_plan(l.plan, &l.cols, &types);
-                let rp = cast_plan(r.plan, &r.cols, &types);
+                let mut lp = l.plan;
+                let mut rp = r.plan;
+                let mut lcols = l.cols.clone();
+                let mut rcols = r.cols.clone();
+                for (k, t) in types.iter().enumerate() {
+                    if lcols[k].ty == DataType::Unknown && self.coerce_output(&mut lp, k, *t)? {
+                        lcols[k].ty = *t;
+                    }
+                    if rcols[k].ty == DataType::Unknown && self.coerce_output(&mut rp, k, *t)? {
+                        rcols[k].ty = *t;
+                    }
+                }
+                let lp = cast_plan(lp, &lcols, &types);
+                let rp = cast_plan(rp, &rcols, &types);
                 let cols = l.cols.iter().zip(&types).map(|(c, t)| ColInfo::new(None, c.name.clone(), *t)).collect();
                 Ok(PlannedQuery { plan: Plan::SetOp { op: *op, all: *all, left: Box::new(lp), right: Box::new(rp) }, cols })
             }
@@ -1084,7 +1125,9 @@ impl<'a> Planner<'a> {
                 let mut cond = and_all(cond_parts);
                 if let JoinConstraint::On(e) = constraint {
                     self.push_scope(scope.clone());
+                    let saved = self.expr_kind.replace("JOIN conditions");
                     let r = self.bind_expr(e);
+                    self.expr_kind = saved;
                     self.pop_scope();
                     let (b, t) = r?;
                     let b = self.coerce(b, t, DataType::Bool, "JOIN/ON").map_err(|er| er.at_loc(e.start_loc()))?;
@@ -1135,7 +1178,9 @@ impl<'a> Planner<'a> {
             let scope = Scope::default();
             if let Some(w) = selection {
                 self.push_scope(scope.clone());
+                let saved = self.expr_kind.replace("WHERE");
                 let r = self.bind_expr(w);
+                self.expr_kind = saved;
                 self.pop_scope();
                 let (b, t) = r?;
                 let b = self.coerce(b, t, DataType::Bool, "WHERE").map_err(|e| e.at_loc(w.start_loc()))?;
@@ -1178,7 +1223,9 @@ impl<'a> Planner<'a> {
         let mut conjuncts = Vec::new();
         if let Some(w) = selection {
             self.push_scope(scope.clone());
+            let saved = self.expr_kind.replace("WHERE");
             let r = self.bind_expr(w);
+            self.expr_kind = saved;
             self.pop_scope();
             let (b, t) = r?;
             let b = self.coerce(b, t, DataType::Bool, "WHERE").map_err(|e| e.at_loc(w.start_loc()))?;
@@ -1301,16 +1348,14 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_select(&mut self, sel: &Select, order_by: &[OrderByItem]) -> Result<PlannedQuery> {
+        let keep = std::mem::take(&mut self.keep_unknown);
         let (input, scope) = self.plan_from_where(&sel.from, sel.selection.as_ref(), false)?;
         let agg_mode = !sel.group_by.is_empty()
             || sel.having.is_some()
             || sel.projection.iter().any(|p| matches!(p, SelectItem::Expr { expr, .. } if contains_agg(expr)))
             || order_by.iter().any(|o| contains_agg(&o.expr));
-        if sel.selection.as_ref().is_some_and(contains_agg) {
-            return Err(PgError::new("42803", "aggregate functions are not allowed in WHERE"));
-        }
         self.push_scope(scope);
-        let r = self.plan_select_inner(sel, order_by, input, agg_mode);
+        let r = self.plan_select_inner(sel, order_by, input, agg_mode, keep);
         self.pop_scope();
         r
     }
@@ -1339,7 +1384,7 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn plan_select_inner(&mut self, sel: &Select, order_by: &[OrderByItem], input: Plan, agg_mode: bool) -> Result<PlannedQuery> {
+    fn plan_select_inner(&mut self, sel: &Select, order_by: &[OrderByItem], input: Plan, agg_mode: bool, keep_unknown: bool) -> Result<PlannedQuery> {
         let est_groups = {
             let rows = self.est_rows(&input);
             // estimate_num_groups(): 200 distinct values per column without
@@ -1382,10 +1427,10 @@ impl<'a> Planner<'a> {
             let mut groups = Vec::new();
             let mut group_types = Vec::new();
             for g in &group_ast {
-                if contains_agg(g) {
-                    return Err(PgError::new("42803", "aggregate functions are not allowed in GROUP BY"));
-                }
-                let (b, t) = self.bind_expr(g)?;
+                let saved = self.expr_kind.replace("GROUP BY");
+                let r = self.bind_expr(g);
+                self.expr_kind = saved;
+                let (b, t) = r?;
                 groups.push(b);
                 group_types.push(if t == DataType::Unknown { DataType::Text } else { t });
             }
@@ -1444,7 +1489,7 @@ impl<'a> Planner<'a> {
                 }
                 SelectItem::Expr { expr, alias } => {
                     let (b, t) = self.bind_expr(expr)?;
-                    let t = if t == DataType::Unknown { DataType::Text } else { t };
+                    let t = if t == DataType::Unknown && !keep_unknown { DataType::Text } else { t };
                     exprs.push(b);
                     cols.push(ColInfo::new(None, alias.clone().unwrap_or_else(|| expr.default_name()), t));
                 }
@@ -1566,6 +1611,28 @@ impl<'a> Planner<'a> {
             plan = Plan::Trim { input: Box::new(plan), n: nvisible };
         }
         Ok(PlannedQuery { plan, cols })
+    }
+
+    /// Coerce output column `k` of an unknown type (a string literal or
+    /// NULL in the select list) to `ty`, folding literals like PostgreSQL
+    /// does so that bad input is reported at the literal.
+    pub fn coerce_output(&mut self, plan: &mut Plan, k: usize, ty: DataType) -> Result<bool> {
+        match plan {
+            Plan::Project { exprs, .. } => {
+                let e = std::mem::replace(&mut exprs[k], BExpr::Const(Value::Null));
+                exprs[k] = match e {
+                    BExpr::Const(Value::Null) => BExpr::Const(Value::Null),
+                    e => self.cast_unknown(e, ty)?,
+                };
+                Ok(true)
+            }
+            Plan::Distinct { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Trim { input, .. } => self.coerce_output(input, k, ty),
+            Plan::WithCte { body, .. } => self.coerce_output(body, k, ty),
+            _ => Ok(false),
+        }
     }
 
     // ------------------------------------------------------------ DML helpers
@@ -1799,6 +1866,19 @@ fn expr_loc(e: &Expr) -> Loc {
         | Expr::Cast { loc, .. }
         | Expr::Function { loc, .. } => *loc,
         _ => Loc::none(),
+    }
+}
+
+/// Location of output expression `k` of a set-operation branch.
+fn set_expr_col_loc(body: &SetExpr, k: usize) -> Loc {
+    match body {
+        SetExpr::SetOp { left, .. } => set_expr_col_loc(left, k),
+        SetExpr::Query(q) => set_expr_col_loc(&q.body, k),
+        SetExpr::Select(s) => match s.projection.get(k) {
+            Some(SelectItem::Expr { expr, .. }) => expr.start_loc(),
+            _ => Loc::none(),
+        },
+        SetExpr::Values(rows) => rows.first().and_then(|r| r.get(k)).map(|e| e.start_loc()).unwrap_or_default(),
     }
 }
 

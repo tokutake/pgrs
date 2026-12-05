@@ -11,41 +11,22 @@
 | 浮動小数点とnumericの表示 | 29 | 29 | 0 | 0 | 100.0% | 100.0% |
 | NULLと三値論理 | 24 | 24 | 0 | 0 | 100.0% | 100.0% |
 | 文字列と文字列関数 | 28 | 28 | 0 | 0 | 100.0% | 100.0% |
-| 型と型変換 | 28 | 27 | 0 | 1 | 96.4% | 96.4% |
+| 型と型変換 | 28 | 28 | 0 | 0 | 100.0% | 100.0% |
 | DDL | 54 | 53 | 0 | 1 | 98.1% | 98.1% |
 | INSERT/UPDATE/DELETE | 48 | 48 | 0 | 0 | 100.0% | 100.0% |
-| 制約とエラー | 44 | 37 | 0 | 7 | 84.1% | 84.1% |
+| 制約とエラー | 44 | 44 | 0 | 0 | 100.0% | 100.0% |
 | SELECTの基本(WHERE/ORDER BY/LIMIT/DISTINCT) | 44 | 43 | 0 | 1 | 97.7% | 97.7% |
 | 集約とGROUP BY | 30 | 30 | 0 | 0 | 100.0% | 100.0% |
 | 結合 | 31 | 31 | 0 | 0 | 100.0% | 100.0% |
 | サブクエリとCTE | 31 | 29 | 0 | 2 | 93.5% | 93.5% |
-| 集合演算 | 17 | 13 | 0 | 4 | 76.5% | 76.5% |
+| 集合演算 | 17 | 16 | 0 | 1 | 94.1% | 94.1% |
 | トランザクション | 41 | 40 | 0 | 1 | 97.6% | 97.6% |
 | 設定・EXPLAIN・その他 | 15 | 13 | 0 | 2 | 86.7% | 86.7% |
 | 未実装の機能(参考) | 28 | 2 | 0 | 26 | 7.1% | 7.1% |
-| **既存機能の合計(未実装分類を除く)** | 492 | 473 | 0 | 19 | 96.1% | 96.1% |
-| **全体** | 520 | 475 | 0 | 45 | 91.3% | 91.3% |
+| **既存機能の合計(未実装分類を除く)** | 492 | 484 | 0 | 8 | 98.4% | 98.4% |
+| **全体** | 520 | 486 | 0 | 34 | 93.5% | 93.5% |
 
 ## 完全一致しなかった文の詳細
-
-### 型と型変換 (`05_casts.sql`)
-
-**#11** (不一致) `select 1.5::text, 100::text || 'x', true::text;`
-
-PostgreSQL:
-```
- text | ?column? | text 
-------+----------+------
- 1.5  | 100x     | true
-(1 row)
-```
-pgrs:
-```
- text | ?column? | text 
-------+----------+------
- 1.5  | 100x     | t
-(1 row)
-```
 
 ### DDL (`06_ddl.sql`)
 
@@ -63,100 +44,6 @@ pgrs:
 ERROR:  column "col" does not exist
 LINE 1: select col from "Mixed";
                ^
-```
-
-### 制約とエラー (`08_constraints_errors.sql`)
-
-**#4** (不一致) `insert into c values (3, 'c@x', null);`
-
-PostgreSQL:
-```
-ERROR:  null value in column "age" of relation "c" violates not-null constraint
-DETAIL:  Failing row contains (3, c@x, null).
-```
-pgrs:
-```
-ERROR:  null value in column "age" of relation "c" violates not-null constraint
-```
-
-**#5** (不一致) `insert into c (id, email) values (3, 'c@x');`
-
-PostgreSQL:
-```
-ERROR:  null value in column "age" of relation "c" violates not-null constraint
-DETAIL:  Failing row contains (3, c@x, null).
-```
-pgrs:
-```
-ERROR:  null value in column "age" of relation "c" violates not-null constraint
-```
-
-**#8** (不一致) `insert into c values (null, 'z', 1);`
-
-PostgreSQL:
-```
-ERROR:  null value in column "id" of relation "c" violates not-null constraint
-DETAIL:  Failing row contains (null, z, 1).
-```
-pgrs:
-```
-ERROR:  null value in column "id" of relation "c" violates not-null constraint
-```
-
-**#10** (不一致) `update c set age = null where id = 1;`
-
-PostgreSQL:
-```
-ERROR:  null value in column "age" of relation "c" violates not-null constraint
-DETAIL:  Failing row contains (1, a@x, null).
-```
-pgrs:
-```
-ERROR:  null value in column "age" of relation "c" violates not-null constraint
-```
-
-**#21** (不一致) `select sum('a');`
-
-PostgreSQL:
-```
-ERROR:  function sum(unknown) is not unique
-LINE 1: select sum('a');
-               ^
-HINT:  Could not choose a best candidate function. You might need to add explicit type casts.
-```
-pgrs:
-```
-ERROR:  invalid input syntax for type numeric: "a"
-LINE 1: select sum('a');
-                   ^
-```
-
-**#29** (不一致) `select * from c where count(*) > 1;`
-
-PostgreSQL:
-```
-ERROR:  aggregate functions are not allowed in WHERE
-LINE 1: select * from c where count(*) > 1;
-                              ^
-```
-pgrs:
-```
-ERROR:  aggregate functions are not allowed in this context
-LINE 1: select * from c where count(*) > 1;
-                              ^
-```
-
-**#37** (不一致) `select 1 union select 'a';`
-
-PostgreSQL:
-```
-ERROR:  invalid input syntax for type integer: "a"
-LINE 1: select 1 union select 'a';
-                              ^
-```
-pgrs:
-```
-ERROR:  UNION types integer and text cannot be matched
 ```
 
 ### SELECTの基本(WHERE/ORDER BY/LIMIT/DISTINCT) (`09_select.sql`)
@@ -228,49 +115,6 @@ pgrs:
  1
  2
 (2 rows)
-```
-
-**#10** (不一致) `select null union select 1 order by 1;`
-
-PostgreSQL:
-```
- ?column? 
-----------
-        1
-         
-(2 rows)
-```
-pgrs:
-```
-ERROR:  UNION types text and integer cannot be matched
-```
-
-**#12** (不一致) `select 1 union select 'x';`
-
-PostgreSQL:
-```
-ERROR:  invalid input syntax for type integer: "x"
-LINE 1: select 1 union select 'x';
-                              ^
-```
-pgrs:
-```
-ERROR:  UNION types integer and text cannot be matched
-```
-
-**#16** (不一致) `select x from (values (1), (null), (null)) v(x) union select null order by 1;`
-
-PostgreSQL:
-```
- x 
----
- 1
-  
-(2 rows)
-```
-pgrs:
-```
-ERROR:  UNION types integer and text cannot be matched
 ```
 
 ### トランザクション (`14_transactions.sql`)
