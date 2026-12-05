@@ -380,7 +380,7 @@ impl Plan {
     pub fn explain(&self, out: &mut Vec<String>, indent: usize) {
         let pad = if indent == 0 { String::new() } else { format!("{}->  ", " ".repeat(indent * 6 - 6)) };
         let detail_pad = " ".repeat(if indent == 0 { 2 } else { indent * 6 });
-        let mut child = |p: &Plan, out: &mut Vec<String>| p.explain(out, indent + 1);
+        let child = |p: &Plan, out: &mut Vec<String>| p.explain(out, indent + 1);
         match self {
             Plan::Result => out.push(format!("{pad}Result")),
             Plan::SeqScan { name, .. } => out.push(format!("{pad}Seq Scan on {name}")),

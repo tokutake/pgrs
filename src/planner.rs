@@ -9,7 +9,7 @@ use crate::error::{PgError, Result};
 use crate::plan::*;
 use crate::storage::catalog::TableDef;
 use crate::storage::Storage;
-use crate::types::{DataType, Value};
+use crate::types::{DataType, Value, NUMERIC};
 
 #[derive(Debug, Clone)]
 struct CteInfo {
@@ -215,7 +215,7 @@ impl<'a> Planner<'a> {
                         }
                     }
                     Value::Float(_) => DataType::Float8,
-                    Value::Numeric(..) => DataType::Numeric,
+                    Value::Numeric(..) => NUMERIC,
                     Value::Text(_) => DataType::Unknown,
                 };
                 Ok((BExpr::Const(v.clone()), ty))
@@ -240,7 +240,7 @@ impl<'a> Planner<'a> {
                     }
                     _ => {
                         let (b, ty) = if ty == DataType::Unknown {
-                            (self.cast_unknown(b, DataType::Numeric), DataType::Numeric)
+                            (self.cast_unknown(b, NUMERIC), NUMERIC)
                         } else {
                             (b, ty)
                         };
@@ -460,7 +460,7 @@ impl<'a> Planner<'a> {
                 let (l, lt) = self.bind_expr(left)?;
                 let (r, rt) = self.bind_expr(right)?;
                 let (lt2, rt2) = match (lt, rt) {
-                    (DataType::Unknown, DataType::Unknown) => (DataType::Numeric, DataType::Numeric),
+                    (DataType::Unknown, DataType::Unknown) => (NUMERIC, NUMERIC),
                     (DataType::Unknown, t) => (t, t),
                     (t, DataType::Unknown) => (t, t),
                     (a, b) => (a, b),
@@ -474,8 +474,11 @@ impl<'a> Planner<'a> {
                 if ty == DataType::Int2 {
                     ty = DataType::Int2;
                 }
+                if let DataType::Numeric(_) = ty {
+                    ty = NUMERIC;
+                }
                 if op == Pow {
-                    ty = if ty == DataType::Numeric { DataType::Numeric } else { DataType::Float8 };
+                    ty = if matches!(ty, DataType::Numeric(_)) { NUMERIC } else { DataType::Float8 };
                 }
                 if ty == DataType::Float4 {
                     ty = if lt2 == DataType::Float4 && rt2 == DataType::Float4 { DataType::Float4 } else { DataType::Float8 };
@@ -587,17 +590,17 @@ impl<'a> Planner<'a> {
             }
             ("sign", 1) => {
                 let t = num_arg(types[0]).ok_or_else(bad)?;
-                let t = if matches!(t, DataType::Numeric) { t } else { DataType::Float8 };
+                let t = if matches!(t, DataType::Numeric(_)) { t } else { DataType::Float8 };
                 (vec![t], t)
             }
             ("round" | "trunc", 1) | ("ceil" | "ceiling" | "floor", 1) => {
                 let t = match num_arg(types[0]).ok_or_else(bad)? {
                     DataType::Float4 | DataType::Float8 => DataType::Float8,
-                    _ => DataType::Numeric,
+                    _ => NUMERIC,
                 };
                 (vec![t], t)
             }
-            ("round" | "trunc", 2) => (vec![DataType::Numeric, DataType::Int4], DataType::Numeric),
+            ("round" | "trunc", 2) => (vec![NUMERIC, DataType::Int4], NUMERIC),
             ("sqrt" | "exp" | "ln" | "cbrt" | "sin" | "cos" | "tan" | "degrees" | "radians", 1) => {
                 (vec![DataType::Float8], DataType::Float8)
             }
@@ -607,7 +610,7 @@ impl<'a> Planner<'a> {
                 let t = DataType::common(num_arg(types[0]).ok_or_else(bad)?, num_arg(types[1]).ok_or_else(bad)?).ok_or_else(bad)?;
                 (vec![t, t], t)
             }
-            ("div", 2) => (vec![DataType::Numeric, DataType::Numeric], DataType::Numeric),
+            ("div", 2) => (vec![NUMERIC, NUMERIC], NUMERIC),
             ("pi", 0) => (vec![], DataType::Float8),
             ("random", 0) => (vec![], DataType::Float8),
             ("coalesce" | "greatest" | "least", n) if n >= 1 => {
@@ -703,7 +706,7 @@ impl<'a> Planner<'a> {
             ("sum", false, 1) => {
                 let t = match at.unwrap() {
                     DataType::Int2 | DataType::Int4 => DataType::Int8,
-                    DataType::Int8 | DataType::Numeric | DataType::Unknown => DataType::Numeric,
+                    DataType::Int8 | DataType::Numeric(_) | DataType::Unknown => NUMERIC,
                     DataType::Float4 => DataType::Float4,
                     DataType::Float8 => DataType::Float8,
                     _ => return Err(bad()),
@@ -712,7 +715,7 @@ impl<'a> Planner<'a> {
             }
             ("avg", false, 1) => {
                 let t = match at.unwrap() {
-                    DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Unknown => DataType::Numeric,
+                    DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric(_) | DataType::Unknown => NUMERIC,
                     DataType::Float4 | DataType::Float8 => DataType::Float8,
                     _ => return Err(bad()),
                 };
@@ -740,7 +743,7 @@ impl<'a> Planner<'a> {
         }
         if matches!(func, AggFunc::Sum | AggFunc::Avg) && at == Some(DataType::Unknown) {
             let (b, _) = bargs.remove(0);
-            bargs.insert(0, (self.cast_unknown(b, DataType::Numeric), DataType::Numeric));
+            bargs.insert(0, (self.cast_unknown(b, NUMERIC), NUMERIC));
         }
         let agg = self.levels[li].agg.as_mut().unwrap();
         agg.aggs.push(AggSpec { func, args: bargs.into_iter().map(|(b, _)| b).collect(), distinct, ty });
@@ -1503,7 +1506,7 @@ fn num_arg(t: DataType) -> Option<DataType> {
     if t.is_numeric() {
         Some(t)
     } else if t == DataType::Unknown {
-        Some(DataType::Numeric)
+        Some(NUMERIC)
     } else {
         None
     }

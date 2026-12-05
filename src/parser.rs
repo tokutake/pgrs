@@ -356,14 +356,17 @@ impl Parser {
             name = "varchar".into();
         }
         let mut len = None;
+        let mut scale = None;
         if self.eat(&Token::LParen) {
             match self.next() {
                 Token::Integer(n) => len = Some(n as u32),
                 _ => return Err(self.unexpected()),
             }
-            // numeric(p, s): ignore scale for now
             if self.eat(&Token::Comma) {
-                self.next();
+                match self.next() {
+                    Token::Integer(n) => scale = Some(n as u32),
+                    _ => return Err(self.unexpected()),
+                }
             }
             self.expect(&Token::RParen)?;
         }
@@ -372,11 +375,23 @@ impl Parser {
             return Err(PgError::new("0A000", "array types are not supported yet"));
         }
         let serial = name == "serial" || name == "bigserial" || name == "smallserial";
-        let ty = if name == "smallserial" {
+        let mut ty = if name == "smallserial" {
             DataType::Int2
         } else {
             DataType::from_name(&name, len)?
         };
+        if let DataType::Numeric(_) = ty {
+            if let Some(p) = len {
+                let s = scale.unwrap_or(0);
+                if !(1..=1000).contains(&p) {
+                    return Err(PgError::new("22023", format!("NUMERIC precision {p} must be between 1 and 1000")));
+                }
+                if s > p {
+                    return Err(PgError::new("22023", format!("NUMERIC scale {s} must be between 0 and precision {p}")));
+                }
+                ty = DataType::Numeric(Some((p as u16, s as u16)));
+            }
+        }
         Ok((ty, serial))
     }
 

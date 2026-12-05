@@ -332,7 +332,7 @@ impl Expr {
                     DataType::Float4 => "float4".into(),
                     DataType::Bool => "bool".into(),
                     DataType::Text => "text".into(),
-                    DataType::Numeric => "numeric".into(),
+                    DataType::Numeric(_) => "numeric".into(),
                     DataType::Varchar(_) => "varchar".into(),
                     DataType::Char(_) => "bpchar".into(),
                     DataType::Unknown => "?column?".into(),

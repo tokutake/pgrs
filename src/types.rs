@@ -6,6 +6,8 @@ use std::fmt;
 
 use crate::error::{PgError, Result};
 
+pub const NUMERIC: DataType = DataType::Numeric(None);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DataType {
     Bool,
@@ -14,7 +16,8 @@ pub enum DataType {
     Int8,
     Float4,
     Float8,
-    Numeric,
+    /// numeric(precision, scale); None = unconstrained
+    Numeric(Option<(u16, u16)>),
     Text,
     Varchar(Option<u32>),
     Char(Option<u32>),
@@ -31,7 +34,7 @@ impl DataType {
             DataType::Int8 => 20,
             DataType::Float4 => 700,
             DataType::Float8 => 701,
-            DataType::Numeric => 1700,
+            DataType::Numeric(_) => 1700,
             DataType::Text => 25,
             DataType::Varchar(_) => 1043,
             DataType::Char(_) => 1042,
@@ -57,7 +60,8 @@ impl DataType {
             DataType::Int8 => "bigint".into(),
             DataType::Float4 => "real".into(),
             DataType::Float8 => "double precision".into(),
-            DataType::Numeric => "numeric".into(),
+            DataType::Numeric(None) => "numeric".into(),
+            DataType::Numeric(Some((p, s))) => format!("numeric({p},{s})"),
             DataType::Text => "text".into(),
             DataType::Varchar(None) => "character varying".into(),
             DataType::Varchar(Some(n)) => format!("character varying({n})"),
@@ -75,7 +79,7 @@ impl DataType {
             "int8" | "bigint" | "bigserial" => DataType::Int8,
             "float4" | "real" => DataType::Float4,
             "float8" | "float" | "double precision" => DataType::Float8,
-            "numeric" | "decimal" => DataType::Numeric,
+            "numeric" | "decimal" => DataType::Numeric(None),
             "text" => DataType::Text,
             "varchar" | "character varying" => DataType::Varchar(len),
             "char" | "character" | "bpchar" => DataType::Char(Some(len.unwrap_or(1))),
@@ -96,7 +100,7 @@ impl DataType {
                 | DataType::Int8
                 | DataType::Float4
                 | DataType::Float8
-                | DataType::Numeric
+                | DataType::Numeric(_)
         )
     }
 
@@ -109,7 +113,7 @@ impl DataType {
             DataType::Int2 => 1,
             DataType::Int4 => 2,
             DataType::Int8 => 3,
-            DataType::Numeric => 4,
+            DataType::Numeric(_) => 4,
             DataType::Float4 => 5,
             DataType::Float8 => 6,
             _ => 0,
@@ -250,18 +254,51 @@ impl Value {
                     f
                 }))
             }
-            DataType::Numeric => match self {
-                Value::Numeric(..) => Ok(self.clone()),
-                Value::Int(i) => Ok(Value::Numeric(*i as f64, Some(0))),
-                Value::Float(f) => Ok(Value::Numeric(*f, None)),
-                Value::Text(s) => {
-                    let t = s.trim();
-                    let f: f64 = t.parse().map_err(|_| invalid(self))?;
-                    let scale = t.find('.').map(|p| (t.len() - p - 1) as u32).unwrap_or(0);
-                    Ok(Value::Numeric(f, Some(scale)))
+            DataType::Numeric(typmod) => {
+                let v = match self {
+                    Value::Numeric(..) => self.clone(),
+                    Value::Int(i) => Value::Numeric(*i as f64, Some(0)),
+                    Value::Float(f) => {
+                        if f.is_infinite() {
+                            return Err(PgError::new("22003", "cannot convert infinity to numeric"));
+                        }
+                        Value::Numeric(*f, None)
+                    }
+                    Value::Text(s) => {
+                        let t = s.trim();
+                        if t.eq_ignore_ascii_case("nan") {
+                            Value::Numeric(f64::NAN, None)
+                        } else {
+                            let ok = !t.is_empty()
+                                && t.chars().all(|c| c.is_ascii_digit() || "+-.eE".contains(c))
+                                && t.chars().any(|c| c.is_ascii_digit());
+                            let f: f64 = if ok { t.parse().map_err(|_| invalid(self))? } else { return Err(invalid(self)) };
+                            let scale = if t.contains(['e', 'E']) {
+                                None
+                            } else {
+                                Some(t.find('.').map(|p| (t.len() - p - 1) as u32).unwrap_or(0))
+                            };
+                            Value::Numeric(f, scale.or(Some(0)))
+                        }
+                    }
+                    _ => return Err(cannot_cast(self, ty)),
+                };
+                match (typmod, v) {
+                    (Some((p, s)), Value::Numeric(f, _)) if !f.is_nan() => {
+                        let m = 10f64.powi(s as i32);
+                        let r = (f * m).round() / m;
+                        let limit = 10f64.powi(p as i32 - s as i32);
+                        if r.abs() >= limit {
+                            return Err(PgError::new("22003", "numeric field overflow").with_detail(format!(
+                                "A field with precision {p}, scale {s} must round to an absolute value less than {}.",
+                                if p == s { "1".to_string() } else { format!("10^{}", p - s) }
+                            )));
+                        }
+                        Ok(Value::Numeric(r, Some(s as u32)))
+                    }
+                    (_, v) => Ok(v),
                 }
-                _ => Err(cannot_cast(self, ty)),
-            },
+            }
             DataType::Text => Ok(Value::Text(self.to_text())),
             DataType::Varchar(len) => {
                 let s = self.to_text();
@@ -430,10 +467,16 @@ pub fn format_numeric(f: f64, scale: u32) -> String {
     if f.is_nan() {
         return "NaN".into();
     }
-    let s = scale.min(30) as i32;
-    let m = 10f64.powi(s);
-    let r = (f * m).round() / m;
-    let out = format!("{:.*}", s as usize, r);
+    let s = scale.min(1000) as usize;
+    // Rust formats the exact binary value; only exact ties need PostgreSQL's
+    // round-half-away-from-zero treatment.
+    let m = 10f64.powi(s.min(300) as i32);
+    let scaled = f * m;
+    let out = if s <= 15 && scaled.abs() < 4.5e15 && (scaled - scaled.trunc()).abs() == 0.5 {
+        format!("{:.*}", s, scaled.round() / m)
+    } else {
+        format!("{:.*}", s, f)
+    };
     if out.starts_with('-') && out[1..].chars().all(|c| c == '0' || c == '.') {
         out[1..].to_string()
     } else {

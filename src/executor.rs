@@ -779,7 +779,7 @@ impl<'a> Executor<'a> {
             "sign" => {
                 let f = fl(0);
                 let r = if f > 0.0 { 1.0 } else if f < 0.0 { -1.0 } else { 0.0 };
-                if ty == DataType::Numeric { Value::Numeric(r, Some(0)) } else { Value::Float(r) }
+                if matches!(ty, DataType::Numeric(_)) { Value::Numeric(r, Some(0)) } else { Value::Float(r) }
             }
             "round" | "trunc" => {
                 let f = fl(0);
@@ -1255,7 +1255,7 @@ impl AggWithState {
             AggAcc::SumFloat(s, any, scale) => {
                 if !any {
                     Value::Null
-                } else if spec.ty == DataType::Numeric {
+                } else if matches!(spec.ty, DataType::Numeric(_)) {
                     Value::Numeric(s, Some(scale))
                 } else {
                     Value::Float(if spec.ty == DataType::Float4 { s as f32 as f64 } else { s })
@@ -1264,7 +1264,7 @@ impl AggWithState {
             AggAcc::Avg(s, n, scale) => {
                 if n == 0 {
                     Value::Null
-                } else if spec.ty == DataType::Numeric {
+                } else if matches!(spec.ty, DataType::Numeric(_)) {
                     let q = s / n as f64;
                     let sv = Value::Numeric(s, Some(scale));
                     let nv = Value::Int(n);

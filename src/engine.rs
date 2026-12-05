@@ -606,7 +606,7 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
     // Bind everything first (planner borrows storage immutably).
     enum Src {
         Rows(Vec<Vec<Option<BExpr>>>),
-        Query(Plan, Vec<DataType>),
+        Query(Plan),
         Defaults,
     }
     let (src, defaults, ret_exprs, ret_cols) = {
@@ -656,7 +656,7 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
                 for (k, c) in pq.cols.iter().enumerate() {
                     assignment_check(&def.columns[targets[k]], c.ty)?;
                 }
-                Src::Query(pq.plan, pq.cols.iter().map(|c| c.ty).collect())
+                Src::Query(pq.plan)
             }
         };
         let (re, rc) = if returning.is_empty() {
@@ -689,7 +689,7 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
             }
             out
         }
-        Src::Query(plan, _) => ex.exec(&plan, None)?.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
+        Src::Query(plan) => ex.exec(&plan, None)?.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
     };
     let mut count = 0;
     let mut ret_rows = Vec::new();
