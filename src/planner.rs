@@ -397,7 +397,10 @@ impl<'a> Planner<'a> {
                 Ok((BExpr::InSub { expr: Box::new(b), sub: Box::new(sub), negated: *negated }, DataType::Bool))
             }
             Expr::Exists { query, negated, .. } => {
-                let (sub, _) = self.bind_subquery(query)?;
+                let (mut sub, _) = self.bind_subquery(query)?;
+                if sub.correlated {
+                    decorrelate_exists(&mut sub);
+                }
                 Ok((BExpr::Exists { sub: Box::new(sub), negated: *negated }, DataType::Bool))
             }
             Expr::ScalarSubquery(q, _) => {
@@ -907,7 +910,7 @@ impl<'a> Planner<'a> {
         let r = self.plan_query(q);
         let (_, correlated) = self.sub_frames.pop().unwrap();
         let pq = r?;
-        Ok((SubPlan { plan: pq.plan, correlated, cache: RefCell::new(None) }, pq.cols))
+        Ok((SubPlan { plan: pq.plan, correlated, cache: RefCell::new(None), hashed: None }, pq.cols))
     }
 
     // ------------------------------------------------------------ queries
@@ -1917,6 +1920,148 @@ fn clone_simple(e: &BExpr) -> BExpr {
         BExpr::InSub { .. } | BExpr::Exists { .. } | BExpr::ScalarSub(_) | BExpr::AnyAll { .. } => {
             panic!("clone_simple on subplan")
         }
+    }
+}
+
+/// Turn `EXISTS (SELECT ... FROM x WHERE x.k = outer.k AND <uncorrelated>)`
+/// into a hashed probe: the subquery runs once without the correlated
+/// equalities, its key values go into a hash set, and each outer row looks
+/// its own key up. This is what PostgreSQL's semi join (and anti join for
+/// NOT EXISTS) achieves; the outer row order is unchanged.
+fn decorrelate_exists(sub: &mut SubPlan) {
+    // Find the filter chain below the select list (which EXISTS ignores).
+    let mut p = &sub.plan;
+    while let Plan::Project { input, .. } | Plan::Trim { input, .. } = p {
+        p = input;
+    }
+    let mut conj: Vec<&BExpr> = Vec::new();
+    while let Plan::Filter { input, pred } = p {
+        collect_and(pred, &mut conj);
+        p = input;
+    }
+    let refs_outer = |walk: &dyn Fn(&mut dyn FnMut(usize, usize))| {
+        let mut outer = false;
+        walk(&mut |d, _| outer |= d >= 1);
+        outer
+    };
+    if conj.is_empty() || refs_outer(&|f| p.walk_cols(0, f)) {
+        return;
+    }
+    // Every conjunct must be either uncorrelated or `inner = outer`.
+    let mut nkeys = 0;
+    for c in &conj {
+        if !refs_outer(&|f| c.walk_cols(0, f)) {
+            if c.has_subplan() {
+                return;
+            }
+            continue;
+        }
+        match eq_key_sides(c) {
+            Some(_) => nkeys += 1,
+            None => return,
+        }
+    }
+    if nkeys == 0 {
+        return;
+    }
+    // Rewrite: take the filter chain apart.
+    let mut plan = std::mem::replace(&mut sub.plan, Plan::Result);
+    while let Plan::Project { input, .. } | Plan::Trim { input, .. } = plan {
+        plan = *input;
+    }
+    let mut owned = Vec::new();
+    while let Plan::Filter { input, pred } = plan {
+        split_and(pred, &mut owned);
+        plan = *input;
+    }
+    let (mut inner_keys, mut outer_keys, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for c in owned {
+        if !refs_outer(&|f| c.walk_cols(0, f)) {
+            rest.push(c);
+            continue;
+        }
+        let inner_left = eq_key_sides(&c).unwrap();
+        let BExpr::Binary { left, right, .. } = c else { unreachable!() };
+        let (i, o) = if inner_left { (*left, *right) } else { (*right, *left) };
+        inner_keys.push(i);
+        outer_keys.push(lower_depth(o).unwrap());
+    }
+    if let Some(pred) = and_all(rest) {
+        plan = Plan::Filter { input: Box::new(plan), pred };
+    }
+    sub.correlated = false;
+    sub.hashed = Some(HashedExists {
+        plan: Plan::Project { input: Box::new(plan), exprs: inner_keys },
+        outer_keys,
+        set: RefCell::new(None),
+    });
+}
+
+fn collect_and<'a>(e: &'a BExpr, out: &mut Vec<&'a BExpr>) {
+    match e {
+        BExpr::Binary { op: BinaryOp::And, left, right, .. } => {
+            collect_and(left, out);
+            collect_and(right, out);
+        }
+        e => out.push(e),
+    }
+}
+
+/// For `a = b` with one side on the subquery's own level and the other only
+/// on the next outer level: Some(true) when the inner side is on the left.
+fn eq_key_sides(e: &BExpr) -> Option<bool> {
+    let BExpr::Binary { op: BinaryOp::Eq, left, right, .. } = e else { return None };
+    let side = |e: &BExpr| -> (bool, bool) {
+        let (mut inner, mut outer, mut other) = (false, false, false);
+        e.walk_cols(0, &mut |d, _| match d {
+            0 => inner = true,
+            1 => outer = true,
+            _ => other = true,
+        });
+        let simple = !e.has_subplan() && !other;
+        (simple && inner && !outer, simple && outer && !inner && lowerable(e))
+    };
+    let (li, lo) = side(left);
+    let (ri, ro) = side(right);
+    if li && ro {
+        Some(true)
+    } else if lo && ri {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn lowerable(e: &BExpr) -> bool {
+    match e {
+        BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) | BExpr::Col { .. } => true,
+        BExpr::Cast { expr, .. } | BExpr::Unary { expr, .. } => lowerable(expr),
+        BExpr::Binary { left, right, .. } => lowerable(left) && lowerable(right),
+        BExpr::Func { args, .. } => args.iter().all(lowerable),
+        _ => false,
+    }
+}
+
+/// Rewrite an expression referencing only the next outer level so that it
+/// can be evaluated in that level's own scope.
+fn lower_depth(mut e: BExpr) -> Option<BExpr> {
+    fn go(e: &mut BExpr, d: isize) -> bool {
+        match e {
+            BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) => true,
+            BExpr::Col { depth, .. } => {
+                *depth = (*depth as isize + d) as usize;
+                true
+            }
+            BExpr::Cast { expr, .. } | BExpr::Unary { expr, .. } => go(expr, d),
+            BExpr::Binary { left, right, .. } => go(left, d) && go(right, d),
+            BExpr::Func { args, .. } => args.iter_mut().all(|a| go(a, d)),
+            _ => false,
+        }
+    }
+    if go(&mut e, -1) {
+        Some(e)
+    } else {
+        None
     }
 }
 
