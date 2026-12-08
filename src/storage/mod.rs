@@ -86,6 +86,24 @@ pub struct Transaction {
     pub currvals: HashMap<String, i64>,
 }
 
+impl Transaction {
+    /// A transaction not registered with any storage. Used as a stand-in when
+    /// evaluating expressions that are known not to touch storage.
+    pub fn detached() -> Transaction {
+        Transaction {
+            xid: INVALID_XID,
+            cid: 0,
+            redo: Vec::new(),
+            undo: Vec::new(),
+            stmt_undo_mark: 0,
+            stmt_redo_mark: 0,
+            touched_sequences: HashSet::new(),
+            wrote: false,
+            currvals: HashMap::new(),
+        }
+    }
+}
+
 pub struct Relation {
     pub def: TableDef,
     pub heap: Heap,

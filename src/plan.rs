@@ -59,7 +59,7 @@ pub struct HashedExists {
     pub plan: Plan,
     /// Outer key expressions, evaluated in the EXISTS expression's own scope.
     pub outer_keys: Vec<BExpr>,
-    pub set: RefCell<Option<Rc<std::collections::HashSet<String>>>>,
+    pub set: RefCell<Option<Rc<std::collections::HashSet<crate::types::RowKey>>>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

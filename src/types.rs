@@ -422,6 +422,29 @@ impl Value {
     }
 
     /// Key used for hashing in GROUP BY / DISTINCT.
+    /// Hashable key with the same equality as `group_key` (e.g. 1, 1.0 and
+    /// 1.00 are one group), without formatting integers, booleans or text.
+    pub fn key_part(&self) -> KeyPart {
+        match self {
+            Value::Null => KeyPart::Null,
+            Value::Int(i) => KeyPart::Int(*i),
+            Value::Bool(b) => KeyPart::Bool(*b),
+            Value::Text(s) => KeyPart::Text(s.clone()),
+            // Integral floats print exactly like the equal integer.
+            Value::Float(f) if *f == 0.0 => KeyPart::Int(0),
+            Value::Float(f) if f.fract() == 0.0 && *f > -9.223372036854775808e18 && *f < 9.223372036854775808e18 => {
+                KeyPart::Int(*f as i64)
+            }
+            Value::Float(_) | Value::Numeric(_) => {
+                let s = self.group_key();
+                match s[1..].parse::<i64>() {
+                    Ok(i) if !s[1..].starts_with('+') => KeyPart::Int(i),
+                    _ => KeyPart::Other(s),
+                }
+            }
+        }
+    }
+
     pub fn group_key(&self) -> String {
         match self {
             Value::Null => "\0N".into(),
@@ -613,3 +636,18 @@ fn parse_uuid(s: &str) -> Option<String> {
     let h = hex.to_ascii_lowercase();
     Some(format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32]))
 }
+
+/// One column of a hash key (GROUP BY, DISTINCT, hash join, set operations).
+/// See `Value::key_part`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeyPart {
+    Null,
+    Int(i64),
+    Bool(bool),
+    Text(String),
+    /// Non-integral float/numeric, in `group_key` form.
+    Other(String),
+}
+
+/// Hash key of a row or a list of values.
+pub type RowKey = Vec<KeyPart>;

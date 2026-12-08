@@ -2,6 +2,7 @@
 //! snapshots (access/transam, utils/time/snapmgr.c, heapam_visibility.c).
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use super::heap::Tuple;
 
@@ -22,9 +23,31 @@ pub enum TxStatus {
 
 /// The commit log (pg_xact). Kept in memory only: after a restart every
 /// surviving tuple is frozen.
+/// Hasher for transaction ids. They are generated internally (never chosen
+/// by clients), so a multiplicative hash is safe and much cheaper than the
+/// default SipHash on the per-tuple visibility path.
+#[derive(Default, Clone, Copy)]
+pub struct XidHasher(u64);
+
+impl Hasher for XidHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+pub type XidHash = BuildHasherDefault<XidHasher>;
+
 #[derive(Debug, Default)]
 pub struct Clog {
-    status: HashMap<Xid, TxStatus>,
+    status: HashMap<Xid, TxStatus, XidHash>,
 }
 
 impl Clog {
@@ -51,7 +74,7 @@ pub struct Snapshot {
     /// All xids >= this are invisible.
     pub xmax: Xid,
     /// Transactions in progress when the snapshot was taken.
-    pub active: HashSet<Xid>,
+    pub active: HashSet<Xid, XidHash>,
 }
 
 impl Snapshot {
