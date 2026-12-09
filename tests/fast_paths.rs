@@ -1,0 +1,177 @@
+//! Tests for the faster execution paths: streamed scans, top-N sorting,
+//! typed hash keys, column pruning in joins, read-only statements under the
+//! shared lock and group commit.
+
+mod common;
+use common::*;
+use pgrs::engine::{Engine, Session};
+use std::path::PathBuf;
+
+fn tempdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("pgrs-fast-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn table(s: &mut Session) {
+    exec(s, "create table t (id int primary key, g int, v int, a numeric(8,2), note text)");
+    let rows: Vec<String> = (0..500)
+        .map(|i| format!("({i}, {}, {}, {}.{:02}, 'n{}')", i % 7, (i * 37) % 50, i % 13, i % 100, i % 11))
+        .collect();
+    exec(s, &format!("insert into t values {}", rows.join(",")));
+}
+
+#[test]
+fn top_n_matches_full_sort() {
+    let mut s = session();
+    table(&mut s);
+    // many ties on v: LIMIT must return the same rows as a stable full sort
+    for (order, lim, off) in [("v", 10, 0), ("v desc", 7, 3), ("v, id desc", 25, 40), ("g", 100, 0), ("v", 1, 499), ("v", 5, 600)] {
+        let full = flat(&mut s, &format!("select id, v from t order by {order}"));
+        let want: Vec<String> = full.into_iter().skip(off).take(lim).collect();
+        let got = flat(&mut s, &format!("select id, v from t order by {order} limit {lim} offset {off}"));
+        assert_eq!(got, want, "order by {order} limit {lim} offset {off}");
+    }
+    assert_eq!(flat(&mut s, "select id from t order by v limit 0"), Vec::<String>::new());
+}
+
+#[test]
+fn limit_without_sort_stops_early() {
+    let mut s = session();
+    table(&mut s);
+    // the division by zero is on a row after the first three
+    assert_eq!(flat(&mut s, "select id from t where 10 / (id - 50) is not null limit 3"), vec!["0", "1", "2"]);
+}
+
+#[test]
+fn hash_keys_follow_value_equality() {
+    let mut s = session();
+    exec(&mut s, "create table a (k int, x text)");
+    exec(&mut s, "create table b (k numeric, y text)");
+    exec(&mut s, "insert into a values (1, 'one'), (2, 'two'), (null, 'null'), (3, 'three')");
+    exec(&mut s, "insert into b values (1.0, 'uno'), (2.50, 'dos y medio'), (null, 'nulo'), (3, 'tres'), (1, 'un')");
+    assert_eq!(
+        flat(&mut s, "select a.x, b.y from a join b on a.k = b.k order by 1, 2"),
+        vec!["one|un", "one|uno", "three|tres"]
+    );
+    assert_eq!(val(&mut s, "select count(*) from (select distinct k from b) s"), "4");
+    assert_eq!(flat(&mut s, "select k, count(*) from b group by k order by 1"), vec!["1.0|2", "2.50|1", "3|1", "NULL|1"]);
+    // text keys never equal numbers
+    exec(&mut s, "create table c (k text)");
+    exec(&mut s, "insert into c values ('1'), ('1'), (null), (null)");
+    assert_eq!(flat(&mut s, "select k, count(*) from c group by k order by 1"), vec!["1|2", "NULL|2"]);
+}
+
+#[test]
+fn joins_with_pruned_columns() {
+    let mut s = session();
+    table(&mut s);
+    exec(&mut s, "create table d (id int primary key, label text)");
+    exec(&mut s, "insert into d values (0, 'zero'), (1, 'one'), (2, 'two'), (3, 'three'), (9, 'nine')");
+    assert_eq!(
+        flat(&mut s, "select d.label, count(*), sum(t.a) from t join d on t.g = d.id group by d.label order by 1"),
+        vec!["one|72|462.64", "three|71|470.08", "two|72|469.36", "zero|72|455.92"]
+    );
+    // left join: unmatched rows keep their own columns, the rest are NULL
+    assert_eq!(
+        flat(&mut s, "select d.id, t.note from d left join t on t.g = d.id and t.id < 3 order by 1, 2"),
+        vec!["0|n0", "1|n1", "2|n2", "3|NULL", "9|NULL"]
+    );
+    // a join condition that is not an equality reads columns the parent does not
+    assert_eq!(val(&mut s, "select count(*) from t join d on t.g = d.id and t.note > d.label"), "0");
+    assert_eq!(val(&mut s, "select count(*) from t join d on t.g < d.id"), "932");
+}
+
+#[test]
+fn numeric_aggregates_keep_scale() {
+    let mut s = session();
+    exec(&mut s, "create table n (x numeric, i int)");
+    exec(&mut s, "insert into n values (1.5, 1), (2.25, 2), (3, 3), (null, null), (-0.75, 4)");
+    assert_eq!(flat(&mut s, "select sum(x), avg(x), sum(i), avg(i) from n"), vec!["6.00|1.5000000000000000|10|2.5000000000000000"]);
+    exec(&mut s, "create table m (x numeric(10,2))");
+    exec(&mut s, "insert into m values (0), (0)");
+    assert_eq!(val(&mut s, "select sum(x) from m"), "0.00");
+    assert_eq!(val(&mut s, "select sum(x) from m where false"), "NULL");
+}
+
+#[test]
+fn like_with_multibyte_text() {
+    let mut s = session();
+    exec(&mut s, "create table l (s text)");
+    exec(&mut s, "insert into l values ('日本語'), ('日本'), ('abc'), ('a日c')");
+    assert_eq!(flat(&mut s, "select s from l where s like '日_語' order by 1"), vec!["日本語"]);
+    assert_eq!(flat(&mut s, "select s from l where s like '%本%' order by 1"), vec!["日本", "日本語"]);
+    assert_eq!(flat(&mut s, "select s from l where s like 'a_c' order by 1"), vec!["abc", "a日c"]);
+    assert_eq!(flat(&mut s, "select s from l where s not like '%c' order by 1"), vec!["日本", "日本語"]);
+}
+
+#[test]
+fn update_and_delete_returning() {
+    let mut s = session();
+    table(&mut s);
+    assert_eq!(
+        flat(&mut s, "update t set v = v + 1000 where id < 3 returning id, v, (select count(*) from t where v >= 1000)"),
+        vec!["0|1000|0", "1|1037|0", "2|1024|0"]
+    );
+    assert_eq!(flat(&mut s, "delete from t where id < 2 returning id, note"), vec!["0|n0", "1|n1"]);
+    assert_eq!(val(&mut s, "select count(*) from t where v >= 1000"), "1");
+}
+
+#[test]
+fn nextval_in_autocommit_select_is_durable() {
+    let dir = tempdir("seq");
+    {
+        let engine = Engine::open(&dir).unwrap();
+        let mut s = Session::new(engine.clone());
+        exec(&mut s, "create table q (id serial, x int)");
+        assert_eq!(val(&mut s, "select nextval('q_id_seq')"), "1");
+        assert_eq!(val(&mut s, "select nextval('q_id_seq')"), "2");
+        assert_eq!(val(&mut s, "select currval('q_id_seq')"), "2");
+        std::mem::forget(s);
+        drop(engine);
+    }
+    let engine = Engine::open(&dir).unwrap();
+    let mut s = Session::new(engine);
+    assert_eq!(val(&mut s, "select nextval('q_id_seq')"), "3");
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn concurrent_commits_are_all_durable() {
+    let dir = tempdir("group");
+    {
+        let engine = Engine::open(&dir).unwrap();
+        let mut s = Session::new(engine.clone());
+        exec(&mut s, "create table h (w int, i int)");
+        exec(&mut s, "create table c (id int primary key, n int)");
+        exec(&mut s, "insert into c values (1, 0)");
+        let threads: Vec<_> = (0..4)
+            .map(|w| {
+                let engine = engine.clone();
+                std::thread::spawn(move || {
+                    let mut s = Session::new(engine);
+                    for i in 0..50 {
+                        exec(&mut s, &format!("insert into h values ({w}, {i})"));
+                        exec(&mut s, "begin; update c set n = n + 1 where id = 1; commit");
+                        // readers run alongside the writers
+                        let n: i64 = val(&mut s, "select n from c where id = 1").parse().unwrap();
+                        assert!(n >= 1);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        std::mem::forget(s);
+        drop(engine);
+    }
+    let engine = Engine::open(&dir).unwrap();
+    let mut s = Session::new(engine);
+    assert_eq!(val(&mut s, "select count(*) from h"), "200");
+    assert_eq!(val(&mut s, "select n from c"), "200");
+    assert_eq!(flat(&mut s, "select w, count(*) from h group by w order by w"), vec!["0|50", "1|50", "2|50", "3|50"]);
+    drop(s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

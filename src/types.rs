@@ -153,6 +153,19 @@ impl DataType {
     }
 }
 
+/// One component of a hash key (see `Value::key_part`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum KeyPart {
+    Null,
+    Num(i64),
+    /// Non-integral or out-of-range number, in canonical text form.
+    NumStr(String),
+    Bool(bool),
+    Text(String),
+}
+
+pub type HKey = Vec<KeyPart>;
+
 /// A runtime value (PostgreSQL's Datum + isnull).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -410,14 +423,38 @@ impl Value {
     }
 
     /// Total order used for sorting / grouping (NULLs sort last, like PG default).
+    #[inline]
     pub fn sort_cmp(&self, other: &Value) -> Ordering {
         match (self, other) {
+            (Value::Int(a), Value::Int(b)) => a.cmp(b),
+            (Value::Text(a), Value::Text(b)) => a.cmp(b),
+            (Value::Numeric(a), Value::Numeric(b)) => a.cmp(b),
             (Value::Null, Value::Null) => Ordering::Equal,
             (Value::Null, _) => Ordering::Greater,
             (_, Value::Null) => Ordering::Less,
             _ => self.sql_cmp(other).ok().flatten().unwrap_or_else(|| {
                 self.to_text().cmp(&other.to_text())
             }),
+        }
+    }
+
+    /// Typed hash key for GROUP BY / DISTINCT / hash joins. Two values get
+    /// equal keys exactly when their `group_key` strings are equal.
+    pub fn key_part(&self) -> KeyPart {
+        match self {
+            Value::Null => KeyPart::Null,
+            Value::Int(i) => KeyPart::Num(*i),
+            Value::Bool(b) => KeyPart::Bool(*b),
+            Value::Text(s) => KeyPart::Text(s.clone()),
+            Value::Float(f) if f.fract() == 0.0 && f.abs() < 9.0e15 => KeyPart::Num(*f as i64),
+            _ => {
+                let s = self.group_key();
+                let n = &s[1..];
+                match n.parse::<i64>() {
+                    Ok(i) if !n.starts_with('+') => KeyPart::Num(i),
+                    _ => KeyPart::NumStr(n.to_string()),
+                }
+            }
         }
     }
 

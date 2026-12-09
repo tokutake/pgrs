@@ -1,7 +1,7 @@
 //! Multi-version concurrency control: transaction ids, commit log and
 //! snapshots (access/transam, utils/time/snapmgr.c, heapam_visibility.c).
 
-use std::collections::{HashMap, HashSet};
+
 
 use super::heap::Tuple;
 
@@ -24,21 +24,49 @@ pub enum TxStatus {
 /// surviving tuple is frozen.
 #[derive(Debug, Default)]
 pub struct Clog {
-    status: HashMap<Xid, TxStatus>,
+    /// Status of xid `base + i`; xids below `base` (or not yet recorded) are
+    /// unknown, which reads as aborted.
+    base: Xid,
+    status: Vec<Option<TxStatus>>,
 }
 
 impl Clog {
+    #[inline]
     pub fn get(&self, xid: Xid) -> TxStatus {
         if xid == FROZEN_XID {
             return TxStatus::Committed;
         }
-        self.status.get(&xid).copied().unwrap_or(TxStatus::Aborted)
+        xid.checked_sub(self.base)
+            .and_then(|i| self.status.get(i as usize).copied().flatten())
+            .unwrap_or(TxStatus::Aborted)
     }
     pub fn set(&mut self, xid: Xid, s: TxStatus) {
-        self.status.insert(xid, s);
+        if self.status.is_empty() && self.base == 0 {
+            self.base = xid;
+        }
+        if xid < self.base {
+            // rebase so that the older xid fits
+            let shift = (self.base - xid) as usize;
+            let mut v = vec![None; shift];
+            v.append(&mut self.status);
+            self.status = v;
+            self.base = xid;
+        }
+        let i = (xid - self.base) as usize;
+        if i >= self.status.len() {
+            self.status.resize(i + 1, None);
+        }
+        self.status[i] = Some(s);
     }
     pub fn forget_all_finished(&mut self) {
-        self.status.retain(|_, s| *s == TxStatus::InProgress);
+        for s in self.status.iter_mut() {
+            if *s != Some(TxStatus::InProgress) {
+                *s = None;
+            }
+        }
+        let first = self.status.iter().position(|s| s.is_some()).unwrap_or(self.status.len());
+        self.status.drain(..first);
+        self.base += first as Xid;
     }
 }
 
@@ -51,16 +79,18 @@ pub struct Snapshot {
     /// All xids >= this are invisible.
     pub xmax: Xid,
     /// Transactions in progress when the snapshot was taken.
-    pub active: HashSet<Xid>,
+    /// Sorted.
+    pub active: Vec<Xid>,
 }
 
 impl Snapshot {
     fn committed_before(&self, xid: Xid, clog: &Clog) -> bool {
         xid == FROZEN_XID
-            || (xid < self.xmax && !self.active.contains(&xid) && clog.get(xid) == TxStatus::Committed)
+            || (xid < self.xmax && (self.active.is_empty() || self.active.binary_search(&xid).is_err()) && clog.get(xid) == TxStatus::Committed)
     }
 
     /// HeapTupleSatisfiesMVCC.
+    #[inline]
     pub fn visible(&self, t: &Tuple, clog: &Clog) -> bool {
         let inserted = if t.xmin == self.xid {
             t.cmin < self.cid
@@ -127,7 +157,7 @@ mod tests {
         clog.set(3, TxStatus::Committed);
         clog.set(4, TxStatus::InProgress);
         clog.set(5, TxStatus::Aborted);
-        let snap = Snapshot { xid: 6, cid: 1, xmax: 7, active: [4].into_iter().collect() };
+        let snap = Snapshot { xid: 6, cid: 1, xmax: 7, active: vec![4] };
         assert!(snap.visible(&tup(3, 0), &clog));
         assert!(!snap.visible(&tup(4, 0), &clog));
         assert!(!snap.visible(&tup(5, 0), &clog));

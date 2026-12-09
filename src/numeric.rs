@@ -509,6 +509,25 @@ impl Numeric {
         Numeric::Fin(Dec::zero(0))
     }
 
+    /// (unscaled integer, scale) of a finite value whose digits fit in i128.
+    pub fn to_scaled(&self) -> Option<(i128, u32)> {
+        match self {
+            Numeric::Fin(d) if d.mag.len() <= 36 => {
+                let mut m: i128 = 0;
+                for &dig in d.mag.iter().rev() {
+                    m = m * 10 + dig as i128;
+                }
+                Some((if d.neg { -m } else { m }, d.scale))
+            }
+            _ => None,
+        }
+    }
+
+    /// Inverse of `to_scaled`.
+    pub fn from_scaled(m: i128, scale: u32) -> Numeric {
+        Numeric::Fin(Dec::new(m < 0, mag_from_u128(m.unsigned_abs()), scale))
+    }
+
     /// numeric_in()
     pub fn parse(input: &str) -> Result<Numeric> {
         let invalid = || PgError::new("22P02", format!("invalid input syntax for type numeric: \"{input}\""));

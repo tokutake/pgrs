@@ -2,8 +2,26 @@
 
 use std::fmt;
 
+/// An error report. Boxed so that `Result<Value>` stays small on the hot
+/// expression-evaluation path; fields are reached through `Deref`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PgError {
+pub struct PgError(Box<PgErrorData>);
+
+impl std::ops::Deref for PgError {
+    type Target = PgErrorData;
+    fn deref(&self) -> &PgErrorData {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for PgError {
+    fn deref_mut(&mut self) -> &mut PgErrorData {
+        &mut self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgErrorData {
     /// SQLSTATE code, e.g. "42601".
     pub code: String,
     pub message: String,
@@ -16,14 +34,14 @@ pub struct PgError {
 
 impl PgError {
     pub fn new(code: &str, message: impl Into<String>) -> Self {
-        PgError {
+        PgError(Box::new(PgErrorData {
             code: code.to_string(),
             message: message.into(),
             severity: "ERROR",
             detail: None,
             hint: None,
             position: None,
-        }
+        }))
     }
 
     pub fn with_detail(mut self, d: impl Into<String>) -> Self {
