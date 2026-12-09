@@ -2,7 +2,7 @@
 //! entry points for DML).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::ast::*;
@@ -32,20 +32,49 @@ impl QueryResult {
 }
 
 pub struct Engine {
-    storage: Mutex<Storage>,
+    storage: RwLock<Storage>,
 }
 
 impl Engine {
     pub fn in_memory() -> Arc<Engine> {
-        Arc::new(Engine { storage: Mutex::new(Storage::in_memory()) })
+        Arc::new(Engine { storage: RwLock::new(Storage::in_memory()) })
     }
 
     pub fn open(dir: &std::path::Path) -> Result<Arc<Engine>> {
-        Ok(Arc::new(Engine { storage: Mutex::new(Storage::open(dir)?) }))
+        Ok(Arc::new(Engine { storage: RwLock::new(Storage::open(dir)?) }))
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, Storage> {
-        self.storage.lock().unwrap_or_else(|p| p.into_inner())
+    /// Exclusive access (DDL/DML, transaction start and end).
+    pub fn lock(&self) -> RwLockWriteGuard<'_, Storage> {
+        self.storage.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Shared access: read-only statements run in parallel.
+    pub fn read(&self) -> RwLockReadGuard<'_, Storage> {
+        self.storage.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Commit `tx`, flushing its WAL record without holding the lock so
+    /// that concurrent commits can share one fsync.
+    pub fn commit<'a>(&'a self, mut st: RwLockWriteGuard<'a, Storage>, mut tx: Transaction) -> Result<()> {
+        match st.commit_start(&mut tx) {
+            Err(e) => {
+                st.abort(tx);
+                return Err(e);
+            }
+            Ok(Some((f, seq))) => {
+                drop(st);
+                let r = f.flush_upto(seq);
+                st = self.lock();
+                if let Err(e) = r {
+                    st.abort(tx);
+                    return Err(e);
+                }
+            }
+            Ok(None) => {}
+        }
+        st.commit_finish(tx);
+        Ok(())
     }
 
     /// Write a checkpoint (used at shutdown).
@@ -170,7 +199,7 @@ impl Session {
             if let Some(tx) = self.tx.take() {
                 let mut st = self.engine.lock();
                 if ok {
-                    if let Err(e) = st.commit(tx) {
+                    if let Err(e) = self.engine.commit(st, tx) {
                         out.push(Err(e));
                     }
                 } else {
@@ -206,7 +235,7 @@ impl Session {
                 let tx = self.tx.take().unwrap();
                 let mut st = self.engine.lock();
                 if is_commit && !failed {
-                    st.commit(tx)?;
+                    self.engine.commit(st, tx)?;
                     return Ok(QueryResult::command("COMMIT"));
                 }
                 st.abort(tx);
@@ -260,6 +289,11 @@ impl Session {
 
         let autocommit = !self.in_block;
         if autocommit {
+            if let Statement::Select(q) = stmt {
+                if let Some(r) = self.read_only_select(q, params) {
+                    return r;
+                }
+            }
             self.tx = Some(self.engine.lock().begin());
         }
         let mut tx = self.tx.take().unwrap();
@@ -270,7 +304,7 @@ impl Session {
         if autocommit {
             match r {
                 Ok(res) => {
-                    st.commit(tx)?;
+                    self.engine.commit(st, tx)?;
                     Ok(res)
                 }
                 Err(e) => {
@@ -285,6 +319,34 @@ impl Session {
             self.tx = Some(tx);
             r
         }
+    }
+
+    /// An autocommit SELECT runs under the shared lock with a virtual
+    /// transaction (no xid, nothing to commit), like PostgreSQL's read-only
+    /// transactions. Returns None if it has to be re-run the normal way.
+    fn read_only_select(&mut self, q: &crate::ast::Query, params: &[Value]) -> Option<Result<QueryResult>> {
+        let mut tx = Transaction::virtual_tx();
+        tx.currvals = std::mem::take(&mut self.currvals);
+        let r = {
+            let st = self.engine.read();
+            exec_select(&st, &mut tx, q, params)
+        };
+        self.currvals = std::mem::take(&mut tx.currvals);
+        if let Err(e) = &r {
+            if e.code == WAIT_CODE || e.code == RETRY_CODE {
+                return None;
+            }
+        }
+        if !tx.touched_sequences.is_empty() {
+            // nextval()/setval() ran: log the new sequence state durably
+            let mut st = self.engine.lock();
+            let mut real = st.begin();
+            real.touched_sequences = std::mem::take(&mut tx.touched_sequences);
+            if let Err(e) = st.commit(real) {
+                return Some(Err(e));
+            }
+        }
+        Some(r)
     }
 
     fn exec_with_retry(&mut self, tx: &mut Transaction, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
@@ -427,6 +489,18 @@ fn notice(n: &mut Vec<(String, String)>, msg: String) {
 }
 
 /// Execute one statement inside a transaction while holding the storage lock.
+fn exec_select(st: &Storage, tx: &mut Transaction, q: &crate::ast::Query, params: &[Value]) -> Result<QueryResult> {
+    let pq = {
+        let mut p = Planner::new(st);
+        p.param_types = vec![DataType::Unknown; params.len()];
+        p.plan_query(q)?
+    };
+    let mut ex = Executor::new(st, tx, params);
+    let rows = ex.exec(&pq.plan, None)?;
+    let n = rows.len();
+    Ok(QueryResult { columns: Some(pq.cols.iter().map(|c| (c.name.clone(), c.ty)).collect()), rows, tag: format!("SELECT {n}") })
+}
+
 fn exec_statement(
     st: &mut Storage,
     tx: &mut Transaction,
@@ -435,17 +509,7 @@ fn exec_statement(
     notices: &mut Vec<(String, String)>,
 ) -> Result<QueryResult> {
     match stmt {
-        Statement::Select(q) => {
-            let pq = {
-                let mut p = Planner::new(st);
-                p.param_types = vec![DataType::Unknown; params.len()];
-                p.plan_query(q)?
-            };
-            let mut ex = Executor::new(st, tx, params);
-            let rows = ex.exec(&pq.plan, None)?;
-            let n = rows.len();
-            Ok(QueryResult { columns: Some(pq.cols.iter().map(|c| (c.name.clone(), c.ty)).collect()), rows, tag: format!("SELECT {n}") })
-        }
+        Statement::Select(q) => exec_select(st, tx, q, params),
         Statement::Insert(ins) => exec_insert(st, tx, ins, params),
         Statement::Update(up) => exec_update(st, tx, up, params),
         Statement::Delete(del) => exec_delete(st, tx, del, params),
@@ -707,8 +771,7 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
         }
         Src::Query(plan) => ex.exec(&plan, None)?.into_iter().map(|r| r.into_iter().map(Some).collect()).collect(),
     };
-    let mut count = 0;
-    let mut ret_rows = Vec::new();
+    let mut fulls = Vec::with_capacity(provided.len());
     for vals in provided {
         let mut row = vec![None; def.columns.len()];
         for (k, v) in vals.into_iter().enumerate() {
@@ -728,14 +791,28 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
             };
             full.push(v);
         }
-        match ex.st.insert(ex.tx, def.oid, full.clone()) {
+        fulls.push(full);
+    }
+    let snap = ex.snap.clone();
+    drop(ex);
+    let mut count = 0;
+    let mut inserted = Vec::new();
+    for full in fulls {
+        match st.insert(tx, def.oid, full.clone()) {
             Ok(_) => {}
             Err(e) if e.code == "23505" && ins.on_conflict_do_nothing => continue,
             Err(e) => return Err(e),
         }
         count += 1;
         if !ret_exprs.is_empty() {
-            let env = Env { row: &full, parent: None };
+            inserted.push(full);
+        }
+    }
+    let mut ret_rows = Vec::new();
+    if !ret_exprs.is_empty() {
+        let mut ex = Executor::with_snapshot(st, tx, params, snap);
+        for full in &inserted {
+            let env = Env { row: full, parent: None };
             let mut r = Vec::new();
             for e in &ret_exprs {
                 r.push(ex.eval(e, &env)?);
@@ -792,23 +869,29 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
         (plan, a, re, rc)
     };
     let mut ex = Executor::new(st, tx, params);
-    let rows = ex.exec(&plan, None)?;
     let ncols = def.columns.len();
-    let mut count = 0;
-    let mut ret_rows = Vec::new();
-    for row in rows {
+    let mut updates: Vec<(u64, Row)> = Vec::new();
+    ex.for_each_row(&plan, None, &mut |ex, row| {
         let tid = row[ncols].as_i64().unwrap() as u64;
         let mut newv: Row = row[..ncols].to_vec();
-        {
-            let env = Env { row: &row, parent: None };
-            for (i, e) in &assigns {
-                newv[*i] = ex.eval(e, &env)?.assign(def.columns[*i].ty)?;
-            }
+        let env = Env { row, parent: None };
+        for (i, e) in &assigns {
+            newv[*i] = ex.eval(e, &env)?.assign(def.columns[*i].ty)?;
         }
-        ex.st.update(ex.tx, def.oid, tid, newv.clone())?;
-        count += 1;
-        if !ret_exprs.is_empty() {
-            let env = Env { row: &newv, parent: None };
+        updates.push((tid, newv));
+        Ok(true)
+    })?;
+    let snap = ex.snap.clone();
+    drop(ex);
+    let count = updates.len();
+    for (tid, newv) in &updates {
+        st.update(tx, def.oid, *tid, newv.clone())?;
+    }
+    let mut ret_rows = Vec::new();
+    if !ret_exprs.is_empty() {
+        let mut ex = Executor::with_snapshot(st, tx, params, snap);
+        for (_, newv) in &updates {
+            let env = Env { row: newv, parent: None };
             let mut r = Vec::new();
             for e in &ret_exprs {
                 r.push(ex.eval(e, &env)?);
@@ -838,12 +921,17 @@ fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[V
     };
     let mut ex = Executor::new(st, tx, params);
     let rows = ex.exec(&plan, None)?;
+    let snap = ex.snap.clone();
+    drop(ex);
     let ncols = def.columns.len();
-    let mut ret_rows = Vec::new();
     for row in &rows {
         let tid = row[ncols].as_i64().unwrap() as u64;
-        ex.st.delete(ex.tx, def.oid, tid)?;
-        if !ret_exprs.is_empty() {
+        st.delete(tx, def.oid, tid)?;
+    }
+    let mut ret_rows = Vec::new();
+    if !ret_exprs.is_empty() {
+        let mut ex = Executor::with_snapshot(st, tx, params, snap);
+        for row in &rows {
             let env = Env { row, parent: None };
             let mut r = Vec::new();
             for e in &ret_exprs {

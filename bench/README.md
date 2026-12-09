@@ -38,3 +38,13 @@ createdb -h 127.0.0.1 -p 55433 -U postgres bench
 | 相関サブクエリ | `exists (select ... where t.cat = d.id ...)` |
 | UPDATE | 全体の 10% の行を更新 |
 | 同時実行 | 4 接続で、2 行更新+参照+履歴 INSERT のトランザクション、または主キー参照のみ |
+
+## 通信を含まない測定
+
+`examples/microbench.rs` は、上と同じデータとクエリをプロセス内で (ネットワークを通さずに) 実行し、実行器だけの時間を測ります。
+プロファイラ (valgrind --tool=callgrind など) と組み合わせて、どこに時間がかかっているかを調べるのに使います。
+
+```sh
+cargo run --release --example microbench            # 10 万行、全クエリ
+cargo run --release --example microbench 20000 sort # 2 万行、名前に sort を含むクエリだけ
+```

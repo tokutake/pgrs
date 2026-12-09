@@ -11,7 +11,7 @@ use crate::plan::*;
 use crate::storage::heap::Key;
 use crate::storage::mvcc::Snapshot;
 use crate::storage::{Storage, Transaction};
-use crate::types::{check_int_range, DataType, Value};
+use crate::types::{check_int_range, DataType, HKey, Value};
 
 pub struct Env<'a> {
     pub row: &'a [Value],
@@ -26,42 +26,45 @@ impl<'a> Env<'a> {
         }
         e.row.get(idx).cloned().ok_or_else(|| PgError::internal(format!("bad column index {idx}")))
     }
+
+    fn get(&self, depth: usize, idx: usize) -> Result<&Value> {
+        let mut e = self;
+        for _ in 0..depth {
+            e = e.parent.ok_or_else(|| PgError::internal("bad outer reference"))?;
+        }
+        e.row.get(idx).ok_or_else(|| PgError::internal(format!("bad column index {idx}")))
+    }
 }
 
 const EMPTY: &[Value] = &[];
 
 pub struct Executor<'a> {
-    pub st: &'a mut Storage,
+    pub st: &'a Storage,
     pub tx: &'a mut Transaction,
-    pub snap: Snapshot,
+    pub snap: Rc<Snapshot>,
     pub params: &'a [Value],
     ctes: HashMap<usize, Rc<Vec<Row>>>,
+    /// Columns the consumer of the next join will read (others are passed
+    /// as NULL instead of being copied). Taken by the join node.
+    join_mask: Option<Vec<bool>>,
     worktables: HashMap<usize, Rc<Vec<Row>>>,
 }
 
 impl<'a> Executor<'a> {
-    pub fn new(st: &'a mut Storage, tx: &'a mut Transaction, params: &'a [Value]) -> Self {
-        let snap = st.snapshot(tx);
-        Executor { st, tx, snap, params, ctes: HashMap::new(), worktables: HashMap::new() }
+    pub fn new(st: &'a Storage, tx: &'a mut Transaction, params: &'a [Value]) -> Self {
+        let snap = Rc::new(st.snapshot(tx));
+        Executor { st, tx, snap, params, ctes: HashMap::new(), worktables: HashMap::new(), join_mask: None }
+    }
+
+    /// An executor that reuses an existing snapshot (e.g. for RETURNING after
+    /// the rows of a DML statement have been written).
+    pub fn with_snapshot(st: &'a Storage, tx: &'a mut Transaction, params: &'a [Value], snap: Rc<Snapshot>) -> Self {
+        Executor { st, tx, snap, params, ctes: HashMap::new(), worktables: HashMap::new(), join_mask: None }
     }
 
     pub fn exec(&mut self, plan: &Plan, env: Option<&Env>) -> Result<Vec<Row>> {
         match plan {
             Plan::Result => Ok(vec![vec![]]),
-            Plan::SeqScan { oid, with_tid, .. } => {
-                let rows = self
-                    .st
-                    .scan(*oid, &self.snap)?
-                    .map(|(tid, v)| {
-                        let mut r = v.to_vec();
-                        if *with_tid {
-                            r.push(Value::Int(tid as i64));
-                        }
-                        r
-                    })
-                    .collect();
-                Ok(rows)
-            }
             Plan::IndexScan { oid, index_no, key, with_tid, .. } => {
                 let mut kv = Vec::new();
                 {
@@ -101,7 +104,7 @@ impl<'a> Executor<'a> {
                 Ok(rows.as_ref().clone())
             }
             Plan::RecursiveUnion { id, nonrec, rec, all } => {
-                let mut seen: HashSet<String> = HashSet::new();
+                let mut seen: HashSet<HKey> = HashSet::new();
                 let mut result = Vec::new();
                 let mut working = Vec::new();
                 for r in self.exec(nonrec, env)? {
@@ -126,140 +129,33 @@ impl<'a> Executor<'a> {
                 let rows = self.ctes.get(id).ok_or_else(|| PgError::internal("CTE not computed"))?;
                 Ok(rows.as_ref().clone())
             }
-            Plan::Filter { input, pred } => {
-                let rows = self.exec(input, env)?;
-                let mut out = Vec::with_capacity(rows.len());
-                for r in rows {
-                    let keep = {
-                        let e = Env { row: &r, parent: env };
-                        self.eval(pred, &e)?.as_bool()? == Some(true)
-                    };
-                    if keep {
-                        out.push(r);
-                    }
-                }
-                Ok(out)
-            }
             Plan::Project { input, exprs } => {
-                let rows = self.exec(input, env)?;
-                let mut out = Vec::with_capacity(rows.len());
-                for r in &rows {
+                let mut out = Vec::new();
+                if is_join(input) {
+                    self.join_mask = Some(cols_used(exprs.iter()));
+                }
+                self.for_each_row(input, env, &mut |ex, r| {
                     let e = Env { row: r, parent: env };
                     let mut nr = Vec::with_capacity(exprs.len());
                     for x in exprs {
-                        nr.push(self.eval(x, &e)?);
+                        nr.push(ex.eval(x, &e)?);
                     }
                     out.push(nr);
-                }
+                    Ok(true)
+                })?;
                 Ok(out)
             }
-            Plan::Trim { input, n } => {
-                let mut rows = self.exec(input, env)?;
-                for r in rows.iter_mut() {
-                    r.truncate(*n);
-                }
-                Ok(rows)
-            }
-            Plan::NestedLoop { left, right, kind, cond, lwidth, rwidth } => {
-                let l = self.exec(left, env)?;
-                let r = self.exec(right, env)?;
+            Plan::SeqScan { .. } | Plan::Filter { .. } | Plan::Trim { .. } | Plan::NestedLoop { .. } | Plan::HashJoin { .. } => {
                 let mut out = Vec::new();
-                let mut rmatched = vec![false; r.len()];
-                for lr in &l {
-                    let mut matched = false;
-                    for (ri, rr) in r.iter().enumerate() {
-                        let mut row = lr.clone();
-                        row.extend(rr.iter().cloned());
-                        let ok = match cond {
-                            None => true,
-                            Some(c) => {
-                                let e = Env { row: &row, parent: env };
-                                self.eval(c, &e)?.as_bool()? == Some(true)
-                            }
-                        };
-                        if ok {
-                            matched = true;
-                            rmatched[ri] = true;
-                            out.push(row);
-                        }
-                    }
-                    if !matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
-                        let mut row = lr.clone();
-                        row.extend(std::iter::repeat_n(Value::Null, *rwidth));
-                        out.push(row);
-                    }
-                }
-                if matches!(kind, JoinKind::Right | JoinKind::Full) {
-                    for (ri, rr) in r.iter().enumerate() {
-                        if !rmatched[ri] {
-                            let mut row: Row = std::iter::repeat_n(Value::Null, *lwidth).collect();
-                            row.extend(rr.iter().cloned());
-                            out.push(row);
-                        }
-                    }
-                }
-                Ok(out)
-            }
-            Plan::HashJoin { left, right, kind, lkeys, rkeys, extra, lwidth, rwidth } => {
-                let l = self.exec(left, env)?;
-                let r = self.exec(right, env)?;
-                // build on the right side
-                let mut table: HashMap<String, Vec<usize>> = HashMap::new();
-                for (i, rr) in r.iter().enumerate() {
-                    let e = Env { row: rr, parent: env };
-                    if let Some(k) = self.hash_key(rkeys, &e)? {
-                        table.entry(k).or_default().push(i);
-                    }
-                }
-                let mut out = Vec::new();
-                let mut rmatched = vec![false; r.len()];
-                for lr in &l {
-                    let key = {
-                        let e = Env { row: lr, parent: env };
-                        self.hash_key(lkeys, &e)?
-                    };
-                    let mut matched = false;
-                    if let Some(k) = key {
-                        if let Some(cands) = table.get(&k) {
-                            for &ri in cands {
-                                let mut row = lr.clone();
-                                row.extend(r[ri].iter().cloned());
-                                let ok = match extra {
-                                    None => true,
-                                    Some(c) => {
-                                        let e = Env { row: &row, parent: env };
-                                        self.eval(c, &e)?.as_bool()? == Some(true)
-                                    }
-                                };
-                                if ok {
-                                    matched = true;
-                                    rmatched[ri] = true;
-                                    out.push(row);
-                                }
-                            }
-                        }
-                    }
-                    if !matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
-                        let mut row = lr.clone();
-                        row.extend(std::iter::repeat_n(Value::Null, *rwidth));
-                        out.push(row);
-                    }
-                }
-                if matches!(kind, JoinKind::Right | JoinKind::Full) {
-                    for (ri, rr) in r.iter().enumerate() {
-                        if !rmatched[ri] {
-                            let mut row: Row = std::iter::repeat_n(Value::Null, *lwidth).collect();
-                            row.extend(rr.iter().cloned());
-                            out.push(row);
-                        }
-                    }
-                }
+                self.for_each_row(plan, env, &mut |_, r| {
+                    out.push(r.to_vec());
+                    Ok(true)
+                })?;
                 Ok(out)
             }
             Plan::Aggregate { input, groups, aggs, hash } => {
-                let rows = self.exec(input, env)?;
                 let mut lookups = Vec::new();
-                let out = self.aggregate(rows, groups, aggs, env, &mut lookups)?;
+                let out = self.aggregate(input, groups, aggs, env, &mut lookups)?;
                 Ok(match hash {
                     Some((types, n)) if out.len() > 1 => {
                         let hashes: Vec<u32> = out.iter().map(|r| crate::pghash::hash_key(&r[..types.len()], types)).collect();
@@ -271,77 +167,59 @@ impl<'a> Executor<'a> {
                 })
             }
             Plan::Sort { input, keys } => {
-                let rows = self.exec(input, env)?;
-                let mut keyed = Vec::with_capacity(rows.len());
-                for r in rows {
-                    let mut kv = Vec::with_capacity(keys.len());
-                    {
-                        let e = Env { row: &r, parent: env };
-                        for k in keys {
-                            kv.push(self.eval(&k.expr, &e)?);
-                        }
-                    }
-                    keyed.push((kv, r));
-                }
-                keyed.sort_by(|(a, _), (b, _)| {
-                    for (i, k) in keys.iter().enumerate() {
-                        let o = compare_sort(&a[i], &b[i], k.asc, k.nulls_first);
-                        if o != Ordering::Equal {
-                            return o;
-                        }
-                    }
-                    Ordering::Equal
+                let nk = keys.len();
+                let mut kvals: Vec<Value> = Vec::new();
+                let mut rows: Vec<Row> = Vec::new();
+                self.for_each_row(input, env, &mut |ex, r| {
+                    ex.push_sort_keys(keys, r, env, &mut kvals)?;
+                    rows.push(r.to_vec());
+                    Ok(true)
+                })?;
+                let mut perm: Vec<u32> = (0..rows.len() as u32).collect();
+                perm.sort_by(|&a, &b| {
+                    let (a, b) = (a as usize * nk, b as usize * nk);
+                    cmp_keys(keys, &kvals[a..a + nk], &kvals[b..b + nk])
                 });
-                Ok(keyed.into_iter().map(|(_, r)| r).collect())
+                Ok(perm.into_iter().map(|i| std::mem::take(&mut rows[i as usize])).collect())
             }
             Plan::Limit { input, limit, offset } => {
-                let (lim, off) = {
-                    let e = Env { row: EMPTY, parent: env };
-                    let lim = match limit {
-                        Some(l) => match self.eval(l, &e)? {
-                            Value::Null => None,
-                            v => {
-                                let n = v.as_i64().unwrap_or(0);
-                                if n < 0 {
-                                    return Err(PgError::new("2201W", "LIMIT must not be negative"));
-                                }
-                                Some(n as usize)
-                            }
-                        },
-                        None => None,
-                    };
-                    let off = match offset {
-                        Some(o) => match self.eval(o, &e)? {
-                            Value::Null => 0,
-                            v => {
-                                let n = v.as_i64().unwrap_or(0);
-                                if n < 0 {
-                                    return Err(PgError::new("2201X", "OFFSET must not be negative"));
-                                }
-                                n as usize
-                            }
-                        },
-                        None => 0,
-                    };
-                    (lim, off)
-                };
-                let rows = self.exec(input, env)?;
-                let it = rows.into_iter().skip(off);
-                Ok(match lim {
-                    Some(n) => it.take(n).collect(),
-                    None => it.collect(),
-                })
-            }
-            Plan::Distinct { input, key_cols } => {
-                let rows = self.exec(input, env)?;
-                let mut seen = HashSet::new();
-                let mut out = Vec::new();
-                for r in rows {
-                    let k = row_key(key_cols.iter().map(|&i| &r[i]));
-                    if seen.insert(k) {
-                        out.push(r);
+                let (lim, off) = self.limit_offset(limit.as_ref(), offset.as_ref(), env)?;
+                if let (Some(n), Plan::Sort { input: sinput, keys }) = (lim, &**input) {
+                    if n > 0 {
+                        return self.top_n(sinput, keys, n.saturating_add(off), off, env);
                     }
                 }
+                let mut out = Vec::new();
+                if lim == Some(0) {
+                    // still run the input for its side effects / errors, like before
+                    self.for_each_row(input, env, &mut |_, _| Ok(true))?;
+                    return Ok(out);
+                }
+                let mut skipped = 0usize;
+                self.for_each_row(input, env, &mut |_, r| {
+                    if skipped < off {
+                        skipped += 1;
+                        return Ok(true);
+                    }
+                    out.push(r.to_vec());
+                    Ok(lim.is_none_or(|n| out.len() < n))
+                })?;
+                Ok(out)
+            }
+            Plan::Distinct { input, key_cols } => {
+                let mut seen = HashIndex::default();
+                let mut out: Vec<Row> = Vec::new();
+                self.for_each_row(input, env, &mut |_, r| {
+                    let h = hash_values(key_cols.iter().map(|&i| &r[i]));
+                    let dup = seen
+                        .chain(h)
+                        .any(|j| keys_eq(key_cols.iter().map(|&i| &out[j][i]), key_cols.iter().map(|&i| &r[i])));
+                    if !dup {
+                        seen.insert(h, out.len());
+                        out.push(r.to_vec());
+                    }
+                    Ok(true)
+                })?;
                 Ok(out)
             }
             Plan::SetOp { op, all, left, right } => {
@@ -359,41 +237,420 @@ impl<'a> Executor<'a> {
         }
     }
 
-    fn hash_key(&mut self, keys: &[BExpr], e: &Env) -> Result<Option<String>> {
-        let mut s = String::new();
-        for k in keys {
-            let v = self.eval(k, e)?;
-            if v.is_null() {
-                return Ok(None);
+    /// Push-based execution: call `f` for each output row of `plan` without
+    /// materialising it where the node allows (scans, filters, projections,
+    /// joins). `f` returns false to stop early. Returns false if stopped.
+    pub fn for_each_row(
+        &mut self,
+        plan: &Plan,
+        env: Option<&Env>,
+        f: &mut dyn FnMut(&mut Executor<'a>, &[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        match plan {
+            Plan::SeqScan { oid, with_tid, .. } => {
+                let st = self.st;
+                let snap = self.snap.clone();
+                if *with_tid {
+                    let mut buf = Vec::new();
+                    for (tid, v) in st.scan(*oid, &snap)? {
+                        buf.clear();
+                        buf.extend_from_slice(v);
+                        buf.push(Value::Int(tid as i64));
+                        if !f(self, &buf)? {
+                            return Ok(false);
+                        }
+                    }
+                } else {
+                    for (_, v) in st.scan(*oid, &snap)? {
+                        if !f(self, v)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
             }
-            s.push_str(&v.group_key());
-            s.push('\u{1}');
+            Plan::Filter { input, pred } => self.for_each_row(input, env, &mut |ex, r| {
+                let keep = {
+                    let e = Env { row: r, parent: env };
+                    ex.eval_bool(pred, &e)?
+                };
+                if keep {
+                    f(ex, r)
+                } else {
+                    Ok(true)
+                }
+            }),
+            Plan::Project { input, exprs } => {
+                // a projection of the leading input columns in order is a no-op
+                let prefix = exprs.iter().enumerate().all(|(i, e)| matches!(e, BExpr::Col { depth: 0, idx } if *idx == i));
+                if prefix {
+                    let n = exprs.len();
+                    return self.for_each_row(input, env, &mut |ex, r| f(ex, &r[..n]));
+                }
+                let mut nr = Vec::with_capacity(exprs.len());
+                if is_join(input) {
+                    self.join_mask = Some(cols_used(exprs.iter()));
+                }
+                self.for_each_row(input, env, &mut |ex, r| {
+                    nr.clear();
+                    let e = Env { row: r, parent: env };
+                    for x in exprs {
+                        nr.push(ex.eval(x, &e)?);
+                    }
+                    f(ex, &nr)
+                })
+            }
+            Plan::Trim { input, n } => self.for_each_row(input, env, &mut |ex, r| f(ex, &r[..(*n).min(r.len())])),
+            Plan::CteScan { id, .. } => {
+                let rows = self.ctes.get(id).cloned().ok_or_else(|| PgError::internal("CTE not computed"))?;
+                for r in rows.iter() {
+                    if !f(self, r)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Plan::NestedLoop { left, right, kind, cond, lwidth, rwidth } => {
+                let mask = self.join_mask.take().map(|mut m| {
+                    for (i, u) in cols_used(cond.iter()).into_iter().enumerate() {
+                        if u {
+                            if m.len() <= i {
+                                m.resize(i + 1, false);
+                            }
+                            m[i] = true;
+                        }
+                    }
+                    m
+                });
+                let owned;
+                let r: Vec<&[Value]> = match self.borrow_rows(right, env)? {
+                    Some(v) => v,
+                    None => {
+                        owned = self.exec(right, env)?;
+                        owned.iter().map(|r| r.as_slice()).collect()
+                    }
+                };
+                let mut rmatched = vec![false; r.len()];
+                let mut row: Row = Vec::new();
+                let cont = self.for_each_row(left, env, &mut |ex, lr| {
+                    let mut matched = false;
+                    for (ri, rr) in r.iter().enumerate() {
+                        row.clear();
+                        extend_masked(&mut row, lr, mask.as_ref(), 0);
+                        extend_masked(&mut row, rr, mask.as_ref(), *lwidth);
+                        let ok = match cond {
+                            None => true,
+                            Some(c) => {
+                                let e = Env { row: &row, parent: env };
+                                ex.eval_bool(c, &e)?
+                            }
+                        };
+                        if ok {
+                            matched = true;
+                            rmatched[ri] = true;
+                            if !f(ex, &row)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    if !matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
+                        row.clear();
+                        extend_masked(&mut row, lr, mask.as_ref(), 0);
+                        row.extend(std::iter::repeat_n(Value::Null, *rwidth));
+                        if !f(ex, &row)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?;
+                if !cont {
+                    return Ok(false);
+                }
+                if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                    for (ri, rr) in r.iter().enumerate() {
+                        if !rmatched[ri] {
+                            let mut row: Row = std::iter::repeat_n(Value::Null, *lwidth).collect();
+                            row.extend(rr.iter().cloned());
+                            if !f(self, &row)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Plan::HashJoin { left, right, kind, lkeys, rkeys, extra, lwidth, rwidth } => {
+                let mask = self.join_mask.take().map(|mut m| {
+                    for (i, u) in cols_used(extra.iter()).into_iter().enumerate() {
+                        if u {
+                            if m.len() <= i {
+                                m.resize(i + 1, false);
+                            }
+                            m[i] = true;
+                        }
+                    }
+                    m
+                });
+                let owned;
+                let r: Vec<&[Value]> = match self.borrow_rows(right, env)? {
+                    Some(v) => v,
+                    None => {
+                        owned = self.exec(right, env)?;
+                        owned.iter().map(|r| r.as_slice()).collect()
+                    }
+                };
+                // build on the right side
+                let nk = rkeys.len();
+                // plain column keys on both sides are compared in place
+                let cols = plain_cols(lkeys).zip(plain_cols(rkeys));
+                let mut rkeyvals: Vec<Value> = Vec::new();
+                let mut hashes: Vec<Option<u64>> = Vec::with_capacity(r.len());
+                let mut kbuf = Vec::new();
+                for rr in r.iter() {
+                    if let Some((_, rc)) = &cols {
+                        let null = rc.iter().any(|&i| rr[i].is_null());
+                        hashes.push(if null { None } else { Some(hash_values(rc.iter().map(|&i| &rr[i]))) });
+                        continue;
+                    }
+                    let e = Env { row: rr, parent: env };
+                    let has_null = self.eval_keys(rkeys, &e, &mut kbuf)?;
+                    hashes.push(if has_null { None } else { Some(hash_values(kbuf.iter())) });
+                    rkeyvals.append(&mut kbuf);
+                }
+                // insert backwards so that each chain lists rows in input order
+                let mut table = HashIndex::with_capacity(r.len());
+                for (i, h) in hashes.iter().enumerate().rev() {
+                    if let Some(h) = h {
+                        table.insert(*h, i);
+                    }
+                }
+                let mut rmatched = vec![false; r.len()];
+                let mut row: Row = Vec::new();
+                let cont = self.for_each_row(left, env, &mut |ex, lr| {
+                    let mut matched = false;
+                    let h = if let Some((lc, _)) = &cols {
+                        if lc.iter().any(|&i| lr[i].is_null()) { None } else { Some(hash_values(lc.iter().map(|&i| &lr[i]))) }
+                    } else {
+                        let e = Env { row: lr, parent: env };
+                        if ex.eval_keys(lkeys, &e, &mut kbuf)? { None } else { Some(hash_values(kbuf.iter())) }
+                    };
+                    if let Some(h) = h {
+                        for ri in table.chain(h) {
+                            let eq = match &cols {
+                                Some((lc, rc)) => keys_eq(lc.iter().map(|&i| &lr[i]), rc.iter().map(|&i| &r[ri][i])),
+                                None => keys_eq(kbuf.iter(), rkeyvals[ri * nk..(ri + 1) * nk].iter()),
+                            };
+                            if !eq {
+                                continue;
+                            }
+                            row.clear();
+                            extend_masked(&mut row, lr, mask.as_ref(), 0);
+                            extend_masked(&mut row, r[ri], mask.as_ref(), *lwidth);
+                            let ok = match extra {
+                                None => true,
+                                Some(c) => {
+                                    let e = Env { row: &row, parent: env };
+                                    ex.eval_bool(c, &e)?
+                                }
+                            };
+                            if ok {
+                                matched = true;
+                                rmatched[ri] = true;
+                                if !f(ex, &row)? {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                    if !matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
+                        row.clear();
+                        extend_masked(&mut row, lr, mask.as_ref(), 0);
+                        row.extend(std::iter::repeat_n(Value::Null, *rwidth));
+                        if !f(ex, &row)? {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?;
+                if !cont {
+                    return Ok(false);
+                }
+                if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                    for (ri, rr) in r.iter().enumerate() {
+                        if !rmatched[ri] {
+                            let mut row: Row = std::iter::repeat_n(Value::Null, *lwidth).collect();
+                            row.extend(rr.iter().cloned());
+                            if !f(self, &row)? {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            _ => {
+                let rows = self.exec(plan, env)?;
+                for r in &rows {
+                    if !f(self, r)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
         }
-        Ok(Some(s))
     }
 
-    fn aggregate(&mut self, rows: Vec<Row>, groups: &[BExpr], aggs: &[AggSpec], env: Option<&Env>, lookups: &mut Vec<usize>) -> Result<Vec<Row>> {
-        let mut index: HashMap<String, usize> = HashMap::new();
+    /// Rows of a plain table scan (optionally filtered), borrowed from
+    /// storage instead of copied. None for other plan shapes.
+    fn borrow_rows(&mut self, plan: &Plan, env: Option<&Env>) -> Result<Option<Vec<&'a [Value]>>> {
+        match plan {
+            Plan::SeqScan { oid, with_tid: false, .. } => {
+                let st: &'a Storage = self.st;
+                Ok(Some(st.scan_rows(*oid, &self.snap)?))
+            }
+            Plan::Filter { input, pred } => {
+                let Some(rows) = self.borrow_rows(input, env)? else { return Ok(None) };
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let e = Env { row: r, parent: env };
+                    if self.eval_bool(pred, &e)? {
+                        out.push(r);
+                    }
+                }
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn eval_bool(&mut self, e: &BExpr, env: &Env) -> Result<bool> {
+        Ok(self.eval(e, env)?.as_bool()? == Some(true))
+    }
+
+    fn push_sort_keys(&mut self, keys: &[SortKey], r: &[Value], env: Option<&Env>, out: &mut Vec<Value>) -> Result<()> {
+        let e = Env { row: r, parent: env };
+        for k in keys {
+            out.push(match operand(&k.expr, &e) {
+                Some(v) => v.clone(),
+                None => self.eval(&k.expr, &e)?,
+            });
+        }
+        Ok(())
+    }
+
+    /// ORDER BY ... LIMIT: keep only the first `k` rows in sort order (stable,
+    /// so the result equals a full stable sort followed by LIMIT/OFFSET).
+    fn top_n(&mut self, input: &Plan, keys: &[SortKey], k: usize, off: usize, env: Option<&Env>) -> Result<Vec<Row>> {
+        let mut buf: Vec<(Vec<Value>, Row)> = Vec::new();
+        // key of the current k-th row once `buf` has been cut down to k rows
+        let mut bound: Option<Vec<Value>> = None;
+        let mut kv: Vec<Value> = Vec::with_capacity(keys.len());
+        self.for_each_row(input, env, &mut |ex, r| {
+            kv.clear();
+            ex.push_sort_keys(keys, r, env, &mut kv)?;
+            if let Some(b) = &bound {
+                // a later row that ties with the k-th row sorts after it
+                if cmp_keys(keys, &kv, b) != Ordering::Less {
+                    return Ok(true);
+                }
+            }
+            buf.push((kv.clone(), r.to_vec()));
+            if buf.len() >= k.saturating_mul(2).max(64) {
+                buf.sort_by(|(a, _), (b, _)| cmp_keys(keys, a, b));
+                buf.truncate(k);
+                bound = buf.last().map(|(kv, _)| kv.clone());
+            }
+            Ok(true)
+        })?;
+        buf.sort_by(|(a, _), (b, _)| cmp_keys(keys, a, b));
+        buf.truncate(k);
+        Ok(buf.into_iter().skip(off).map(|(_, r)| r).collect())
+    }
+
+    fn limit_offset(&mut self, limit: Option<&BExpr>, offset: Option<&BExpr>, env: Option<&Env>) -> Result<(Option<usize>, usize)> {
+        let e = Env { row: EMPTY, parent: env };
+        let lim = match limit {
+            Some(l) => match self.eval(l, &e)? {
+                Value::Null => None,
+                v => {
+                    let n = v.as_i64().unwrap_or(0);
+                    if n < 0 {
+                        return Err(PgError::new("2201W", "LIMIT must not be negative"));
+                    }
+                    Some(n as usize)
+                }
+            },
+            None => None,
+        };
+        let off = match offset {
+            Some(o) => match self.eval(o, &e)? {
+                Value::Null => 0,
+                v => {
+                    let n = v.as_i64().unwrap_or(0);
+                    if n < 0 {
+                        return Err(PgError::new("2201X", "OFFSET must not be negative"));
+                    }
+                    n as usize
+                }
+            },
+            None => 0,
+        };
+        Ok((lim, off))
+    }
+
+    /// Evaluate key expressions into `buf`; returns true if any is NULL.
+    fn eval_keys(&mut self, keys: &[BExpr], e: &Env, buf: &mut Vec<Value>) -> Result<bool> {
+        buf.clear();
+        let mut has_null = false;
+        for x in keys {
+            let v = match x {
+                BExpr::Col { depth, idx } => e.get(*depth, *idx)?.clone(),
+                _ => self.eval(x, e)?,
+            };
+            has_null |= v.is_null();
+            buf.push(v);
+        }
+        Ok(has_null)
+    }
+
+    fn aggregate(&mut self, input: &Plan, groups: &[BExpr], aggs: &[AggSpec], env: Option<&Env>, lookups: &mut Vec<usize>) -> Result<Vec<Row>> {
+        let mut index = HashIndex::default();
+        let mut gbuf: Vec<Value> = Vec::with_capacity(groups.len());
+        let gcols = plain_cols(groups);
         let mut states: Vec<(Row, Vec<AggWithState>)> = Vec::new();
         let new_accs = || aggs.iter().map(AggAcc::new).collect::<Vec<_>>();
         if groups.is_empty() {
             states.push((vec![], new_accs()));
         }
-        for r in &rows {
+        let mut args = Vec::new();
+        if is_join(input) {
+            let exprs = groups.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(a.filter.iter())));
+            self.join_mask = Some(cols_used(exprs));
+        }
+        self.for_each_row(input, env, &mut |ex, r| {
             let e = Env { row: r, parent: env };
             let gi = if groups.is_empty() {
                 0
-            } else {
-                let mut gv = Vec::with_capacity(groups.len());
-                for g in groups {
-                    gv.push(self.eval(g, &e)?);
-                }
-                let k = row_key(gv.iter());
-                match index.get(&k) {
-                    Some(&i) => i,
+            } else if let Some(gc) = &gcols {
+                let h = hash_values(gc.iter().map(|&i| &r[i]));
+                let found = index.chain(h).find(|&i| keys_eq(states[i].0.iter(), gc.iter().map(|&i| &r[i])));
+                match found {
+                    Some(i) => i,
                     None => {
-                        states.push((gv, new_accs()));
-                        index.insert(k, states.len() - 1);
+                        states.push((gc.iter().map(|&i| r[i].clone()).collect(), new_accs()));
+                        index.insert(h, states.len() - 1);
+                        states.len() - 1
+                    }
+                }
+            } else {
+                ex.eval_keys(groups, &e, &mut gbuf)?;
+                let h = hash_values(gbuf.iter());
+                let found = index.chain(h).find(|&i| keys_eq(states[i].0.iter(), gbuf.iter()));
+                match found {
+                    Some(i) => i,
+                    None => {
+                        states.push((gbuf.clone(), new_accs()));
+                        index.insert(h, states.len() - 1);
                         states.len() - 1
                     }
                 }
@@ -401,17 +658,18 @@ impl<'a> Executor<'a> {
             lookups.push(gi);
             for (ai, spec) in aggs.iter().enumerate() {
                 if let Some(f) = &spec.filter {
-                    if self.eval(f, &e)? != Value::Bool(true) {
+                    if ex.eval(f, &e)? != Value::Bool(true) {
                         continue;
                     }
                 }
-                let mut args = Vec::with_capacity(spec.args.len());
+                args.clear();
                 for a in &spec.args {
-                    args.push(self.eval(a, &e)?);
+                    args.push(ex.eval(a, &e)?);
                 }
-                states[gi].1[ai].add(spec, args)?;
+                states[gi].1[ai].add(spec, &mut args)?;
             }
-        }
+            Ok(true)
+        })?;
         let mut out = Vec::with_capacity(states.len());
         for (mut g, accs) in states {
             for (acc, spec) in accs.into_iter().zip(aggs) {
@@ -494,8 +752,19 @@ impl<'a> Executor<'a> {
                     }
                     _ => {}
                 }
+                // fast path: integer operands that are columns or constants
+                if let (Some(Value::Int(a)), Some(Value::Int(b))) = (operand(left, env), operand(right, env)) {
+                    if let Some(v) = int_binary(*op, *a, *b, *ty) {
+                        return v;
+                    }
+                }
                 let l = self.eval(left, env)?;
                 let r = self.eval(right, env)?;
+                if let (Value::Int(a), Value::Int(b)) = (&l, &r) {
+                    if let Some(v) = int_binary(*op, *a, *b, *ty) {
+                        return v;
+                    }
+                }
                 binary_op(*op, l, r, *ty)
             }
             BExpr::IsNull { expr, negated } => {
@@ -571,15 +840,14 @@ impl<'a> Executor<'a> {
             }
             BExpr::Exists { sub, negated } if sub.hashed.is_some() => {
                 let h = sub.hashed.as_ref().unwrap();
-                let mut key = String::new();
+                let mut key: HKey = Vec::with_capacity(h.outer_keys.len());
                 for k in &h.outer_keys {
                     let v = self.eval(k, env)?;
                     if v.is_null() {
                         // `=` with NULL never matches
                         return Ok(Value::Bool(*negated));
                     }
-                    key.push_str(&v.group_key());
-                    key.push('\x01');
+                    key.push(v.key_part());
                 }
                 let set = match h.set.borrow().as_ref() {
                     Some(s) => Some(s.clone()),
@@ -588,19 +856,13 @@ impl<'a> Executor<'a> {
                 let set = match set {
                     Some(s) => s,
                     None => {
-                        let rows = self.exec(&h.plan, Some(env))?;
-                        let mut s = HashSet::with_capacity(rows.len());
-                        'rows: for r in rows {
-                            let mut k = String::new();
-                            for v in &r {
-                                if v.is_null() {
-                                    continue 'rows;
-                                }
-                                k.push_str(&v.group_key());
-                                k.push('\x01');
+                        let mut s = HashSet::new();
+                        self.for_each_row(&h.plan, Some(env), &mut |_, r| {
+                            if r.iter().all(|v| !v.is_null()) {
+                                s.insert(row_key(r.iter()));
                             }
-                            s.insert(k);
-                        }
+                            Ok(true)
+                        })?;
                         let s = Rc::new(s);
                         *h.set.borrow_mut() = Some(s.clone());
                         s
@@ -619,6 +881,17 @@ impl<'a> Executor<'a> {
                     1 => Ok(rows[0][0].clone()),
                     _ => Err(PgError::new("21000", "more than one row returned by a subquery used as an expression")),
                 }
+            }
+            BExpr::Like { expr, pattern, negated, ci: false } => {
+                if let (Some(Value::Text(sv)), Some(Value::Text(pv))) = (operand(expr, env), operand(pattern, env)) {
+                    return Ok(Value::Bool(like_match(sv, pv)? != *negated));
+                }
+                let v = self.eval(expr, env)?;
+                let p = self.eval(pattern, env)?;
+                if v.is_null() || p.is_null() {
+                    return Ok(Value::Null);
+                }
+                Ok(Value::Bool(like_match(&v.to_text(), &p.to_text())? != *negated))
             }
             BExpr::Like { expr, pattern, negated, ci } => {
                 let v = self.eval(expr, env)?;
@@ -951,7 +1224,7 @@ impl<'a> Executor<'a> {
             }
             "currval" => {
                 let n = s(0);
-                if !self.st.sequences.contains_key(&n) {
+                if !self.st.sequences.lock().unwrap().contains_key(&n) {
                     return Err(PgError::new("42P01", format!("relation \"{n}\" does not exist")));
                 }
                 match self.tx.currvals.get(&n) {
@@ -984,6 +1257,94 @@ pub fn to_numeric(v: &Value) -> Result<crate::numeric::Numeric> {
     }
 }
 
+/// Which level-0 columns `exprs` read.
+fn cols_used<'e>(exprs: impl Iterator<Item = &'e BExpr>) -> Vec<bool> {
+    let mut mask = Vec::new();
+    for e in exprs {
+        e.walk_cols(0, &mut |d, i| {
+            if d == 0 {
+                if mask.len() <= i {
+                    mask.resize(i + 1, false);
+                }
+                mask[i] = true;
+            }
+        });
+    }
+    mask
+}
+
+/// Column indexes if every key is a plain column of the current row.
+fn plain_cols(keys: &[BExpr]) -> Option<Vec<usize>> {
+    keys.iter()
+        .map(|k| match k {
+            BExpr::Col { depth: 0, idx } => Some(*idx),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_join(p: &Plan) -> bool {
+    matches!(p, Plan::HashJoin { .. } | Plan::NestedLoop { .. })
+}
+
+/// Append `src` to `row`, copying only the columns set in `mask` (offset by
+/// `base`); the rest become NULL.
+#[inline]
+fn extend_masked(row: &mut Row, src: &[Value], mask: Option<&Vec<bool>>, base: usize) {
+    match mask {
+        None => row.extend_from_slice(src),
+        Some(m) => row.extend(src.iter().enumerate().map(|(i, v)| {
+            if m.get(base + i).copied().unwrap_or(false) {
+                v.clone()
+            } else {
+                Value::Null
+            }
+        })),
+    }
+}
+
+/// A column of the current row or a constant, without cloning.
+#[inline]
+fn operand<'x>(e: &'x BExpr, env: &'x Env) -> Option<&'x Value> {
+    match e {
+        BExpr::Col { depth: 0, idx } => env.row.get(*idx),
+        BExpr::Const(v) => Some(v),
+        _ => None,
+    }
+}
+
+/// Integer comparison / arithmetic; None when the general path is needed.
+#[inline]
+fn int_binary(op: BinaryOp, a: i64, b: i64, ty: DataType) -> Option<Result<Value>> {
+    use BinaryOp::*;
+    Some(Ok(match op {
+        Eq => Value::Bool(a == b),
+        NotEq => Value::Bool(a != b),
+        Lt => Value::Bool(a < b),
+        LtEq => Value::Bool(a <= b),
+        Gt => Value::Bool(a > b),
+        GtEq => Value::Bool(a >= b),
+        Add | Sub | Mul | Mod if matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8) => {
+            let r = match op {
+                Add => a.checked_add(b),
+                Sub => a.checked_sub(b),
+                Mul => a.checked_mul(b),
+                _ => {
+                    if b == 0 {
+                        return None;
+                    }
+                    Some(a.checked_rem(b).unwrap_or(0))
+                }
+            };
+            match r {
+                Some(r) if check_int_range(r, ty).is_ok() => Value::Int(r),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }))
+}
+
 pub fn binary_op(op: BinaryOp, l: Value, r: Value, ty: DataType) -> Result<Value> {
     use BinaryOp::*;
     if l.is_null() || r.is_null() {
@@ -991,7 +1352,11 @@ pub fn binary_op(op: BinaryOp, l: Value, r: Value, ty: DataType) -> Result<Value
     }
     match op {
         Eq | NotEq | Lt | LtEq | Gt | GtEq => {
-            let o = l.sql_cmp(&r)?;
+            let o = match (&l, &r) {
+                (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
+                (Value::Text(a), Value::Text(b)) => Some(a.as_str().cmp(b.as_str())),
+                _ => l.sql_cmp(&r)?,
+            };
             let Some(o) = o else { return Ok(Value::Null) };
             let b = match op {
                 Eq => o == Ordering::Equal,
@@ -1086,6 +1451,60 @@ pub fn binary_op(op: BinaryOp, l: Value, r: Value, ty: DataType) -> Result<Value
     }
 }
 
+/// Exact numeric sum. Integers and same-scale numerics are added in i128;
+/// the result is the same as adding every input as a numeric in turn.
+#[derive(Default)]
+struct NumSum {
+    num: Option<crate::numeric::Numeric>,
+    ints: i128,
+    scaled: i128,
+    scale: Option<u32>,
+}
+
+impl NumSum {
+    fn add(&mut self, v: &Value) -> Result<()> {
+        use crate::numeric::Numeric;
+        match v {
+            Value::Int(i) => {
+                if let Some(x) = self.ints.checked_add(*i as i128) {
+                    self.ints = x;
+                    return Ok(());
+                }
+            }
+            Value::Numeric(n) => {
+                if let Some((m, sc)) = n.to_scaled() {
+                    if self.scale.is_none_or(|s| s == sc) {
+                        if let Some(x) = self.scaled.checked_add(m) {
+                            self.scaled = x;
+                            self.scale = Some(sc);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let x = to_numeric(v)?;
+        self.num = Some(match &self.num {
+            None => Numeric::zero().add(&x),
+            Some(s) => s.add(&x),
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Result<crate::numeric::Numeric> {
+        use crate::numeric::Numeric;
+        let mut s = self.num.unwrap_or_else(Numeric::zero);
+        if let Some(sc) = self.scale {
+            s = s.add(&Numeric::from_scaled(self.scaled, sc));
+        }
+        if self.ints != 0 {
+            s = s.add(&Numeric::parse(&self.ints.to_string())?);
+        }
+        Ok(s)
+    }
+}
+
 fn compare_sort(a: &Value, b: &Value, asc: bool, nulls_first: bool) -> Ordering {
     match (a.is_null(), b.is_null()) {
         (true, true) => Ordering::Equal,
@@ -1098,13 +1517,143 @@ fn compare_sort(a: &Value, b: &Value, asc: bool, nulls_first: bool) -> Ordering 
     }
 }
 
-fn row_key<'a>(vals: impl Iterator<Item = &'a Value>) -> String {
-    let mut s = String::new();
-    for v in vals {
-        s.push_str(&v.group_key());
-        s.push('\u{1}');
+// ---------------------------------------------------------------- hashing
+
+/// Hasher for keys that are already well-mixed 64-bit hashes.
+#[derive(Default)]
+struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = mix(self.0, b as u64);
+        }
     }
-    s
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type IdMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<IdHasher>>;
+
+const NO_ENTRY: u32 = u32::MAX;
+
+/// Hash -> entry ids, chained through a flat array (no per-bucket
+/// allocation). A chain yields ids in reverse insertion order.
+#[derive(Default)]
+struct HashIndex {
+    heads: IdMap<u32>,
+    next: Vec<u32>,
+}
+
+impl HashIndex {
+    fn with_capacity(n: usize) -> Self {
+        HashIndex { heads: IdMap::with_capacity_and_hasher(n, Default::default()), next: Vec::with_capacity(n) }
+    }
+    fn insert(&mut self, h: u64, id: usize) {
+        if self.next.len() <= id {
+            self.next.resize(id + 1, NO_ENTRY);
+        }
+        self.next[id] = self.heads.insert(h, id as u32).unwrap_or(NO_ENTRY);
+    }
+    fn chain(&self, h: u64) -> impl Iterator<Item = usize> + '_ {
+        let mut cur = self.heads.get(&h).copied().unwrap_or(NO_ENTRY);
+        std::iter::from_fn(move || {
+            if cur == NO_ENTRY {
+                return None;
+            }
+            let id = cur as usize;
+            cur = self.next[id];
+            Some(id)
+        })
+    }
+}
+
+#[inline]
+fn mix(h: u64, x: u64) -> u64 {
+    (h.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95)
+}
+
+/// Hash of a value consistent with `key_eq` (and with `Value::key_part`).
+fn hash_value(h: u64, v: &Value) -> u64 {
+    use crate::types::KeyPart;
+    match v {
+        Value::Null => mix(h, 1),
+        Value::Int(i) => mix(mix(h, 2), *i as u64),
+        Value::Bool(b) => mix(mix(h, 3), *b as u64),
+        Value::Text(t) => {
+            let mut h = mix(h, 4);
+            let b = t.as_bytes();
+            let mut chunks = b.chunks_exact(8);
+            for c in &mut chunks {
+                h = mix(h, u64::from_le_bytes(c.try_into().unwrap()));
+            }
+            let mut last = 0u64;
+            for (i, &x) in chunks.remainder().iter().enumerate() {
+                last |= (x as u64) << (8 * i);
+            }
+            mix(mix(h, last), b.len() as u64)
+        }
+        _ => match v.key_part() {
+            KeyPart::Num(i) => mix(mix(h, 2), i as u64),
+            KeyPart::NumStr(s) => {
+                let mut h = mix(h, 5);
+                for &x in s.as_bytes() {
+                    h = mix(h, x as u64);
+                }
+                h
+            }
+            other => hash_value(h, &match other {
+                KeyPart::Null => Value::Null,
+                KeyPart::Bool(b) => Value::Bool(b),
+                KeyPart::Text(t) => Value::Text(t),
+                _ => unreachable!(),
+            }),
+        },
+    }
+}
+
+fn hash_values<'v>(vals: impl Iterator<Item = &'v Value>) -> u64 {
+    let mut h = 0u64;
+    for v in vals {
+        h = hash_value(h, v);
+    }
+    h
+}
+
+/// Equality used for grouping / hashing (NULL equals NULL).
+#[inline]
+fn key_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::Text(x), Value::Text(y)) => x == y,
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::Text(_), _) | (_, Value::Text(_)) => false,
+        _ => a.key_part() == b.key_part(),
+    }
+}
+
+fn keys_eq<'v>(a: impl Iterator<Item = &'v Value>, b: impl Iterator<Item = &'v Value>) -> bool {
+    a.zip(b).all(|(x, y)| key_eq(x, y))
+}
+
+fn row_key<'a>(vals: impl Iterator<Item = &'a Value>) -> HKey {
+    vals.map(|v| v.key_part()).collect()
+}
+
+fn cmp_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
+    for (i, k) in keys.iter().enumerate() {
+        let o = compare_sort(&a[i], &b[i], k.asc, k.nulls_first);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
 }
 
 fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
@@ -1126,7 +1675,7 @@ fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
             }
         }
         SetOp::Intersect | SetOp::Except => {
-            let mut counts: HashMap<String, usize> = HashMap::new();
+            let mut counts: HashMap<HKey, usize> = HashMap::new();
             for row in &r {
                 *counts.entry(row_key(row.iter())).or_default() += 1;
             }
@@ -1167,25 +1716,34 @@ fn set_op(op: SetOp, all: bool, l: Vec<Row>, r: Vec<Row>) -> Vec<Row> {
 
 /// SQL LIKE with `%`, `_` and backslash escapes.
 pub fn like_match(s: &str, p: &str) -> Result<bool> {
+    // Byte-wise matching is exact unless `_` has to match a multi-byte char.
+    if s.is_ascii() || !p.contains('_') {
+        return like_match_units(s.as_bytes(), p.as_bytes(), b'%', b'_', b'\\');
+    }
     let s: Vec<char> = s.chars().collect();
     let p: Vec<char> = p.chars().collect();
+    like_match_units(&s, &p, '%', '_', '\\')
+}
+
+fn like_match_units<T: Copy + PartialEq>(s: &[T], p: &[T], pct: T, us: T, esc: T) -> Result<bool> {
     // iterative matcher with backtracking on '%'
     let (mut si, mut pi) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     loop {
         if pi < p.len() {
-            match p[pi] {
-                '%' => {
-                    star = Some((pi, si));
-                    pi += 1;
-                    continue;
-                }
-                '_' if si < s.len() => {
+            let c = p[pi];
+            if c == pct {
+                star = Some((pi, si));
+                pi += 1;
+                continue;
+            }
+            match c {
+                _ if c == us && si < s.len() => {
                     si += 1;
                     pi += 1;
                     continue;
                 }
-                '\\' => {
+                _ if c == esc => {
                     if pi + 1 >= p.len() {
                         return Err(PgError::new("22025", "LIKE pattern must not end with escape character"));
                     }
@@ -1195,7 +1753,7 @@ pub fn like_match(s: &str, p: &str) -> Result<bool> {
                         continue;
                     }
                 }
-                c if c != '_' && si < s.len() && s[si] == c => {
+                _ if c != us && si < s.len() && s[si] == c => {
                     si += 1;
                     pi += 1;
                     continue;
@@ -1223,9 +1781,9 @@ enum AggAcc {
     Count(i64),
     SumInt(i128, bool),
     SumFloat(f64, bool),
-    SumNum(crate::numeric::Numeric, bool),
+    SumNum(NumSum, bool),
     Avg(f64, i64),
-    AvgNum(crate::numeric::Numeric, i64),
+    AvgNum(NumSum, i64),
     MinMax(Option<Value>),
     Bool(Option<bool>),
     Str(Option<String>),
@@ -1237,11 +1795,11 @@ impl AggAcc {
             AggFunc::Count | AggFunc::CountStar => AggAcc::Count(0),
             AggFunc::Sum => match spec.ty {
                 DataType::Int8 => AggAcc::SumInt(0, false),
-                DataType::Numeric(_) => AggAcc::SumNum(crate::numeric::Numeric::zero(), false),
+                DataType::Numeric(_) => AggAcc::SumNum(NumSum::default(), false),
                 _ => AggAcc::SumFloat(0.0, false),
             },
             AggFunc::Avg => match spec.ty {
-                DataType::Numeric(_) => AggAcc::AvgNum(crate::numeric::Numeric::zero(), 0),
+                DataType::Numeric(_) => AggAcc::AvgNum(NumSum::default(), 0),
                 _ => AggAcc::Avg(0.0, 0),
             },
             AggFunc::Min | AggFunc::Max => AggAcc::MinMax(None),
@@ -1254,19 +1812,18 @@ impl AggAcc {
 
 struct AggWithState {
     acc: AggAcc,
-    seen: Option<HashSet<String>>,
+    seen: Option<HashSet<HKey>>,
 }
 
 impl AggWithState {
-    fn add(&mut self, spec: &AggSpec, args: Vec<Value>) -> Result<()> {
+    fn add(&mut self, spec: &AggSpec, args: &mut Vec<Value>) -> Result<()> {
         if spec.func == AggFunc::CountStar {
             if let AggAcc::Count(c) = &mut self.acc {
                 *c += 1;
             }
             return Ok(());
         }
-        let v = args[0].clone();
-        if v.is_null() {
+        if args[0].is_null() {
             return Ok(());
         }
         if let Some(seen) = &mut self.seen {
@@ -1274,6 +1831,7 @@ impl AggWithState {
                 return Ok(());
             }
         }
+        let v = std::mem::replace(&mut args[0], Value::Null);
         match &mut self.acc {
             AggAcc::Count(c) => *c += 1,
             AggAcc::SumInt(s, any) => {
@@ -1285,7 +1843,7 @@ impl AggWithState {
                 *any = true;
             }
             AggAcc::SumNum(s, any) => {
-                *s = s.add(&to_numeric(&v)?);
+                s.add(&v)?;
                 *any = true;
             }
             AggAcc::Avg(s, n) => {
@@ -1293,7 +1851,7 @@ impl AggWithState {
                 *n += 1;
             }
             AggAcc::AvgNum(s, n) => {
-                *s = s.add(&to_numeric(&v)?);
+                s.add(&v)?;
                 *n += 1;
             }
             AggAcc::MinMax(cur) => {
@@ -1353,7 +1911,7 @@ impl AggWithState {
                 if !any {
                     Value::Null
                 } else {
-                    Value::Numeric(s)
+                    Value::Numeric(s.finish()?)
                 }
             }
             AggAcc::Avg(s, n) => {
@@ -1367,7 +1925,7 @@ impl AggWithState {
                 if n == 0 {
                     Value::Null
                 } else {
-                    Value::Numeric(s.div(&crate::numeric::Numeric::from_i64(n))?)
+                    Value::Numeric(s.finish()?.div(&crate::numeric::Numeric::from_i64(n))?)
                 }
             }
             AggAcc::MinMax(v) => v.unwrap_or(Value::Null),

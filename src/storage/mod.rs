@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
 
 use catalog::{Column, IndexDef, Oid, TableDef, FIRST_NORMAL_OID};
 use codec::{crc32, Dec, Enc};
@@ -72,6 +74,23 @@ enum UndoOp {
 }
 
 /// Per-transaction state owned by a session.
+impl Transaction {
+    /// A read-only transaction that is not registered with the storage.
+    pub fn virtual_tx() -> Transaction {
+        Transaction {
+            xid: Storage::VIRTUAL_XID,
+            cid: 0,
+            redo: Vec::new(),
+            undo: Vec::new(),
+            stmt_undo_mark: 0,
+            stmt_redo_mark: 0,
+            touched_sequences: HashSet::new(),
+            wrote: false,
+            currvals: HashMap::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Transaction {
     pub xid: Xid,
@@ -86,6 +105,31 @@ pub struct Transaction {
     pub currvals: HashMap<String, i64>,
 }
 
+/// Flushes the WAL for committing transactions. Several transactions that
+/// wait at the same time share one fsync (group commit).
+#[derive(Debug)]
+pub struct WalFlusher {
+    file: File,
+    /// Highest record number known to be on disk.
+    flushed: Mutex<u64>,
+    /// Number of records written so far.
+    written: AtomicU64,
+}
+
+impl WalFlusher {
+    /// Wait until record `seq` is on disk.
+    pub fn flush_upto(&self, seq: u64) -> Result<()> {
+        let mut flushed = self.flushed.lock().unwrap_or_else(|p| p.into_inner());
+        if *flushed >= seq {
+            return Ok(());
+        }
+        let target = self.written.load(AtomicOrdering::SeqCst);
+        self.file.sync_data()?;
+        *flushed = target;
+        Ok(())
+    }
+}
+
 pub struct Relation {
     pub def: TableDef,
     pub heap: Heap,
@@ -95,13 +139,14 @@ pub struct Storage {
     data_dir: Option<PathBuf>,
     relations: HashMap<Oid, Relation>,
     names: HashMap<String, Oid>,
-    pub sequences: BTreeMap<String, Sequence>,
+    pub sequences: std::sync::Mutex<BTreeMap<String, Sequence>>,
     next_oid: Oid,
     next_xid: Xid,
     pub clog: Clog,
     active: HashSet<Xid>,
     waiting: HashMap<Xid, Xid>,
     wal: Option<File>,
+    flusher: Option<Arc<WalFlusher>>,
     wal_size: u64,
     next_lsn: u64,
     checkpoint_gen: u64,
@@ -114,13 +159,14 @@ impl Storage {
             data_dir: None,
             relations: HashMap::new(),
             names: HashMap::new(),
-            sequences: BTreeMap::new(),
+            sequences: std::sync::Mutex::new(BTreeMap::new()),
             next_oid: FIRST_NORMAL_OID,
             next_xid: FIRST_NORMAL_XID,
             clog: Clog::default(),
             active: HashSet::new(),
             waiting: HashMap::new(),
             wal: None,
+            flusher: None,
             wal_size: 0,
             next_lsn: 1,
             checkpoint_gen: 0,
@@ -140,7 +186,9 @@ impl Storage {
         }
         s.next_lsn = redo_lsn + 1;
         let replayed = s.replay_wal(redo_lsn)?;
-        s.wal = Some(OpenOptions::new().create(true).append(true).open(dir.join(WAL_FILE))?);
+        let wal = OpenOptions::new().create(true).append(true).open(dir.join(WAL_FILE))?;
+        s.flusher = Some(Arc::new(WalFlusher { file: wal.try_clone()?, flushed: Mutex::new(0), written: AtomicU64::new(0) }));
+        s.wal = Some(wal);
         s.wal_size = fs::metadata(dir.join(WAL_FILE))?.len();
         if !control.exists() || replayed > 0 {
             s.checkpoint()?;
@@ -185,10 +233,14 @@ impl Storage {
     pub fn index_name_taken(&self, name: &str) -> bool {
         self.names.contains_key(name)
             || self.relations.values().any(|r| r.def.indexes.iter().any(|i| i.name == name))
-            || self.sequences.contains_key(name)
+            || self.sequences.lock().unwrap().contains_key(name)
     }
 
     // ------------------------------------------------------------ transactions
+
+    /// Transaction id used by read-only statements that run without a real
+    /// transaction; no tuple ever carries it.
+    pub const VIRTUAL_XID: Xid = Xid::MAX;
 
     pub fn begin(&mut self) -> Transaction {
         let xid = self.next_xid;
@@ -213,7 +265,11 @@ impl Storage {
             xid: tx.xid,
             cid: tx.cid,
             xmax: self.next_xid,
-            active: self.active.iter().copied().filter(|x| *x != tx.xid).collect(),
+            active: {
+                let mut a: Vec<Xid> = self.active.iter().copied().filter(|x| *x != tx.xid).collect();
+                a.sort_unstable();
+                a
+            },
         }
     }
 
@@ -264,18 +320,40 @@ impl Storage {
                 self.relations.insert(def.oid, Relation { def, heap });
             }
             UndoOp::DropSequence(name) => {
-                self.sequences.remove(&name);
+                self.sequences.lock().unwrap().remove(&name);
             }
             UndoOp::RestoreSequence(name, seq) => {
-                self.sequences.insert(name, seq);
+                self.sequences.lock().unwrap().insert(name, seq);
             }
         }
     }
 
     pub fn commit(&mut self, mut tx: Transaction) -> Result<()> {
+        match self.commit_start(&mut tx) {
+            Err(e) => {
+                self.abort(tx);
+                return Err(e);
+            }
+            Ok(Some((f, seq))) => {
+                if let Err(e) = f.flush_upto(seq) {
+                    self.abort(tx);
+                    return Err(e);
+                }
+            }
+            Ok(None) => {}
+        }
+        self.commit_finish(tx);
+        Ok(())
+    }
+
+    /// First half of a commit: write the transaction's WAL record (without
+    /// waiting for it to reach disk). Returns what to flush, if anything.
+    /// The transaction stays in progress until `commit_finish`, so nobody
+    /// sees its effects before the record is durable.
+    pub fn commit_start(&mut self, tx: &mut Transaction) -> Result<Option<(Arc<WalFlusher>, u64)>> {
         // Sequences are non-transactional; log their current state.
         for name in std::mem::take(&mut tx.touched_sequences) {
-            if let Some(s) = self.sequences.get(&name) {
+            if let Some(s) = self.sequences.lock().unwrap().get(&name) {
                 tx.redo.push(WalOp::SetSequence {
                     name,
                     last_value: s.last_value,
@@ -283,17 +361,18 @@ impl Storage {
                 });
             }
         }
-        if !tx.redo.is_empty() {
-            if let Err(e) = self.write_wal(&tx.redo) {
-                self.abort(tx);
-                return Err(e);
-            }
+        if tx.redo.is_empty() {
+            return Ok(None);
         }
+        self.write_wal(&tx.redo)
+    }
+
+    /// Second half of a commit: make the transaction visible.
+    pub fn commit_finish(&mut self, tx: Transaction) {
         self.clog.set(tx.xid, TxStatus::Committed);
         self.active.remove(&tx.xid);
         self.waiting.remove(&tx.xid);
         self.after_xact_end();
-        Ok(())
     }
 
     pub fn abort(&mut self, mut tx: Transaction) {
@@ -361,6 +440,12 @@ impl Storage {
             .iter()
             .filter(move |(_, t)| snap.visible(t, clog))
             .map(|(tid, t)| (*tid, t.values.as_slice())))
+    }
+
+    /// All visible tuples, borrowed from the heap.
+    pub fn scan_rows<'a>(&'a self, oid: Oid, snap: &Snapshot) -> Result<Vec<&'a [Value]>> {
+        let rel = self.rel(oid)?;
+        Ok(rel.heap.tuples.values().filter(|t| snap.visible(t, &self.clog)).map(|t| t.values.as_slice()).collect())
     }
 
     /// Visible tuples matching an index key.
@@ -531,6 +616,8 @@ impl Storage {
         let prefix = format!("{}_", rel.def.name);
         let owned: Vec<String> = self
             .sequences
+            .lock()
+            .unwrap()
             .keys()
             .filter(|n| n.starts_with(&prefix) && n.ends_with("_seq"))
             .filter(|n| {
@@ -541,7 +628,7 @@ impl Storage {
             .cloned()
             .collect();
         for n in owned {
-            if let Some(s) = self.sequences.remove(&n) {
+            if let Some(s) = self.sequences.lock().unwrap().remove(&n) {
                 tx.undo.push(UndoOp::RestoreSequence(n.clone(), s));
                 tx.redo.push(WalOp::DropSequence(n));
             }
@@ -615,18 +702,18 @@ impl Storage {
     }
 
     pub fn create_sequence(&mut self, tx: &mut Transaction, name: &str) -> Result<()> {
-        if self.sequences.contains_key(name) || self.names.contains_key(name) {
+        if self.sequences.lock().unwrap().contains_key(name) || self.names.contains_key(name) {
             return Err(PgError::new("42P07", format!("relation \"{name}\" already exists")));
         }
-        self.sequences.insert(name.to_string(), Sequence { last_value: 1, is_called: false });
+        self.sequences.lock().unwrap().insert(name.to_string(), Sequence { last_value: 1, is_called: false });
         tx.undo.push(UndoOp::DropSequence(name.to_string()));
         tx.touched_sequences.insert(name.to_string());
         Ok(())
     }
 
-    pub fn nextval(&mut self, tx: &mut Transaction, name: &str) -> Result<i64> {
-        let s = self
-            .sequences
+    pub fn nextval(&self, tx: &mut Transaction, name: &str) -> Result<i64> {
+        let mut seqs = self.sequences.lock().unwrap();
+        let s = seqs
             .get_mut(name)
             .ok_or_else(|| PgError::new("42P01", format!("relation \"{name}\" does not exist")))?;
         if s.is_called {
@@ -639,9 +726,9 @@ impl Storage {
         Ok(s.last_value)
     }
 
-    pub fn setval(&mut self, tx: &mut Transaction, name: &str, v: i64, is_called: bool) -> Result<i64> {
-        let s = self
-            .sequences
+    pub fn setval(&self, tx: &mut Transaction, name: &str, v: i64, is_called: bool) -> Result<i64> {
+        let mut seqs = self.sequences.lock().unwrap();
+        let s = seqs
             .get_mut(name)
             .ok_or_else(|| PgError::new("42P01", format!("relation \"{name}\" does not exist")))?;
         s.last_value = v;
@@ -712,8 +799,8 @@ impl Storage {
             r.def.encode(&mut e);
             e.u64(r.heap.next_tid);
         }
-        e.u32(self.sequences.len() as u32);
-        for (n, s) in &self.sequences {
+        e.u32(self.sequences.lock().unwrap().len() as u32);
+        for (n, s) in self.sequences.lock().unwrap().iter() {
             e.str(n);
             e.i64(s.last_value);
             e.u8(s.is_called as u8);
@@ -786,7 +873,7 @@ impl Storage {
             let name = d.str()?;
             let last_value = d.i64()?;
             let is_called = d.u8()? != 0;
-            self.sequences.insert(name, Sequence { last_value, is_called });
+            self.sequences.lock().unwrap().insert(name, Sequence { last_value, is_called });
         }
         self.checkpoint_gen = generation;
         Ok(redo_lsn)
@@ -794,9 +881,10 @@ impl Storage {
 
     // ------------------------------------------------------------ WAL
 
-    fn write_wal(&mut self, ops: &[WalOp]) -> Result<()> {
-        let Some(wal) = self.wal.as_mut() else {
-            return Ok(());
+    /// Append a WAL record (not yet flushed); returns its flush ticket.
+    fn write_wal(&mut self, ops: &[WalOp]) -> Result<Option<(Arc<WalFlusher>, u64)>> {
+        let (Some(wal), Some(f)) = (self.wal.as_mut(), self.flusher.as_ref()) else {
+            return Ok(None);
         };
         let mut e = Enc::new();
         e.u64(self.next_lsn);
@@ -809,10 +897,10 @@ impl Storage {
         rec.extend_from_slice(&crc32(&e.buf).to_le_bytes());
         rec.extend_from_slice(&e.buf);
         wal.write_all(&rec)?;
-        wal.sync_data()?;
         self.wal_size += rec.len() as u64;
         self.next_lsn += 1;
-        Ok(())
+        let seq = f.written.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        Ok(Some((f.clone(), seq)))
     }
 
     fn replay_wal(&mut self, redo_lsn: u64) -> Result<usize> {
@@ -920,10 +1008,10 @@ impl Storage {
                 }
             }
             WalOp::SetSequence { name, last_value, is_called } => {
-                self.sequences.insert(name, Sequence { last_value, is_called });
+                self.sequences.lock().unwrap().insert(name, Sequence { last_value, is_called });
             }
             WalOp::DropSequence(name) => {
-                self.sequences.remove(&name);
+                self.sequences.lock().unwrap().remove(&name);
             }
         }
     }
