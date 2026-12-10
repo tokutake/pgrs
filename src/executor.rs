@@ -144,6 +144,19 @@ impl<'a> Executor<'a> {
                         return Ok(rows);
                     }
                 }
+                if matches!(**input, Plan::Aggregate { .. })
+                    && exprs.iter().enumerate().all(|(i, x)| matches!(x, BExpr::Col { depth: 0, idx } if *idx == i))
+                {
+                    // the projection keeps the aggregate's rows as they are
+                    let rows = self.exec(input, env)?;
+                    if rows.iter().all(|r| r.len() == exprs.len()) {
+                        return Ok(rows);
+                    }
+                    return Ok(rows.into_iter().map(|mut r| {
+                        r.truncate(exprs.len());
+                        r
+                    }).collect());
+                }
                 let mut out = Vec::new();
                 if is_join(input) {
                     self.join_mask = Some(cols_used(exprs.iter()));
@@ -766,6 +779,29 @@ impl<'a> Executor<'a> {
         if env.is_none() {
             if let Some(out) = self.par_aggregate(input, groups, aggs, lookups)? {
                 return Ok(out);
+            }
+        }
+        if let [group] = groups {
+            // the input may run twice (when the fast path gives up), so only
+            // when that cannot be observed
+            if int_key_shape(group) && !input.has_volatile() && !aggs.iter().any(|a| a.args.iter().chain(a.filter.iter()).any(|x| x.has_volatile())) {
+                if is_join(input) {
+                    let exprs = groups.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(a.filter.iter())));
+                    self.join_mask = Some(cols_used(exprs));
+                }
+                let mut p = IntGroups::new();
+                let mut bailed = false;
+                self.for_each_row(input, env, &mut |ex, r| {
+                    let e = Env { row: r, parent: env };
+                    if !p.add_row(ex, group, aggs, &e)? {
+                        bailed = true;
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })?;
+                if !bailed {
+                    return p.finish(aggs, lookups);
+                }
             }
         }
         let mut index = HashIndex::default();
@@ -1704,8 +1740,14 @@ fn cmp_holds(op: BinaryOp, o: Ordering) -> bool {
 /// `+ - * %` without allocating: `Some(None)` is NULL; `None` means the
 /// expression is not of that shape or needs the general path (overflow,
 /// division by zero), which then reports the error.
+#[inline]
 fn int_val(e: &BExpr, env: &Env) -> Option<Option<i64>> {
     match e {
+        BExpr::Col { depth: 0, idx } => match env.row.get(*idx)? {
+            Value::Int(i) => Some(Some(*i)),
+            Value::Null => Some(None),
+            _ => None,
+        },
         BExpr::Col { depth, idx } => match env.get(*depth, *idx).ok()? {
             Value::Int(i) => Some(Some(*i)),
             Value::Null => Some(None),
@@ -2360,9 +2402,9 @@ enum AggAcc {
     Count(i64),
     SumInt(i128, bool),
     SumFloat(f64, bool),
-    SumNum(NumSum, bool),
+    SumNum(Box<NumSum>, bool),
     Avg(f64, i64),
-    AvgNum(NumSum, i64),
+    AvgNum(Box<NumSum>, i64),
     MinMax(Option<Value>),
     Bool(Option<bool>),
     Str(Option<String>),
@@ -2374,25 +2416,25 @@ impl AggAcc {
             AggFunc::Count | AggFunc::CountStar => AggAcc::Count(0),
             AggFunc::Sum => match spec.ty {
                 DataType::Int8 => AggAcc::SumInt(0, false),
-                DataType::Numeric(_) => AggAcc::SumNum(NumSum::default(), false),
+                DataType::Numeric(_) => AggAcc::SumNum(Box::default(), false),
                 _ => AggAcc::SumFloat(0.0, false),
             },
             AggFunc::Avg => match spec.ty {
-                DataType::Numeric(_) => AggAcc::AvgNum(NumSum::default(), 0),
+                DataType::Numeric(_) => AggAcc::AvgNum(Box::default(), 0),
                 _ => AggAcc::Avg(0.0, 0),
             },
             AggFunc::Min | AggFunc::Max => AggAcc::MinMax(None),
             AggFunc::BoolAnd | AggFunc::BoolOr => AggAcc::Bool(None),
             AggFunc::StringAgg => AggAcc::Str(None),
         };
-        AggWithState { acc, seen: if spec.distinct { Some(HashSet::new()) } else { None } }
+        AggWithState { acc, seen: if spec.distinct { Some(Box::default()) } else { None } }
     }
 }
 
 #[derive(Clone)]
 struct AggWithState {
     acc: AggAcc,
-    seen: Option<HashSet<HKey>>,
+    seen: Option<Box<HashSet<HKey>>>,
 }
 
 impl AggWithState {
@@ -2470,11 +2512,11 @@ impl AggWithState {
                 *any |= bany;
             }
             (AggAcc::SumNum(a, any), AggAcc::SumNum(b, bany)) => {
-                a.merge(b)?;
+                a.merge(*b)?;
                 *any |= bany;
             }
             (AggAcc::AvgNum(a, n), AggAcc::AvgNum(b, bn)) => {
-                a.merge(b)?;
+                a.merge(*b)?;
                 *n += bn;
             }
             (AggAcc::MinMax(cur), AggAcc::MinMax(Some(v))) => {
@@ -2847,6 +2889,213 @@ struct PartAgg {
     rows: usize,
     gbuf: Vec<Value>,
     args: Vec<Value>,
+}
+
+/// Groups of a single integer key (GROUP BY of an integer column or
+/// `+ - * %` of one): the key is computed without building a `Value` and
+/// looked up in an open-addressing table, and the aggregate states of all
+/// groups live in one flat vector (no allocation per group).
+struct IntGroups {
+    /// slot -> (key, group number + 1); group 0 marks an empty slot
+    table: Vec<(i64, u32)>,
+    keys: Vec<i64>,
+    null_group: Option<u32>,
+    /// `accs[g * naggs + a]`
+    accs: Vec<AggWithState>,
+    /// Row number (within the scanned range) where each group first appeared.
+    first: Vec<usize>,
+    rows: usize,
+    args: Vec<Value>,
+    /// Is group g the NULL key? (`keys[g]` is then unused)
+    is_null: Vec<bool>,
+}
+
+/// Error used by a worker to stop the integer-key fast path (the key was
+/// not an integer, or its arithmetic needs the general path for its error).
+fn int_groups_bail() -> PgError {
+    PgError::internal("int-groups: general path needed")
+}
+
+fn is_int_groups_bail(e: &PgError) -> bool {
+    e.code == "XX000" && e.message == "int-groups: general path needed"
+}
+
+/// Is `e` made of columns, integer constants and integer `+ - * %` only?
+fn int_key_shape(e: &BExpr) -> bool {
+    match e {
+        BExpr::Col { .. } | BExpr::Const(Value::Int(_)) => true,
+        BExpr::Binary { op, left, right, ty } => is_int_arith(*op, *ty) && int_key_shape(left) && int_key_shape(right),
+        _ => false,
+    }
+}
+
+#[inline]
+fn int_slot(k: i64, mask: usize) -> usize {
+    let h = (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (h ^ (h >> 32)) as usize & mask
+}
+
+impl IntGroups {
+    fn new() -> Self {
+        IntGroups { table: vec![(0, 0); 64], keys: Vec::new(), null_group: None, accs: Vec::new(), first: Vec::new(), rows: 0, args: Vec::new(), is_null: Vec::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Group of key `k` (None: NULL), created with fresh states if new.
+    #[inline]
+    fn group(&mut self, k: Option<i64>, aggs: &[AggSpec]) -> usize {
+        let Some(k) = k else {
+            if let Some(g) = self.null_group {
+                return g as usize;
+            }
+            let g = self.push_group(0, true, aggs);
+            self.null_group = Some(g as u32);
+            return g;
+        };
+        let mask = self.table.len() - 1;
+        let mut i = int_slot(k, mask);
+        loop {
+            let (ek, e) = self.table[i];
+            if e == 0 {
+                break;
+            }
+            if ek == k {
+                return (e - 1) as usize;
+            }
+            i = (i + 1) & mask;
+        }
+        let g = self.push_group(k, false, aggs);
+        self.table[i] = (k, g as u32 + 1);
+        if self.keys.len() * 2 > self.table.len() {
+            self.rehash();
+        }
+        g
+    }
+
+    fn push_group(&mut self, k: i64, null: bool, aggs: &[AggSpec]) -> usize {
+        let g = self.keys.len();
+        self.keys.push(k);
+        self.is_null.push(null);
+        self.first.push(self.rows);
+        self.accs.extend(aggs.iter().map(AggAcc::new));
+        g
+    }
+
+    fn rehash(&mut self) {
+        let size = self.table.len() * 2;
+        let mask = size - 1;
+        let mut table = vec![(0i64, 0u32); size];
+        for (g, (&k, &null)) in self.keys.iter().zip(&self.is_null).enumerate() {
+            if null {
+                continue;
+            }
+            let mut i = int_slot(k, mask);
+            while table[i].1 != 0 {
+                i = (i + 1) & mask;
+            }
+            table[i] = (k, g as u32 + 1);
+        }
+        self.table = table;
+    }
+
+    /// Feed one input row; Ok(false) when the key needs the general path.
+    #[inline]
+    fn add_row(&mut self, ex: &mut Executor, group: &BExpr, aggs: &[AggSpec], e: &Env) -> Result<bool> {
+        let Some(k) = int_val(group, e) else { return Ok(false) };
+        let gi = self.group(k, aggs);
+        self.rows += 1;
+        let base = gi * aggs.len();
+        for (ai, spec) in aggs.iter().enumerate() {
+            if let Some(f) = &spec.filter {
+                if ex.eval(f, e)? != Value::Bool(true) {
+                    continue;
+                }
+            }
+            if let [a] = spec.args.as_slice() {
+                if let Some(v) = operand(a, e) {
+                    self.accs[base + ai].add(spec, std::slice::from_ref(v))?;
+                    continue;
+                }
+            }
+            let mut args = std::mem::take(&mut self.args);
+            args.clear();
+            let mut res = Ok(());
+            for a in &spec.args {
+                match ex.eval(a, e) {
+                    Ok(v) => args.push(v),
+                    Err(err) => {
+                        res = Err(err);
+                        break;
+                    }
+                }
+            }
+            if res.is_ok() {
+                res = self.accs[base + ai].add(spec, &args);
+            }
+            self.args = args;
+            res?;
+        }
+        Ok(true)
+    }
+
+    fn key_value(&self, g: usize) -> Value {
+        if self.is_null[g] { Value::Null } else { Value::Int(self.keys[g]) }
+    }
+
+    /// Output rows in group order, and the lookups of the hash-order
+    /// emulation (a lookup per new group, plus one standing for the lookups
+    /// of the rows after the last new group).
+    fn finish(self, aggs: &[AggSpec], lookups: &mut Vec<usize>) -> Result<Vec<Row>> {
+        let n = self.len();
+        lookups.extend(0..n);
+        if let Some(&last) = self.first.last() {
+            if self.rows > last + 1 {
+                lookups.push(0);
+            }
+        }
+        let keys: Vec<Value> = (0..n).map(|g| self.key_value(g)).collect();
+        let mut out = Vec::with_capacity(n);
+        let mut accs = self.accs.into_iter();
+        for key in keys {
+            let mut row = Vec::with_capacity(1 + aggs.len());
+            row.push(key);
+            for spec in aggs {
+                row.push(accs.next().expect("aggregate state").finish(spec)?);
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Fold the workers' groups together in scan order (the order the
+    /// sequential pass would create groups and meet merge errors in).
+    fn merge_parts(parts: Vec<IntGroups>, aggs: &[AggSpec]) -> Result<IntGroups> {
+        let mut m = IntGroups::new();
+        let na = aggs.len();
+        for part in parts {
+            let offset = m.rows;
+            let mut accs = part.accs.into_iter();
+            for g in 0..part.keys.len() {
+                let k = if part.is_null[g] { None } else { Some(part.keys[g]) };
+                let before = m.len();
+                m.rows = offset + part.first[g];
+                let gi = m.group(k, &[]);
+                if gi == before {
+                    m.accs.extend(accs.by_ref().take(na));
+                } else {
+                    for (ai, spec) in aggs.iter().enumerate() {
+                        let other = accs.next().expect("aggregate state");
+                        m.accs[gi * na + ai].merge(spec, other)?;
+                    }
+                }
+            }
+            m.rows = offset + part.rows;
+        }
+        Ok(m)
+    }
 }
 
 /// Aggregates whose partial states combine into exactly the sequential
@@ -3398,6 +3647,21 @@ impl<'a> Executor<'a> {
         }
         let Some(src) = par_source(input) else { return Ok(None) };
         let mask = src.join.as_ref().map(|_| cols_used(groups.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(a.filter.iter())))));
+        if let [group] = groups {
+            if int_key_shape(group) {
+                let sh = Shared((group, aggs));
+                match self.par_scan(&src, mask.clone(), IntGroups::new, |ex, p: &mut IntGroups, r| {
+                    let (group, aggs) = *sh.get();
+                    let e = Env { row: r, parent: None };
+                    if p.add_row(ex, group, aggs, &e)? { Ok(()) } else { Err(int_groups_bail()) }
+                }) {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(parts)) => return IntGroups::merge_parts(parts, aggs)?.finish(aggs, lookups).map(Some),
+                    Err(e) if is_int_groups_bail(&e) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let gcols = plain_cols(groups);
         let sh = Shared((groups, aggs, &gcols));
         let init = || PartAgg {
