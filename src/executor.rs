@@ -253,25 +253,10 @@ impl<'a> Executor<'a> {
                 Ok(out)
             }
             Plan::Distinct { input, key_cols } => {
-                if env.is_none() {
-                    if let Some(parts) = self.par_row_parts(input, true)? {
-                        return self.par_distinct(parts, key_cols);
-                    }
+                if let Some(keys) = self.int_distinct(input, key_cols, env)? {
+                    return Ok(keys.into_iter().map(|k| vec![k]).collect());
                 }
-                let mut seen = HashIndex::default();
-                let mut out: Vec<Row> = Vec::new();
-                self.for_each_row(input, env, &mut |_, r| {
-                    let h = hash_values(key_cols.iter().map(|&i| &r[i]));
-                    let dup = seen
-                        .chain(h)
-                        .any(|j| keys_eq(key_cols.iter().map(|&i| &out[j][i]), key_cols.iter().map(|&i| &r[i])));
-                    if !dup {
-                        seen.insert(h, out.len());
-                        out.push(r.to_vec());
-                    }
-                    Ok(true)
-                })?;
-                Ok(out)
+                self.distinct_rows(input, key_cols, env)
             }
             Plan::SetOp { op, all, left, right } => {
                 let l = self.exec(left, env)?;
@@ -576,6 +561,24 @@ impl<'a> Executor<'a> {
                 }
                 Ok(true)
             }
+            Plan::Distinct { input, key_cols } if matches!(&**input, Plan::Project { exprs, .. } if exprs.len() == 1) => {
+                // integer keys stream out without a row allocation each
+                let Some(keys) = self.int_distinct(input, key_cols, env)? else {
+                    let rows = self.distinct_rows(input, key_cols, env)?;
+                    for r in &rows {
+                        if !f(self, r)? {
+                            return Ok(false);
+                        }
+                    }
+                    return Ok(true);
+                };
+                for k in &keys {
+                    if !f(self, std::slice::from_ref(k))? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             _ => {
                 let rows = self.exec(plan, env)?;
                 for r in &rows {
@@ -773,6 +776,127 @@ impl<'a> Executor<'a> {
             buf.push(v);
         }
         Ok(has_null)
+    }
+
+    /// DISTINCT by the general path: rows are kept on first appearance.
+    fn distinct_rows(&mut self, input: &Plan, key_cols: &[usize], env: Option<&Env>) -> Result<Vec<Row>> {
+        if env.is_none() {
+            if let Some(parts) = self.par_row_parts(input, true)? {
+                return self.par_distinct(parts, key_cols);
+            }
+        }
+        let mut seen = HashIndex::default();
+        let mut out: Vec<Row> = Vec::new();
+        self.for_each_row(input, env, &mut |_, r| {
+            let h = hash_values(key_cols.iter().map(|&i| &r[i]));
+            let dup = seen
+                .chain(h)
+                .any(|j| keys_eq(key_cols.iter().map(|&i| &out[j][i]), key_cols.iter().map(|&i| &r[i])));
+            if !dup {
+                seen.insert(h, out.len());
+                out.push(r.to_vec());
+            }
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// DISTINCT of a single integer key (`select distinct <int expr>` over
+    /// a projection of one column): the keys go through the integer group
+    /// table, sequentially or in workers whose groups are then deduplicated
+    /// by hash partition in parallel, so they come out in order of first
+    /// appearance like the general path. None when the plan is not of that
+    /// shape or a value needs the general path (which then runs instead and
+    /// gives the same rows or error).
+    fn int_distinct(&mut self, plan: &Plan, key_cols: &[usize], env: Option<&Env>) -> Result<Option<Vec<Value>>> {
+        let (Plan::Project { input, exprs }, [0]) = (plan, key_cols) else { return Ok(None) };
+        let [x] = exprs.as_slice() else { return Ok(None) };
+        if !int_key_shape(x) {
+            return Ok(None);
+        }
+        let input: &Plan = input;
+        if env.is_none() && par_safe(x) {
+            {
+                let mut xs = vec![x];
+                if let Some(oid) = par_chain(input, &mut xs) {
+                    self.prebuild_in_sets(oid, &xs);
+                }
+            }
+            if let Some(src) = par_source(input) {
+                let mask = Some(cols_used(std::iter::once(x)));
+                let sx = Shared(x);
+                match self.par_scan(&src, mask, IntGroups::new, |ex, p: &mut IntGroups, r| {
+                    let e = Env { row: r, parent: None };
+                    if p.add_row(ex, *sx.get(), &[], &e)? { Ok(()) } else { Err(int_groups_bail()) }
+                }) {
+                    Ok(None) => {}
+                    Ok(Some(parts)) => return self.par_int_dedup(parts).map(Some),
+                    Err(e) if is_int_groups_bail(&e) => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        // the input may run twice (when the fast path gives up)
+        if input.has_volatile() {
+            return Ok(None);
+        }
+        let mut p = IntGroups::new();
+        let mut bailed = false;
+        self.for_each_row(input, env, &mut |ex, r| {
+            let e = Env { row: r, parent: env };
+            if !p.add_row(ex, x, &[], &e)? {
+                bailed = true;
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        Ok(if bailed { None } else { Some((0..p.len()).map(|g| p.key_value(g)).collect()) })
+    }
+
+    /// The distinct keys of the workers' groups (each in order of first
+    /// appearance within its range), in order of first appearance overall:
+    /// thread q keeps the first occurrence of the keys of hash partition q.
+    fn par_int_dedup(&self, parts: Vec<IntGroups>) -> Result<Vec<Value>> {
+        let w = parts.len();
+        // each part's groups, split by hash partition: (key, group number)
+        let buckets: Vec<Vec<Vec<(i64, u32)>>> = self.par_run(w, |_, p| {
+            let part = &parts[p];
+            let mut b: Vec<Vec<(i64, u32)>> = (0..w).map(|_| Vec::with_capacity(part.len() / w + 16)).collect();
+            for g in 0..part.len() {
+                let k = part.keys[g];
+                let q = if part.is_null[g] { 0 } else { hash_part((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15), w) };
+                b[q].push((k, g as u32));
+            }
+            Ok(b)
+        })?;
+        let parts_ref = &parts;
+        let kept: Vec<Vec<(u32, u32)>> = self.par_run(w, |_, q| {
+            let n: usize = buckets.iter().map(|b| b[q].len()).sum();
+            let mut seen = IntGroups::with_capacity(n);
+            let mut kept = Vec::with_capacity(n);
+            for (p, b) in buckets.iter().enumerate() {
+                let part = &parts_ref[p];
+                for &(k, g) in &b[q] {
+                    let key = if part.is_null[g as usize] { None } else { Some(k) };
+                    let before = seen.len();
+                    if seen.group(key, &[]) == before {
+                        kept.push((p as u32, g));
+                    }
+                }
+            }
+            Ok(kept)
+        })?;
+        let mut flags: Vec<Vec<bool>> = parts.iter().map(|p| vec![false; p.len()]).collect();
+        let mut n = 0;
+        for &(p, g) in kept.iter().flatten() {
+            flags[p as usize][g as usize] = true;
+            n += 1;
+        }
+        let mut out = Vec::with_capacity(n);
+        for (part, fl) in parts.iter().zip(&flags) {
+            out.extend(fl.iter().enumerate().filter(|(_, k)| **k).map(|(g, _)| part.key_value(g)));
+        }
+        Ok(out)
     }
 
     fn aggregate(&mut self, input: &Plan, groups: &[BExpr], aggs: &[AggSpec], env: Option<&Env>, lookups: &mut Vec<usize>) -> Result<Vec<Row>> {
@@ -1769,8 +1893,12 @@ fn int_val(e: &BExpr, env: &Env) -> Option<Option<i64>> {
                     a.checked_rem(b).unwrap_or(0)
                 }
             };
-            check_int_range(r, *ty).ok()?;
-            Some(Some(r))
+            let ok = match ty {
+                DataType::Int2 => i16::try_from(r).is_ok(),
+                DataType::Int4 => i32::try_from(r).is_ok(),
+                _ => true,
+            };
+            ok.then_some(Some(r))
         }
         _ => None,
     }
@@ -2938,6 +3066,16 @@ fn int_slot(k: i64, mask: usize) -> usize {
 impl IntGroups {
     fn new() -> Self {
         IntGroups { table: vec![(0, 0); 64], keys: Vec::new(), null_group: None, accs: Vec::new(), first: Vec::new(), rows: 0, args: Vec::new(), is_null: Vec::new() }
+    }
+
+    /// An empty table sized for about `n` groups without rehashing.
+    fn with_capacity(n: usize) -> Self {
+        let mut g = IntGroups::new();
+        g.table = vec![(0, 0); (n * 2 + 1).next_power_of_two().max(64)];
+        g.keys.reserve(n);
+        g.is_null.reserve(n);
+        g.first.reserve(n);
+        g
     }
 
     fn len(&self) -> usize {
