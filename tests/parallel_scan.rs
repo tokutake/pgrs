@@ -265,3 +265,91 @@ fn parallel_update_matches_sequential() {
     update_both(&["update t set v = (select max(v) from t) where id % 1000 = 0"], false);
     update_both(&["update t set v = 1 where id = 5"], false);
 }
+
+/// Uncorrelated `IN (subquery)` in a parallel scan: the hash set is built
+/// once before the workers start and probed by them.
+const IN_SUB_QUERIES: &[&str] = &[
+    "select count(*) from t where g in (select id from d)",
+    "select count(*) from t where g not in (select id from d)",
+    "select count(*) from t where g not in (select id from d where id is not null)",
+    "select count(*) from t where (g in (select id from d)) is null",
+    "select count(*) from t where (g not in (select id from d where id > 30)) is null",
+    "select id, v from t where v in (select k from d) and id % 50 = 0",
+    "select count(*) from t where a in (select id from d)",
+    "select count(*) from t where a in (select id::numeric(10,2) + 0.5 from d)",
+    "select count(*) from t where v in (select id::numeric(10,2) from d)",
+    "select count(*) from t where f in (select id + 0.25 from d)",
+    "select count(*) from t where f::int in (select id from d)",
+    "select count(*) from t where note in (select label from d)",
+    "select count(*) from t where note in (select 'n' || id from d)",
+    "select count(*) from t where b in (select id > 50 from d)",
+    "select g, count(*) from t where v % 101 in (select id from d where id < 20) group by g",
+    "select count(*) from t where g in (select id from d where false)",
+    "select count(*) from t where g not in (select id from d where false)",
+    "select count(*) from t where g in (select null::int from d)",
+    "select count(*) from t where g in (select id from d) or v in (select k from d)",
+    "select count(*) from t where g in (select g from t where id < 100)",
+    "select count(*) from t where v + 1 in (select v from t where id % 7 = 0)",
+    "select id from t where g in (select id from d where id in (select k from d)) and id % 100 = 0",
+    "select id, note from t where g in (select id from d where id < 3) order by v desc, id",
+    "select distinct v % 13 from t where g in (select id from d where id < 40)",
+    "select count(*), sum(t.v) from t join d on t.g = d.id where t.v % 7 in (select k from d)",
+    "select sum(case when g in (select id from d where id < 10) then 1 else 0 end) from t",
+    "select count(*) from t where g in (select id from d where id < 10) and 10 / (id - 39000) > 0",
+];
+
+/// Same results, but not necessarily run in parallel: errors, short
+/// circuits and volatile functions.
+const IN_SUB_ANY: &[&str] = &[
+    "select count(*) from t where g in (select id from d where 1 / (id - 5) > 0)",
+    "select count(*) from t where id < 0 and g in (select 1 / (id - 5) from d)",
+    "select count(*) from t where g in (select (random() * 0)::int from d)",
+    "select count(*) from t where note in (select id from d)",
+    "select count(*) from t where g = any (select id from d)",
+];
+
+#[test]
+fn parallel_in_subquery_matches_sequential() {
+    let mut s = session();
+    table(&mut s);
+    exec(&mut s, "create table d (id int, label text, k int)");
+    let dims: Vec<String> = (0..150)
+        .map(|i| if i % 13 == 0 { format!("(null, 'none{i}', {i})") } else { format!("({i}, 'n{}', {})", i * 3, i % 7) })
+        .collect();
+    exec(&mut s, &format!("insert into d values {}", dims.join(",")));
+    let check = |s: &mut Session, phase: &str| {
+        for q in IN_SUB_QUERIES.iter().chain(IN_SUB_ANY) {
+            // an error would abort the transaction
+            if phase == "in transaction" && (q.contains("/ (") || IN_SUB_ANY.contains(q)) {
+                continue;
+            }
+            set_parallel_workers(Some(1));
+            let seq = flat_or_err(s, q);
+            set_parallel_workers(Some(4));
+            let before = parallel_scans();
+            let par = flat_or_err(s, q);
+            if IN_SUB_QUERIES.contains(q) {
+                assert!(parallel_scans() > before, "not parallel ({phase}): {q}");
+            }
+            set_parallel_workers(None);
+            assert_eq!(seq, par, "({phase}) {q}");
+        }
+    };
+    check(&mut s, "initial");
+    exec(&mut s, "update t set v = v + 1 where id % 5 = 1");
+    exec(&mut s, "delete from d where id % 9 = 4");
+    check(&mut s, "after changes");
+    exec(&mut s, "begin");
+    exec(&mut s, "delete from t where id % 11 = 2");
+    exec(&mut s, "insert into d values (1, 'n7', 3), (null, null, null)");
+    check(&mut s, "in transaction");
+    exec(&mut s, "rollback");
+}
+
+#[test]
+fn parallel_update_with_in_subquery() {
+    update_both(&["update t set v = v + 1 where g in (select g from t where id < 50)"], true);
+    update_both(&["update t set v = v + 1 where g not in (select g from t where id < 50)"], true);
+    update_both(&["update t set note = 'x' where v in (select v from t where id % 3 = 0) returning id, note"], true);
+    update_both(&["update t set b = g in (select id % 7 from t where id < 1000)"], true);
+}

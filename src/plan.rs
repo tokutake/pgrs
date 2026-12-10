@@ -52,7 +52,8 @@ pub struct SubPlan {
     /// like PostgreSQL's semi/anti join (or hashed SubPlan).
     pub hashed: Option<HashedExists>,
     /// Hash set for an uncorrelated `IN (subquery)`, built on first use.
-    pub in_set: RefCell<Option<Rc<InSet>>>,
+    /// Once set it is only read, so parallel workers may probe it.
+    pub in_set: std::sync::OnceLock<InSet>,
 }
 
 /// Search condition of an index range scan (single integer column).
@@ -83,10 +84,34 @@ impl IndexRange {
 /// built once on first use (PostgreSQL's hashed SubPlan).
 #[derive(Debug)]
 pub struct InSet {
+    /// The subquery's values (for the comparison fallback).
+    pub vals: Vec<Value>,
+    /// Keys of the non-null values when they are not all integers.
     pub set: std::collections::HashSet<crate::types::KeyPart>,
+    /// The values when every non-null one is a `Value::Int`.
+    pub ints: Option<std::collections::HashSet<i64, std::hash::BuildHasherDefault<IntHasher>>>,
     pub has_null: bool,
     /// Value class shared by every non-null value, or None when mixed.
     pub class: Option<u8>,
+}
+
+/// Hasher for exact `i64` keys (multiply and fold, no SipHash rounds).
+#[derive(Default)]
+pub struct IntHasher(u64);
+
+impl std::hash::Hasher for IntHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(8) ^ b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_i64(&mut self, n: i64) {
+        let h = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        self.0 = h ^ (h >> 29);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
 }
 
 #[derive(Debug)]
@@ -278,6 +303,58 @@ impl BExpr {
         }
     }
 
+    /// Visit this expression and its subexpressions (not those inside subplans).
+    pub fn visit<'e>(&'e self, f: &mut dyn FnMut(&'e BExpr)) {
+        f(self);
+        match self {
+            BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) | BExpr::Col { .. } | BExpr::Exists { .. } | BExpr::ScalarSub(_) => {}
+            BExpr::Unary { expr, .. }
+            | BExpr::IsNull { expr, .. }
+            | BExpr::IsBool { expr, .. }
+            | BExpr::Cast { expr, .. }
+            | BExpr::InSub { expr, .. }
+            | BExpr::AnyAll { expr, .. } => expr.visit(f),
+            BExpr::Binary { left, right, .. } | BExpr::IsDistinct { left, right, .. } => {
+                left.visit(f);
+                right.visit(f);
+            }
+            BExpr::InList { expr, list, .. } => {
+                expr.visit(f);
+                list.iter().for_each(|e| e.visit(f));
+            }
+            BExpr::Like { expr, pattern, .. } => {
+                expr.visit(f);
+                pattern.visit(f);
+            }
+            BExpr::Case { operand, whens, else_expr } => {
+                if let Some(o) = operand {
+                    o.visit(f);
+                }
+                for (a, b) in whens {
+                    a.visit(f);
+                    b.visit(f);
+                }
+                if let Some(e) = else_expr {
+                    e.visit(f);
+                }
+            }
+            BExpr::Func { args, .. } => args.iter().for_each(|a| a.visit(f)),
+        }
+    }
+
+    /// Does the expression call a volatile function, here or in a subplan?
+    pub fn has_volatile(&self) -> bool {
+        let mut found = false;
+        self.visit(&mut |e| match e {
+            BExpr::Func { name, .. } => found |= is_volatile(name),
+            BExpr::InSub { sub, .. } | BExpr::AnyAll { sub, .. } | BExpr::Exists { sub, .. } | BExpr::ScalarSub(sub) => {
+                found |= sub.plan.has_volatile() || sub.hashed.as_ref().is_some_and(|h| h.plan.has_volatile() || h.outer_keys.iter().any(|k| k.has_volatile()))
+            }
+            _ => {}
+        });
+        found
+    }
+
     pub fn has_subplan(&self) -> bool {
         match self {
             BExpr::InSub { .. } | BExpr::Exists { .. } | BExpr::ScalarSub(_) | BExpr::AnyAll { .. } => true,
@@ -359,6 +436,17 @@ impl Plan {
     pub fn walk_cols(&self, base: usize, f: &mut dyn FnMut(usize, usize)) {
         self.for_each_expr(&mut |e| e.walk_cols(base, f));
         self.for_each_child(&mut |p| p.walk_cols(base, f));
+    }
+
+    /// Does any expression of the plan tree call a volatile function?
+    pub fn has_volatile(&self) -> bool {
+        let mut found = false;
+        self.for_each_expr(&mut |e| found |= e.has_volatile());
+        if let Plan::Aggregate { aggs, .. } = self {
+            found |= aggs.iter().filter_map(|a| a.filter.as_ref()).any(|e| e.has_volatile());
+        }
+        self.for_each_child(&mut |p| found |= p.has_volatile());
+        found
     }
 
     pub fn map_cols(&mut self, base: usize, f: &mut dyn FnMut(usize) -> usize) {
