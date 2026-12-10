@@ -644,6 +644,22 @@ impl<'a> Executor<'a> {
                 }
                 self.eval(e, env)?.as_bool()
             }
+            BExpr::InSub { expr, sub, negated } if !sub.correlated => {
+                // integer probe of a built all-integer set, without a Value
+                if let Some(set) = sub.in_set.get()
+                    && let Some(ints) = &set.ints
+                    && !set.vals.is_empty()
+                    && let Some(a) = int_val(expr, env)
+                {
+                    return Ok(match a {
+                        None => None,
+                        Some(i) if ints.contains(&i) => Some(!*negated),
+                        Some(_) if set.has_null => None,
+                        Some(_) => Some(*negated),
+                    });
+                }
+                self.eval(e, env)?.as_bool()
+            }
             BExpr::Like { expr, pattern, negated, ci: false } => {
                 if let (Some(Value::Text(sv)), Some(Value::Text(pv))) = (operand(expr, env), operand(pattern, env)) {
                     return Ok(Some(like_match(sv, pv)? != *negated));
@@ -912,30 +928,119 @@ impl<'a> Executor<'a> {
     }
 
     /// Hash set of an uncorrelated `IN (subquery)`'s values, built once.
-    fn in_set(&mut self, sub: &SubPlan, rows: &[Row]) -> Rc<InSet> {
-        if let Some(s) = sub.in_set.borrow().as_ref() {
-            return s.clone();
+    fn in_set<'s>(&mut self, sub: &'s SubPlan, env: &Env) -> Result<&'s InSet> {
+        if let Some(s) = sub.in_set.get() {
+            return Ok(s);
         }
-        let mut set = HashSet::with_capacity(rows.len());
+        let rows = self.first_col_values(&sub.plan, env)?;
         let mut has_null = false;
         let mut class = None;
         let mut mixed = false;
-        for r in rows {
-            let v = &r[0];
+        let mut all_int = true;
+        for v in &rows {
             if v.is_null() {
                 has_null = true;
                 continue;
             }
+            all_int &= matches!(v, Value::Int(_));
             let c = hash_class(v);
             if *class.get_or_insert(c) != c {
                 mixed = true;
                 break;
             }
-            set.insert(v.key_part());
         }
-        let s = Rc::new(InSet { set, has_null, class: if mixed { None } else { class } });
-        *sub.in_set.borrow_mut() = Some(s.clone());
-        s
+        let mut set = HashSet::new();
+        let mut ints = None;
+        if !mixed {
+            if all_int {
+                let mut is = HashSet::with_capacity_and_hasher(rows.len(), Default::default());
+                for v in &rows {
+                    if let Value::Int(i) = v {
+                        is.insert(*i);
+                    }
+                }
+                ints = Some(is);
+            } else {
+                set.reserve(rows.len());
+                for v in &rows {
+                    if !v.is_null() {
+                        set.insert(v.key_part());
+                    }
+                }
+            }
+        }
+        let s = InSet { vals: rows, set, ints, has_null, class: if mixed { None } else { class } };
+        let _ = sub.in_set.set(s);
+        Ok(sub.in_set.get().expect("in_set was just set"))
+    }
+
+    /// The first column of `plan`'s rows (a one-column subquery), computed
+    /// by parallel workers when the plan allows, without building rows.
+    fn first_col_values(&mut self, plan: &Plan, env: &Env) -> Result<Vec<Value>> {
+        if let Plan::Project { input, exprs } = plan
+            && exprs.len() == 1
+        {
+            let mut xs: Vec<&BExpr> = exprs.iter().collect();
+            if let Some(oid) = par_chain(input, &mut xs) {
+                self.prebuild_in_sets(oid, &xs);
+            }
+            if par_safe(&exprs[0])
+                && let Some(ps) = par_source(input)
+            {
+                let x = Shared(&exprs[0]);
+                let mask = Some(cols_used(exprs.iter()));
+                let parts = self.par_scan(&ps, mask, Vec::new, |ex, out: &mut Vec<Value>, r| {
+                    let x = *x.get();
+                    let e = Env { row: r, parent: None };
+                    out.push(match operand(x, &e) {
+                        Some(v) => v.clone(),
+                        None => ex.eval(x, &e)?,
+                    });
+                    Ok(())
+                })?;
+                if let Some(parts) = parts {
+                    return Ok(parts.into_iter().flatten().collect());
+                }
+            }
+        }
+        let mut out = Vec::new();
+        self.for_each_row(plan, Some(env), &mut |_, r| {
+            out.push(r[0].clone());
+            Ok(true)
+        })?;
+        Ok(out)
+    }
+
+    /// Build the hash sets of the uncorrelated `IN (subquery)`s in `exprs`
+    /// ahead of a parallel scan of `oid`, so that workers can probe them
+    /// (`par_safe` accepts an `IN` only once its set exists). A set is built
+    /// only when the scan will run in parallel and the subquery calls no
+    /// volatile function; if building fails the set stays unbuilt, and the
+    /// sequential evaluation meets the same error if (and when) it gets there.
+    fn prebuild_in_sets(&mut self, oid: Oid, exprs: &[&BExpr]) {
+        let mut subs = Vec::new();
+        for e in exprs {
+            e.visit(&mut |x| {
+                if let BExpr::InSub { sub, .. } = x
+                    && !sub.correlated
+                    && sub.in_set.get().is_none()
+                {
+                    subs.push(&**sub);
+                }
+            });
+        }
+        if subs.is_empty() {
+            return;
+        }
+        match self.st.scan_bounds(oid) {
+            Ok((lo, hi)) if parallel_workers(hi - lo) > 1 => {}
+            _ => return,
+        }
+        for sub in subs {
+            if !sub.plan.has_volatile() {
+                let _ = self.in_set(sub, &Env { row: EMPTY, parent: None });
+            }
+        }
     }
 
     fn sub_rows(&mut self, sub: &SubPlan, env: &Env) -> Result<Rc<Vec<Row>>> {
@@ -1067,26 +1172,15 @@ impl<'a> Executor<'a> {
             }
             BExpr::InSub { expr, sub, negated } => {
                 let v = self.eval(expr, env)?;
+                if !sub.correlated {
+                    return self.in_set(sub, env)?.probe(&v, *negated);
+                }
                 let rows = self.sub_rows(sub, env)?;
                 if rows.is_empty() {
                     return Ok(Value::Bool(*negated));
                 }
                 if v.is_null() {
                     return Ok(Value::Null);
-                }
-                if !sub.correlated && rows.len() > 8 {
-                    let set = self.in_set(sub, &rows);
-                    // Hash only when every value is of the same kind as `v`,
-                    // so that hash equality is exactly SQL equality.
-                    if set.class.is_some() && set.class == Some(hash_class(&v)) {
-                        return Ok(if set.set.contains(&v.key_part()) {
-                            Value::Bool(!*negated)
-                        } else if set.has_null {
-                            Value::Null
-                        } else {
-                            Value::Bool(*negated)
-                        });
-                    }
                 }
                 let mut saw_null = false;
                 for r in rows.iter() {
@@ -2005,6 +2099,42 @@ fn keys_eq<'v>(a: impl Iterator<Item = &'v Value>, b: impl Iterator<Item = &'v V
     a.zip(b).all(|(x, y)| key_eq(x, y))
 }
 
+impl InSet {
+    /// `v IN (rows)` (or NOT IN), with SQL's NULL rules.
+    fn probe(&self, v: &Value, negated: bool) -> Result<Value> {
+        if self.vals.is_empty() {
+            return Ok(Value::Bool(negated));
+        }
+        if v.is_null() {
+            return Ok(Value::Null);
+        }
+        let found = match (&self.ints, v) {
+            (Some(ints), Value::Int(i)) => Some(ints.contains(i)),
+            // hash only when every value is of the same kind as `v`, so that
+            // hash equality is exactly SQL equality
+            _ if self.class == Some(hash_class(v)) => Some(match &self.ints {
+                Some(ints) => matches!(v.key_part(), crate::types::KeyPart::Num(i) if ints.contains(&i)),
+                None => self.set.contains(&v.key_part()),
+            }),
+            _ => None,
+        };
+        match found {
+            Some(true) => return Ok(Value::Bool(!negated)),
+            Some(false) => return Ok(if self.has_null { Value::Null } else { Value::Bool(negated) }),
+            None => {}
+        }
+        let mut saw_null = false;
+        for x in &self.vals {
+            match v.sql_cmp(x)? {
+                Some(Ordering::Equal) => return Ok(Value::Bool(!negated)),
+                None => saw_null = true,
+                _ => {}
+            }
+        }
+        Ok(if saw_null { Value::Null } else { Value::Bool(negated) })
+    }
+}
+
 /// Kinds of values whose `key_part` equality matches SQL `=` within the kind
 /// (integers and numerics compare exactly with each other).
 fn hash_class(v: &Value) -> u8 {
@@ -2600,7 +2730,9 @@ fn par_safe(e: &BExpr) -> bool {
         BExpr::Unary { expr, .. } | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Cast { expr, .. } => par_safe(expr),
         BExpr::Binary { left, right, .. } | BExpr::IsDistinct { left, right, .. } => par_safe(left) && par_safe(right),
         BExpr::InList { expr, list, .. } => par_safe(expr) && list.iter().all(par_safe),
-        BExpr::InSub { .. } | BExpr::Exists { .. } | BExpr::ScalarSub(_) | BExpr::AnyAll { .. } => false,
+        // an uncorrelated IN whose hash set is built is only read
+        BExpr::InSub { expr, sub, .. } => !sub.correlated && sub.in_set.get().is_some() && par_safe(expr),
+        BExpr::Exists { .. } | BExpr::ScalarSub(_) | BExpr::AnyAll { .. } => false,
         BExpr::Like { expr, pattern, .. } => par_safe(expr) && par_safe(pattern),
         BExpr::Case { operand, whens, else_expr } => {
             operand.as_deref().is_none_or(par_safe)
@@ -2667,6 +2799,23 @@ fn par_source(plan: &Plan) -> Option<ParSrc<'_>> {
                 }),
                 ..s
             })
+        }
+        _ => None,
+    }
+}
+
+/// The scanned table and the expressions of a plan shaped like `par_source`
+/// accepts (without its `par_safe` checks), for `prebuild_in_sets`.
+fn par_chain<'p>(plan: &'p Plan, out: &mut Vec<&'p BExpr>) -> Option<Oid> {
+    match plan {
+        Plan::SeqScan { oid, with_tid: false, .. } => Some(*oid),
+        Plan::Filter { input, pred } => {
+            out.push(pred);
+            par_chain(input, out)
+        }
+        Plan::HashJoin { left, lkeys, extra, .. } => {
+            out.extend(lkeys.iter().chain(extra.iter()));
+            par_chain(left, out)
         }
         _ => None,
     }
@@ -2938,6 +3087,19 @@ impl<'a> Executor<'a> {
     /// the plan shape is not supported, or (unless `bare_ok`) if the plan is
     /// a bare table scan that is not worth threads.
     fn par_row_parts(&mut self, plan: &Plan, bare_ok: bool) -> Result<Option<Vec<Vec<Row>>>> {
+        {
+            let mut xs = Vec::new();
+            let src = match plan {
+                Plan::Project { input, exprs } => {
+                    xs.extend(exprs.iter());
+                    &**input
+                }
+                p => p,
+            };
+            if let Some(oid) = par_chain(src, &mut xs) {
+                self.prebuild_in_sets(oid, &xs);
+            }
+        }
         let (src, exprs): (&Plan, Option<&Vec<BExpr>>) = match plan {
             Plan::Project { input, exprs } if exprs.iter().all(par_safe) => (input, Some(exprs)),
             Plan::Project { .. } => return Ok(None),
@@ -2996,6 +3158,8 @@ impl<'a> Executor<'a> {
             },
             _ => return Ok(None),
         };
+        let xs: Vec<&BExpr> = pred.into_iter().chain(assigns.iter().map(|(_, e)| e)).collect();
+        self.prebuild_in_sets(oid, &xs);
         // the tid column (ncols) is not stored in the tuple
         let reads_tid = |e: &BExpr| cols_used(std::iter::once(e)).iter().skip(ncols).any(|&u| u);
         if pred.is_some_and(|p| !par_safe(p) || reads_tid(p)) || assigns.iter().any(|(_, e)| !par_safe(e) || reads_tid(e)) {
@@ -3221,6 +3385,12 @@ impl<'a> Executor<'a> {
     /// sequence for the hash-order emulation, so the result equals
     /// `aggregate`'s. None if the plan shape or an aggregate is not supported.
     fn par_aggregate(&mut self, input: &Plan, groups: &[BExpr], aggs: &[AggSpec], lookups: &mut Vec<usize>) -> Result<Option<Vec<Row>>> {
+        {
+            let mut xs: Vec<&BExpr> = groups.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(a.filter.iter()))).collect();
+            if let Some(oid) = par_chain(input, &mut xs) {
+                self.prebuild_in_sets(oid, &xs);
+            }
+        }
         if !groups.iter().all(par_safe)
             || !aggs.iter().all(|a| mergeable(a) && a.args.iter().chain(a.filter.iter()).all(par_safe))
         {

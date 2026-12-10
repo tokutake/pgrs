@@ -910,7 +910,7 @@ impl<'a> Planner<'a> {
         let r = self.plan_query(q);
         let (_, correlated) = self.sub_frames.pop().unwrap();
         let pq = r?;
-        Ok((SubPlan { plan: pq.plan, correlated, cache: RefCell::new(None), hashed: None, in_set: RefCell::new(None) }, pq.cols))
+        Ok((SubPlan { plan: pq.plan, correlated, cache: RefCell::new(None), hashed: None, in_set: std::sync::OnceLock::new() }, pq.cols))
     }
 
     // ------------------------------------------------------------ queries
