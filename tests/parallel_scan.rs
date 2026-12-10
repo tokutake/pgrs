@@ -155,6 +155,13 @@ const OPERATOR_QUERIES: &[&str] = &[
     "select note, id from t where id % 3 = 0 order by note, v desc",
     "select id, v % 13 from t order by 2",
     "select id from t order by b, f desc",
+    // single integer keys are radix-sorted over all parts at once
+    "select id, g - v from t order by g - v desc",
+    "select id, v from t where id % 4 <> 1 order by nullif(v % 50, 3) desc nulls first",
+    "select id, v from t order by case when id % 11 = 0 then null else v * 1000003 end nulls first",
+    // parts with only NULL keys next to parts with numeric keys
+    "select id, a from t order by case when id > 30000 then a end",
+    "select id, a from t order by case when id < 3000 then a end desc",
     // many groups: the merge of partial groups runs on several threads
     "select v, count(*), sum(a), min(note) from t group by v",
     "select v % 3000, g % 2, count(*) from t group by 1, 2",

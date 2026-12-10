@@ -185,6 +185,20 @@ impl<'a> Executor<'a> {
                 }
                 let mut kvals: Vec<Value> = Vec::new();
                 let mut rows: Vec<Row> = Vec::new();
+                // A projection builds owned rows; with column keys (which
+                // cannot fail) take them as they are instead of copying.
+                if matches!(**input, Plan::Project { .. })
+                    && keys.iter().all(|k| matches!(k.expr, BExpr::Col { depth: 0, .. } | BExpr::Const(_)))
+                {
+                    let rows = self.exec(input, env)?;
+                    kvals.reserve(rows.len() * keys.len());
+                    for r in &rows {
+                        self.push_sort_keys(keys, r, env, &mut kvals)?;
+                    }
+                    let perm = sort_perm(keys, &kvals, rows.len());
+                    let mut rows = rows;
+                    return Ok(perm.into_iter().map(|i| std::mem::take(&mut rows[i as usize])).collect());
+                }
                 self.for_each_row(input, env, &mut |ex, r| {
                     ex.push_sort_keys(keys, r, env, &mut kvals)?;
                     rows.push(r.to_vec());
@@ -1865,19 +1879,17 @@ fn row_key<'a>(vals: impl Iterator<Item = &'a Value>) -> HKey {
 fn sort_perm(keys: &[SortKey], kvals: &[Value], n: usize) -> Vec<u32> {
     if let [k] = keys {
         if kvals.iter().all(|v| matches!(v, Value::Int(_) | Value::Null)) {
-            let mut packed: Vec<(u8, u64, u32)> = kvals
-                .iter()
-                .enumerate()
-                .map(|(i, v)| match v {
-                    Value::Int(x) => {
-                        let c = (*x as u64) ^ (1 << 63);
-                        (1, if k.asc { c } else { !c }, i as u32)
-                    }
-                    _ => (if k.nulls_first { 0 } else { 2 }, 0, i as u32),
-                })
-                .collect();
-            packed.sort_unstable();
-            return packed.into_iter().map(|(_, _, i)| i).collect();
+            let mut nulls: Vec<u32> = Vec::new();
+            let mut packed: Vec<(u64, u32)> = Vec::with_capacity(kvals.len());
+            for (i, v) in kvals.iter().enumerate() {
+                match v {
+                    Value::Int(x) => packed.push((pack_int(*x, k.asc), i as u32)),
+                    _ => nulls.push(i as u32),
+                }
+            }
+            radix_sort(&mut packed);
+            let sorted = packed.into_iter().map(|(_, i)| i);
+            return if k.nulls_first { nulls.into_iter().chain(sorted).collect() } else { sorted.chain(nulls).collect() };
         }
     }
     let nk = keys.len();
@@ -1887,6 +1899,51 @@ fn sort_perm(keys: &[SortKey], kvals: &[Value], n: usize) -> Vec<u32> {
         cmp_keys(keys, &kvals[a..a + nk], &kvals[b..b + nk])
     });
     perm
+}
+
+/// An integer as a u64 whose unsigned order is the sort order.
+#[inline]
+fn pack_int(x: i64, asc: bool) -> u64 {
+    let c = (x as u64) ^ (1 << 63);
+    if asc { c } else { !c }
+}
+
+fn unpack_int(c: u64, asc: bool) -> i64 {
+    ((if asc { c } else { !c }) ^ (1 << 63)) as i64
+}
+
+/// Stable LSD radix sort on the u64 key, one byte per pass; passes where
+/// every key has the same byte are skipped.
+fn radix_sort(v: &mut Vec<(u64, u32)>) {
+    let n = v.len();
+    if n < 256 {
+        v.sort_by_key(|&(k, _)| k);
+        return;
+    }
+    let mut counts = [[0usize; 256]; 8];
+    for &(k, _) in v.iter() {
+        for (b, c) in counts.iter_mut().enumerate() {
+            c[((k >> (b * 8)) & 0xff) as usize] += 1;
+        }
+    }
+    let mut buf: Vec<(u64, u32)> = vec![(0, 0); n];
+    for (b, c) in counts.iter().enumerate() {
+        if c.iter().any(|&x| x == n) {
+            continue;
+        }
+        let mut pos = [0usize; 256];
+        let mut sum = 0;
+        for d in 0..256 {
+            pos[d] = sum;
+            sum += c[d];
+        }
+        for &e in v.iter() {
+            let d = ((e.0 >> (b * 8)) & 0xff) as usize;
+            buf[pos[d]] = e;
+            pos[d] += 1;
+        }
+        std::mem::swap(v, &mut buf);
+    }
 }
 
 fn cmp_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
@@ -2743,15 +2800,25 @@ impl<'a> Executor<'a> {
             return Ok(None); // a bare scan is a plain copy; not worth threads
         }
         let mask = exprs.map(|x| cols_used(x.iter()));
+        // without a filter every visible row comes out: size the parts for it
+        let cap = if ps.preds.is_empty() && ps.join.is_none() {
+            let (lo, hi) = self.st.scan_bounds(ps.oid)?;
+            (hi - lo) / parallel_workers(hi - lo).max(1) + 1
+        } else {
+            0
+        };
         let exprs = Shared(exprs);
-        self.par_scan(&ps, mask, Vec::new, |ex, out: &mut Vec<Row>, r| {
+        self.par_scan(&ps, mask, || Vec::with_capacity(cap), |ex, out: &mut Vec<Row>, r| {
             match *exprs.get() {
                 None => out.push(r.to_vec()),
                 Some(xs) => {
                     let e = Env { row: r, parent: None };
                     let mut nr = Vec::with_capacity(xs.len());
                     for x in xs {
-                        nr.push(ex.eval(x, &e)?);
+                        nr.push(match operand(x, &e) {
+                            Some(v) => v.clone(),
+                            None => ex.eval(x, &e)?,
+                        });
                     }
                     out.push(nr);
                 }
@@ -2881,15 +2948,89 @@ impl<'a> Executor<'a> {
     fn par_sort(&self, mut parts: Vec<Vec<Row>>, keys: &[SortKey]) -> Result<Vec<Row>> {
         let flags: Vec<(bool, bool)> = keys.iter().map(|k| (k.asc, k.nulls_first)).collect();
         let sk = Shared(keys);
-        let runs: Vec<(Vec<Value>, Vec<u32>)> = self.par_run(parts.len(), |ex, p| {
+        // A single integer key is packed by the workers and radix-sorted once
+        // over all parts; other keys are sorted per part and merged.
+        enum Run {
+            Int(Vec<(u64, u32)>, Vec<u32>),
+            Gen(Vec<Value>, Vec<u32>),
+        }
+        let runs: Vec<Run> = self.par_run(parts.len(), |ex, p| {
             let keys = *sk.get();
-            let mut kv = Vec::with_capacity(parts[p].len() * keys.len());
-            for r in &parts[p] {
+            let part = &parts[p];
+            if let [k] = keys {
+                let mut packed = Vec::with_capacity(part.len());
+                let mut nulls = Vec::new();
+                let mut kb = Vec::with_capacity(1);
+                let mut all_int = true;
+                for (i, r) in part.iter().enumerate() {
+                    kb.clear();
+                    ex.push_sort_keys(keys, r, None, &mut kb)?;
+                    match kb[0] {
+                        Value::Int(x) => packed.push((pack_int(x, k.asc), i as u32)),
+                        Value::Null => nulls.push(i as u32),
+                        _ => {
+                            all_int = false;
+                            break;
+                        }
+                    }
+                }
+                if all_int {
+                    return Ok(Run::Int(packed, nulls));
+                }
+            }
+            let mut kv = Vec::with_capacity(part.len() * keys.len());
+            for r in part {
                 ex.push_sort_keys(keys, r, None, &mut kv)?;
             }
-            let perm = sort_perm(keys, &kv, parts[p].len());
-            Ok((kv, perm))
+            let perm = sort_perm(keys, &kv, part.len());
+            Ok(Run::Gen(kv, perm))
         })?;
+        if let [k] = keys {
+            if runs.iter().all(|r| matches!(r, Run::Int(..))) {
+                // parts are in scan order, so global row numbers keep stability
+                let total: usize = parts.iter().map(|p| p.len()).sum();
+                let mut packed: Vec<(u64, u32)> = Vec::with_capacity(total);
+                let mut nulls: Vec<u32> = Vec::new();
+                let mut base = Vec::with_capacity(parts.len());
+                let mut n = 0u32;
+                for (run, part) in runs.iter().zip(&parts) {
+                    if let Run::Int(pk, nl) = run {
+                        packed.extend(pk.iter().map(|&(c, i)| (c, n + i)));
+                        nulls.extend(nl.iter().map(|&i| n + i));
+                    }
+                    base.push(n);
+                    n += part.len() as u32;
+                }
+                drop(runs);
+                radix_sort(&mut packed);
+                let sorted = packed.into_iter().map(|(_, g)| g);
+                let order: Vec<u32> = if k.nulls_first { nulls.into_iter().chain(sorted).collect() } else { sorted.chain(nulls).collect() };
+                return Ok(order
+                    .into_iter()
+                    .map(|g| {
+                        let p = base.partition_point(|&b| b <= g) - 1;
+                        std::mem::take(&mut parts[p][(g - base[p]) as usize])
+                    })
+                    .collect());
+            }
+        }
+        let runs: Vec<(Vec<Value>, Vec<u32>)> = runs
+            .into_iter()
+            .zip(&parts)
+            .map(|(run, part)| match run {
+                Run::Gen(kv, perm) => (kv, perm),
+                Run::Int(pk, nl) => {
+                    // mixed key types across parts: back to values
+                    let mut kv = vec![Value::Null; part.len()];
+                    for (c, i) in pk {
+                        kv[i as usize] = Value::Int(unpack_int(c, keys[0].asc));
+                    }
+                    drop(nl);
+                    let perm = sort_perm(keys, &kv, part.len());
+                    (kv, perm)
+                }
+            })
+            .collect();
         let nk = flags.len();
         // single integer key everywhere: compare packed keys
         let packed: Option<Vec<Vec<(u8, u64)>>> = if nk == 1 {
