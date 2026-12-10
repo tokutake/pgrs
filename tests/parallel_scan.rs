@@ -32,7 +32,7 @@ fn table(s: &mut Session) {
 }
 
 fn both(s: &mut Session, sql: &str) -> (Result<Vec<String>, String>, Result<Vec<String>, String>) {
-    let mut get = |s: &mut Session| -> Result<Vec<String>, String> {
+    let get = |s: &mut Session| -> Result<Vec<String>, String> {
         let mut res = s.execute(sql);
         match res.pop().unwrap() {
             Ok(_) => Ok(flat(s, sql)),
@@ -120,5 +120,80 @@ fn min_max_ties_keep_the_last_value() {
     for q in ["select min(x), max(x) from m", "select id % 2, min(x), max(x), sum(x), avg(x) from m group by 1"] {
         let (seq, par) = both(&mut s, q);
         assert_eq!(seq, par, "{q}");
+    }
+}
+
+/// Hash joins probed by parallel workers, DISTINCT with a parallel hash
+/// partitioned duplicate check, parallel sorts, and the merge of many
+/// partial groups split among threads.
+const OPERATOR_QUERIES: &[&str] = &[
+    // inner and left joins against a small table (unmatched and NULL keys)
+    "select d.label, count(*), sum(t.a) from t join d on t.g = d.id group by d.label",
+    "select t.id, d.label from t join d on t.g = d.id where t.v < 300",
+    "select t.id, d.label, d.k from t left join d on t.g = d.id where t.id % 97 = 0",
+    "select count(*), count(d.id) from t left join d on t.g = d.id",
+    "select count(*) from t left join d on t.g = d.id where d.id is null",
+    // expression keys, extra join condition, filter above the join
+    "select count(*), sum(t.v) from t join d on t.g + 1 = d.k and t.v > d.id",
+    "select t.id, d.k from t join d on t.g = d.id and d.label like '%1%' where t.v % 5 = 0 and d.k > 3",
+    // large self join
+    "select count(*), min(a.id), max(b.id) from t a join t b on a.id = b.v",
+    "select a.id, b.note from t a join t b on a.v = b.id where a.g = 7",
+    // errors inside the probe come from the first failing row
+    "select count(*) from t join d on t.g = d.id where 10 / (t.id - 39000) > 0",
+    // DISTINCT
+    "select distinct v % 5000 from t",
+    "select distinct g, b from t",
+    "select count(*) from (select distinct v % 20000, note from t) s",
+    "select distinct on (g) g, id, v from t",
+    "select distinct a from t where id > 100",
+    // sorts: integer keys with ties and NULLs, several keys, text, descending
+    "select id, v from t order by v",
+    "select id, g from t order by g desc, id",
+    "select id, a from t order by a nulls first",
+    "select id, a from t order by a desc nulls last",
+    "select note, id from t where id % 3 = 0 order by note, v desc",
+    "select id, v % 13 from t order by 2",
+    "select id from t order by b, f desc",
+    // many groups: the merge of partial groups runs on several threads
+    "select v, count(*), sum(a), min(note) from t group by v",
+    "select v % 3000, g % 2, count(*) from t group by 1, 2",
+    "select note, count(*) from t group by note having count(*) > 40",
+];
+
+#[test]
+fn parallel_operators_match_sequential() {
+    let mut s = session();
+    table(&mut s);
+    exec(&mut s, "create table d (id int, label text, k int)");
+    let dims: Vec<String> = (0..150)
+        .map(|i| if i % 13 == 0 { format!("(null, 'none{i}', {i})") } else { format!("({i}, 'lbl{}', {})", i % 40, i % 7) })
+        .collect();
+    exec(&mut s, &format!("insert into d values {}", dims.join(",")));
+    // duplicate build-side keys: each probe row matches several rows, in order
+    exec(&mut s, "insert into d values (5, 'dup5a', 1), (5, 'dup5b', 2), (7, 'dup7', 3)");
+    let check = |s: &mut Session| {
+        for q in OPERATOR_QUERIES {
+            set_parallel_workers(Some(1));
+            let seq = flat_or_err(s, q);
+            set_parallel_workers(Some(4));
+            let before = parallel_scans();
+            let par = flat_or_err(s, q);
+            assert!(parallel_scans() > before, "not parallel: {q}");
+            set_parallel_workers(None);
+            assert_eq!(seq, par, "{q}");
+        }
+    };
+    check(&mut s);
+    exec(&mut s, "update t set v = v + 1 where id % 5 = 1");
+    exec(&mut s, "delete from d where id % 9 = 4");
+    check(&mut s);
+}
+
+fn flat_or_err(s: &mut Session, sql: &str) -> Result<Vec<String>, String> {
+    let mut res = s.execute(sql);
+    match res.pop().unwrap() {
+        Ok(_) => Ok(flat(s, sql)),
+        Err(e) => Err(format!("{} {}", e.code, e)),
     }
 }
