@@ -1,5 +1,40 @@
 # 処理速度の比較結果
 
+## 2026-12-10 (9): インデックス順の走査 (ORDER BY 整数列 LIMIT と min/max)
+
+`select * from bench_t order by id limit 10` や `select max(id) from bench_t` のように、インデックスのある整数列で並べて先頭だけを取るクエリと、
+その列の `min`/`max` は、これまで表全体を読んでソート (または集約) していました。PostgreSQL はこれをインデックスの順序走査 (Limit + Index Scan、
+min/max は MinMaxAgg による書き換え) で数行だけ読んで返します。同じことをするようにしました。
+
+### 通信を含まない測定 (`examples/microbench.rs`、10 万行、各 15 回実行した最小値)
+
+| クエリ | 変更前 | 変更後 | 倍率 |
+|---|---:|---:|---:|
+| `select * from bench_t order by id limit 10` | 2.050 ms | 0.005 ms | 約 400 倍 |
+| `select * from bench_t order by id desc limit 10` | 14.020 ms | 0.005 ms | 約 2800 倍 |
+| `select max(id) from bench_t` | 0.806 ms | 0.003 ms | 約 270 倍 |
+| `select min(id) from bench_t` | 0.758 ms | 0.003 ms | 約 250 倍 |
+| `select id, val from bench_t where id > 50000 order by id limit 5` | 3.249 ms | 0.005 ms | 約 650 倍 |
+
+ほかのクエリは実行経路が変わっておらず、差は測定のぶれの範囲でした。
+
+### 変えたこと
+
+1. **ORDER BY <整数列> LIMIT**: 1 つの表 (条件の有無は問わない) を 1 つの整数列で並べ、LIMIT があり、その列だけの索引があるときは、
+   索引をキーの順 (DESC なら逆順) にたどり、可視で条件を満たす行を LIMIT + OFFSET 件集めたところで止めます。
+   同じキーの行は tid の順 (逐次スキャンの順) に返すので、従来の安定ソートと同じ順序です。
+   NULL は昇順で最後、降順で最初で、PostgreSQL の既定と同じです。`NULLS FIRST`/`NULLS LAST` で既定と逆にしたときは、索引に NULL がなければ使います。
+2. **条件からの範囲**: `id > 50000` のように列と整数定数を比べる AND の項から範囲を求め、索引のその範囲だけをたどります (条件はそのまま全部再評価します)。
+3. **min/max**: GROUP BY なしで、すべての集約がインデックスのある整数列の `min`/`max` のときは、索引の端から最初の可視で条件を満たす非 NULL の値を取ります。
+4. **一般の経路に戻る条件**: 条件で多くの行が落ちて、たどった行数が表の 1/32 (最低 1024 行) を超えたときは、従来の全件読みに戻ります
+   (索引の順と関係のない条件で条件に合う行がほとんどない最悪の場合 `where val = 17 order by id limit 3` でも、従来の 1.0〜1.2 倍程度です)。`random()` などの volatile 関数を含むときは使いません。
+5. **テスト**: `tests/index_order.rs` に、索引のある表と、同じ行を同じ順で持つ索引のない表 (`create table u as select * from t`) で、
+   同じクエリの結果が同じになることを確かめるテスト (主キー・重複と NULL のある索引・bigint の両端、ASC/DESC、NULLS FIRST/LAST、OFFSET、
+   範囲条件、索引と関係のない条件、更新・削除後、トランザクション内、別セッションの未コミットの変更が見えないこと) を足しました。
+   わざと向きを逆にするとこのテストが失敗することも確かめています。
+
+---
+
 ## 2026-12-10 (8): 整数キー 1 つの DISTINCT の高速経路
 
 前回の時点で最も遅かったクエリのひとつ `distinct` (`select count(*) from (select distinct val % 50000 from bench_t) s`、約 5 万種類) を対象にしました。

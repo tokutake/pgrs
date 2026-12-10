@@ -543,6 +543,68 @@ impl Storage {
         Ok(Some(tids))
     }
 
+    /// The single-column index on integer column `col` usable for an ordered
+    /// walk: (index number, whether it holds a NULL key, live tuple count).
+    pub fn int_order_index(&self, oid: Oid, col: usize) -> Option<(usize, bool, usize)> {
+        let rel = self.rel(oid).ok()?;
+        if !matches!(rel.def.columns.get(col)?.ty, crate::types::DataType::Int2 | crate::types::DataType::Int4 | crate::types::DataType::Int8) {
+            return None;
+        }
+        let ii = rel.heap.indexes.iter().position(|i| i.columns.len() == 1 && i.columns[0] == col)?;
+        let has_null = rel.heap.indexes[ii].map.contains_key(&Key(vec![Value::Null]));
+        Some((ii, has_null, rel.heap.tuples.len()))
+    }
+
+    /// Visible tuples of a single integer index in key order (descending
+    /// when `desc`; NULL keys sort last ascending, first descending), with
+    /// equal keys in tid order, like a stable sort of a sequential scan.
+    /// `lo..=hi` limits the integer keys; NULL keys are skipped when a
+    /// bound is given.
+    pub fn index_ordered<'s>(
+        &'s self,
+        oid: Oid,
+        index_no: usize,
+        lo: Option<i64>,
+        hi: Option<i64>,
+        desc: bool,
+        snap: &'s Snapshot,
+    ) -> Result<Box<dyn Iterator<Item = (Tid, &'s [Value])> + 's>> {
+        use std::ops::Bound;
+        let rel = self.rel(oid)?;
+        let idx = &rel.heap.indexes[index_no];
+        if let (Some(l), Some(h)) = (lo, hi) {
+            if l > h {
+                return Ok(Box::new(std::iter::empty()));
+            }
+        }
+        let b = |v: Option<i64>| v.map_or(Bound::Unbounded, |v| Bound::Included(Key(vec![Value::Int(v)])));
+        // with a lower bound only, stop before the NULL keys
+        let hi_b = match (lo, hi) {
+            (Some(_), None) => Bound::Excluded(Key(vec![Value::Null])),
+            _ => b(hi),
+        };
+        let range = idx.map.range((b(lo), hi_b));
+        let keys: Box<dyn Iterator<Item = (&Key, &heap::TidList)>> = if desc { Box::new(range.rev()) } else { Box::new(range) };
+        let clog = &self.clog;
+        let tuples = &rel.heap.tuples;
+        Ok(Box::new(keys.flat_map(move |(_, t)| {
+            let s = t.as_slice();
+            let sorted = s.is_sorted();
+            let owned: Vec<Tid> = if sorted {
+                Vec::new()
+            } else {
+                let mut v = s.to_vec();
+                v.sort_unstable();
+                v
+            };
+            (0..s.len()).filter_map(move |i| {
+                let tid = if sorted { s[i] } else { owned[i] };
+                let t = tuples.get(&tid)?;
+                snap.visible(t, clog).then_some((tid, t.values.as_slice()))
+            })
+        })))
+    }
+
     /// Visible tuples with the given tids (skipping any that are gone).
     pub fn fetch_visible<'a>(&'a self, oid: Oid, tids: &'a [Tid], snap: &'a Snapshot) -> Result<impl Iterator<Item = (Tid, &'a [Value])> + 'a> {
         let rel = self.rel(oid)?;

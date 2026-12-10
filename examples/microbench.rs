@@ -63,6 +63,13 @@ fn main() {
         ("in_sub_big", "select count(*) from bench_t a where a.val in (select b.id from bench_t b where b.id < 20000)"),
         ("in_list", "select count(*) from bench_t where id in (1,2,3,4,5,6,7,8,9,10)"),
         ("pk_range", "select count(*) from bench_t where id between 1000 and 1100"),
+        ("pk_order_limit", "select * from bench_t order by id limit 10"),
+        ("pk_order_desc_limit", "select * from bench_t order by id desc limit 10"),
+        ("pk_max", "select max(id) from bench_t"),
+        ("pk_min", "select min(id) from bench_t"),
+        ("count_all", "select count(*) from bench_t"),
+        ("pk_range_order", "select id, val from bench_t where id > 50000 order by id limit 5"),
+        ("pk_order_sparse", "select id, val from bench_t where val = 17 order by id limit 3"),
     ] {
         if !filter.is_empty() && !name.contains(&filter) {
             continue;

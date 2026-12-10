@@ -232,6 +232,9 @@ impl<'a> Executor<'a> {
                 let (lim, off) = self.limit_offset(limit.as_ref(), offset.as_ref(), env)?;
                 if let (Some(n), Plan::Sort { input: sinput, keys }) = (lim, &**input) {
                     if n > 0 {
+                        if let Some(rows) = self.index_top_n(sinput, keys, n.saturating_add(off), off, env)? {
+                            return Ok(rows);
+                        }
                         return self.top_n(sinput, keys, n.saturating_add(off), off, env);
                     }
                 }
@@ -703,6 +706,118 @@ impl<'a> Executor<'a> {
         Ok(())
     }
 
+    /// ORDER BY <integer column> LIMIT over one table with an index on that
+    /// column: walk the index in order and stop after `k` rows that pass the
+    /// filter, instead of reading and sorting the whole table (PostgreSQL's
+    /// ordered index scan under a Limit). Equal keys come in tid order, so
+    /// the rows are those of a stable sort. None when the shape does not fit,
+    /// or when a filter rejects so many rows that the walk gives up.
+    fn index_top_n(&mut self, input: &Plan, keys: &[SortKey], k: usize, off: usize, env: Option<&Env>) -> Result<Option<Vec<Row>>> {
+        let [key] = keys else { return Ok(None) };
+        let BExpr::Col { depth: 0, idx: j } = key.expr else { return Ok(None) };
+        let Plan::Project { input: pin, exprs } = input else { return Ok(None) };
+        let Some(&BExpr::Col { depth: 0, idx: col }) = exprs.get(j) else { return Ok(None) };
+        let (scan, pred) = match &**pin {
+            Plan::Filter { input, pred } => (&**input, Some(pred)),
+            p => (p, None),
+        };
+        let Plan::SeqScan { oid, with_tid: false, .. } = scan else { return Ok(None) };
+        if pin.has_volatile() || exprs.iter().any(|e| e.has_volatile()) {
+            return Ok(None);
+        }
+        let Some((ii, has_null, live)) = self.st.int_order_index(*oid, col) else { return Ok(None) };
+        // index order puts NULLs last ascending and first descending
+        if has_null && key.nulls_first == key.asc {
+            return Ok(None);
+        }
+        let (lo, hi) = pred.map_or((None, None), |p| int_bounds(p, col));
+        let budget = if pred.is_some() { (live / 32).max(1024).max(k.saturating_mul(8)) } else { usize::MAX };
+        let st = self.st;
+        let snap = self.snap.clone();
+        let mut out: Vec<Row> = Vec::with_capacity(k.min(1024));
+        let mut seen = 0usize;
+        let mut visited = 0usize;
+        for (_, vals) in st.index_ordered(*oid, ii, lo, hi, !key.asc, &snap)? {
+            visited += 1;
+            if visited > budget {
+                return Ok(None);
+            }
+            let e = Env { row: vals, parent: env };
+            if let Some(p) = pred {
+                if !self.eval_bool(p, &e)? {
+                    continue;
+                }
+            }
+            seen += 1;
+            if seen <= off {
+                continue;
+            }
+            let mut row = Vec::with_capacity(exprs.len());
+            for x in exprs {
+                row.push(self.eval(x, &e)?);
+            }
+            out.push(row);
+            if seen >= k {
+                break;
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// min/max of integer columns of one table, each with an index on its
+    /// column, with no grouping: the first visible row (passing the filter)
+    /// at the matching end of the index (PostgreSQL's MinMaxAgg path).
+    fn index_minmax(&mut self, input: &Plan, aggs: &[AggSpec], env: Option<&Env>) -> Result<Option<Row>> {
+        if aggs.is_empty() {
+            return Ok(None);
+        }
+        let (scan, pred) = match input {
+            Plan::Filter { input, pred } => (&**input, Some(pred)),
+            p => (p, None),
+        };
+        let Plan::SeqScan { oid, with_tid: false, .. } = scan else { return Ok(None) };
+        if input.has_volatile() {
+            return Ok(None);
+        }
+        let mut plan = Vec::with_capacity(aggs.len());
+        for a in aggs {
+            let desc = match a.func {
+                AggFunc::Min => false,
+                AggFunc::Max => true,
+                _ => return Ok(None),
+            };
+            let ([BExpr::Col { depth: 0, idx: col }], None) = (a.args.as_slice(), &a.filter) else { return Ok(None) };
+            let Some((ii, _, live)) = self.st.int_order_index(*oid, *col) else { return Ok(None) };
+            plan.push((*col, ii, desc, live));
+        }
+        let st = self.st;
+        let snap = self.snap.clone();
+        let mut row = Vec::with_capacity(aggs.len());
+        for (col, ii, desc, live) in plan {
+            let (mut lo, hi) = pred.map_or((None, None), |p| int_bounds(p, col));
+            if lo.is_none() && hi.is_none() {
+                // skip the NULL keys (they do not count)
+                lo = Some(i64::MIN);
+            }
+            let budget = if pred.is_some() { (live / 32).max(1024) } else { usize::MAX };
+            let mut found = Value::Null;
+            for (visited, (_, vals)) in st.index_ordered(*oid, ii, lo, hi, desc, &snap)?.enumerate() {
+                if visited >= budget {
+                    return Ok(None);
+                }
+                if let Some(p) = pred {
+                    if !self.eval_bool(p, &Env { row: vals, parent: env })? {
+                        continue;
+                    }
+                }
+                found = vals[col].clone();
+                break;
+            }
+            row.push(found);
+        }
+        Ok(Some(row))
+    }
+
     /// ORDER BY ... LIMIT: keep only the first `k` rows in sort order (stable,
     /// so the result equals a full stable sort followed by LIMIT/OFFSET).
     fn top_n(&mut self, input: &Plan, keys: &[SortKey], k: usize, off: usize, env: Option<&Env>) -> Result<Vec<Row>> {
@@ -900,6 +1015,11 @@ impl<'a> Executor<'a> {
     }
 
     fn aggregate(&mut self, input: &Plan, groups: &[BExpr], aggs: &[AggSpec], env: Option<&Env>, lookups: &mut Vec<usize>) -> Result<Vec<Row>> {
+        if groups.is_empty() {
+            if let Some(row) = self.index_minmax(input, aggs, env)? {
+                return Ok(vec![row]);
+            }
+        }
         if env.is_none() {
             if let Some(out) = self.par_aggregate(input, groups, aggs, lookups)? {
                 return Ok(out);
@@ -4007,4 +4127,77 @@ impl<'a> Executor<'a> {
         }
         Ok(groups.into_iter().map(|(_, r)| r).collect())
     }
+}
+
+/// Integer bounds `lo..=hi` on column `col` implied by the top-level AND
+/// terms of `pred` that compare the column with an integer constant. The
+/// predicate is still evaluated on every row, so the bounds only narrow.
+fn int_bounds(pred: &BExpr, col: usize) -> (Option<i64>, Option<i64>) {
+    fn const_int(e: &BExpr) -> Option<i64> {
+        match e {
+            BExpr::Const(Value::Int(i)) => Some(*i),
+            BExpr::Cast { expr, ty: DataType::Int2 | DataType::Int4 | DataType::Int8 } => match &**expr {
+                BExpr::Const(Value::Int(i)) => Some(*i),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn walk(e: &BExpr, col: usize, lo: &mut Option<i64>, hi: &mut Option<i64>) {
+        let BExpr::Binary { op, left, right, .. } = e else { return };
+        if *op == BinaryOp::And {
+            walk(left, col, lo, hi);
+            walk(right, col, lo, hi);
+            return;
+        }
+        let is_col = |e: &BExpr| matches!(e, BExpr::Col { depth: 0, idx } if *idx == col);
+        let (op, v) = match (is_col(left), is_col(right)) {
+            (true, false) => match const_int(right) {
+                Some(v) => (*op, v),
+                None => return,
+            },
+            (false, true) => match const_int(left) {
+                Some(v) => (
+                    match op {
+                        BinaryOp::Lt => BinaryOp::Gt,
+                        BinaryOp::LtEq => BinaryOp::GtEq,
+                        BinaryOp::Gt => BinaryOp::Lt,
+                        BinaryOp::GtEq => BinaryOp::LtEq,
+                        o => *o,
+                    },
+                    v,
+                ),
+                None => return,
+            },
+            _ => return,
+        };
+        let raise = |b: &mut Option<i64>, v: i64| *b = Some(b.map_or(v, |x| x.max(v)));
+        let lower = |b: &mut Option<i64>, v: i64| *b = Some(b.map_or(v, |x| x.min(v)));
+        match op {
+            BinaryOp::Eq => {
+                raise(lo, v);
+                lower(hi, v);
+            }
+            BinaryOp::GtEq => raise(lo, v),
+            BinaryOp::LtEq => lower(hi, v),
+            BinaryOp::Gt => match v.checked_add(1) {
+                Some(v) => raise(lo, v),
+                None => {
+                    raise(lo, i64::MAX);
+                    lower(hi, i64::MIN);
+                }
+            },
+            BinaryOp::Lt => match v.checked_sub(1) {
+                Some(v) => lower(hi, v),
+                None => {
+                    raise(lo, i64::MAX);
+                    lower(hi, i64::MIN);
+                }
+            },
+            _ => {}
+        }
+    }
+    let (mut lo, mut hi) = (None, None);
+    walk(pred, col, &mut lo, &mut hi);
+    (lo, hi)
 }
