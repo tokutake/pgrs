@@ -213,6 +213,50 @@ fn integer_sort_is_stable_with_nulls_and_direction() {
 }
 
 #[test]
+fn radix_sort_over_wide_bigint_keys() {
+    let mut s = session();
+    exec(&mut s, "create table w (id int primary key, k bigint)");
+    let mut x: u64 = 99;
+    let rows: Vec<String> = (0..2000)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            match i % 9 {
+                0 => format!("({i}, null)"),
+                // repeated keys on every byte pass, including the extremes
+                1 => format!("({i}, {})", [i64::MIN, i64::MAX, -1, 0, 1 << 40][(i / 9) % 5]),
+                _ => format!("({i}, {})", x as i64 >> (i % 50)),
+            }
+        })
+        .collect();
+    exec(&mut s, &format!("insert into w values {}", rows.join(",")));
+    for dir in ["", " desc", " nulls first", " desc nulls last"] {
+        // through a projection (owned rows) and without one
+        for cols in ["id, k", "*"] {
+            let got = flat(&mut s, &format!("select {cols} from w order by k{dir}"));
+            let want = flat(&mut s, &format!("select {cols} from w order by k{dir}, id"));
+            assert_eq!(got, want, "select {cols} order by k{dir}");
+        }
+    }
+}
+
+#[test]
+fn numeric_arithmetic_beyond_the_fast_path() {
+    let mut s = session();
+    // 36-digit operands use i128; larger ones and overflowing results fall back
+    let big = "9".repeat(36);
+    assert_eq!(val(&mut s, &format!("select {big} + 1")), format!("1{}", "0".repeat(36)));
+    assert_eq!(val(&mut s, &format!("select -{big} - {big}")), format!("-1{}8", "9".repeat(35)));
+    assert_eq!(val(&mut s, &format!("select {big} * {big}")), format!("{}8{}1", "9".repeat(35), "0".repeat(35)));
+    assert_eq!(val(&mut s, &format!("select {big}.5::numeric(40,0)")), format!("1{}", "0".repeat(36)));
+    assert_eq!(val(&mut s, "select 0.000000000000000000000000000000000000000049::numeric(5,2)"), "0.00");
+    assert_eq!(val(&mut s, "select round(-2.5), round(2.45, 1), trunc(-2.59, 1), round(1234.5, -2)"), "-3");
+    assert_eq!(flat(&mut s, "select round(2.45, 1), trunc(-2.59, 1), round(1250, -2), round(-0.004, 2)"), vec!["2.5|-2.5|1300|0.00"]);
+    assert_eq!(flat(&mut s, "select 1.10 = 1.1, 0.1 + 0.20, 12.345 * -0.1, 2.5 > 2.49"), vec!["t|0.30|-1.2345|t"]);
+}
+
+#[test]
 fn update_unique_checks_and_scan_order() {
     let mut s = session();
     exec(&mut s, "create table u (id int primary key, code text unique, v int)");
