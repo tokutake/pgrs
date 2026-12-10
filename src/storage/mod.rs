@@ -439,7 +439,7 @@ impl Storage {
             .tuples
             .iter()
             .filter(move |(_, t)| snap.visible(t, clog))
-            .map(|(tid, t)| (*tid, t.values.as_slice())))
+            .map(|(tid, t)| (tid, t.values.as_slice())))
     }
 
     /// All visible tuples, borrowed from the heap.
@@ -573,9 +573,19 @@ impl Storage {
     /// heap_update: delete the old version and insert the new one.
     pub fn update(&mut self, tx: &mut Transaction, oid: Oid, tid: Tid, values: Vec<Value>) -> Result<Tid> {
         Self::check_not_null(&self.rel(oid)?.def, &values)?;
+        // Like a HOT update, a new version whose unique keys equal the old
+        // version's cannot introduce a duplicate: the old version already
+        // held those keys.
+        let keys_unchanged = {
+            let rel = self.rel(oid)?;
+            let old = rel.heap.tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
+            rel.def.indexes.iter().zip(&rel.heap.indexes).filter(|(d, _)| d.unique).all(|(_, idx)| {
+                idx.columns.iter().all(|&c| old.values[c].sort_cmp(&values[c]) == std::cmp::Ordering::Equal)
+            })
+        };
         self.delete(tx, oid, tid)?;
-        if let Err(e) = self.check_unique(tx, oid, &values, Some(tid)) {
-            return Err(e);
+        if !keys_unchanged {
+            self.check_unique(tx, oid, &values, Some(tid))?;
         }
         let rel = self.rel_mut(oid)?;
         let ntid = rel.heap.alloc_tid();
@@ -751,7 +761,7 @@ impl Storage {
                 .tuples
                 .iter()
                 .filter(|(_, t)| mvcc::dead_for_all(t, &self.clog))
-                .map(|(tid, _)| *tid)
+                .map(|(tid, _)| tid)
                 .collect();
             for tid in dead {
                 rel.heap.remove_tuple(tid);
@@ -760,6 +770,12 @@ impl Storage {
             for t in rel.heap.tuples.values_mut() {
                 t.xmin = FROZEN_XID;
                 t.xmax = INVALID_XID;
+            }
+            // Without a WAL nothing refers to tids once every transaction
+            // has ended, so the empty slots can be reclaimed here; with a
+            // WAL this is done at checkpoint.
+            if self.data_dir.is_none() && rel.heap.tuples.holes() > rel.heap.tuples.len() + 1024 {
+                rel.heap.compact();
             }
         }
         self.clog.forget_all_finished();
@@ -775,13 +791,16 @@ impl Storage {
             return Err(PgError::new("55000", "cannot checkpoint while transactions are running"));
         }
         self.vacuum();
+        // The image is written with tids renumbered 0..n (reclaiming the
+        // slots of removed versions); the in-memory heaps are renumbered the
+        // same way once the new control file is in place.
         let generation = self.checkpoint_gen + 1;
         let base = dir.join("base").join(generation.to_string());
         fs::create_dir_all(&base)?;
         for rel in self.relations.values() {
             Heap::write_file(
                 &base.join(rel.def.oid.to_string()),
-                rel.heap.tuples.iter().map(|(tid, t)| (*tid, t.values.as_slice())),
+                rel.heap.tuples.values().enumerate().map(|(i, t)| (i as Tid, t.values.as_slice())),
             )?;
         }
         sync_dir(&base)?;
@@ -797,7 +816,7 @@ impl Storage {
         e.u32(rels.len() as u32);
         for r in rels {
             r.def.encode(&mut e);
-            e.u64(r.heap.next_tid);
+            e.u64(r.heap.tuples.len() as u64);
         }
         e.u32(self.sequences.lock().unwrap().len() as u32);
         for (n, s) in self.sequences.lock().unwrap().iter() {
@@ -814,6 +833,12 @@ impl Storage {
             f.sync_all()?;
         }
         fs::rename(&tmp, dir.join(CONTROL_FILE))?;
+        // WAL records from here on must use the tids of the new image
+        for rel in self.relations.values_mut() {
+            if rel.heap.tuples.holes() > 0 || rel.heap.next_tid != rel.heap.tuples.len() as Tid {
+                rel.heap.compact();
+            }
+        }
         sync_dir(&dir)?;
         self.checkpoint_gen = generation;
         // Everything up to next_lsn-1 is now in the checkpoint.

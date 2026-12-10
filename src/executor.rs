@@ -167,7 +167,6 @@ impl<'a> Executor<'a> {
                 })
             }
             Plan::Sort { input, keys } => {
-                let nk = keys.len();
                 let mut kvals: Vec<Value> = Vec::new();
                 let mut rows: Vec<Row> = Vec::new();
                 self.for_each_row(input, env, &mut |ex, r| {
@@ -175,11 +174,7 @@ impl<'a> Executor<'a> {
                     rows.push(r.to_vec());
                     Ok(true)
                 })?;
-                let mut perm: Vec<u32> = (0..rows.len() as u32).collect();
-                perm.sort_by(|&a, &b| {
-                    let (a, b) = (a as usize * nk, b as usize * nk);
-                    cmp_keys(keys, &kvals[a..a + nk], &kvals[b..b + nk])
-                });
+                let perm = sort_perm(keys, &kvals, rows.len());
                 Ok(perm.into_iter().map(|i| std::mem::take(&mut rows[i as usize])).collect())
             }
             Plan::Limit { input, limit, offset } => {
@@ -263,6 +258,42 @@ impl<'a> Executor<'a> {
                 } else {
                     for (_, v) in st.scan(*oid, &snap)? {
                         if !f(self, v)? {
+                            return Ok(false);
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Plan::Filter { input, pred } if matches!(&**input, Plan::SeqScan { with_tid: true, .. }) => {
+                // scan for UPDATE/DELETE: test the predicate on the stored
+                // tuple and copy only the rows that pass (with their tid)
+                let Plan::SeqScan { oid, .. } = &**input else { unreachable!() };
+                let mut max_col = None;
+                pred.walk_cols(0, &mut |d, i| {
+                    if d == 0 {
+                        max_col = max_col.max(Some(i));
+                    }
+                });
+                let st = self.st;
+                let snap = self.snap.clone();
+                let mut buf = Vec::new();
+                for (tid, v) in st.scan(*oid, &snap)? {
+                    buf.clear();
+                    let keep = if max_col.is_none_or(|m| m < v.len()) {
+                        let e = Env { row: v, parent: env };
+                        self.eval_bool(pred, &e)?
+                    } else {
+                        buf.extend_from_slice(v);
+                        buf.push(Value::Int(tid as i64));
+                        let e = Env { row: &buf, parent: env };
+                        self.eval_bool(pred, &e)?
+                    };
+                    if keep {
+                        if buf.is_empty() {
+                            buf.extend_from_slice(v);
+                            buf.push(Value::Int(tid as i64));
+                        }
+                        if !f(self, &buf)? {
                             return Ok(false);
                         }
                     }
@@ -524,7 +555,65 @@ impl<'a> Executor<'a> {
     }
 
     fn eval_bool(&mut self, e: &BExpr, env: &Env) -> Result<bool> {
-        Ok(self.eval(e, env)?.as_bool()? == Some(true))
+        Ok(self.eval_tri(e, env)? == Some(true))
+    }
+
+    /// Three-valued boolean evaluation. Comparisons of integers and of
+    /// in-place text values, AND/OR/NOT and LIKE are computed without
+    /// building intermediate `Value`s; everything else goes through `eval`.
+    fn eval_tri(&mut self, e: &BExpr, env: &Env) -> Result<Option<bool>> {
+        match e {
+            BExpr::Binary { op: BinaryOp::And, left, right, .. } => {
+                let l = self.eval_tri(left, env)?;
+                if l == Some(false) {
+                    return Ok(Some(false));
+                }
+                let r = self.eval_tri(right, env)?;
+                Ok(match (l, r) {
+                    (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                })
+            }
+            BExpr::Binary { op: BinaryOp::Or, left, right, .. } => {
+                let l = self.eval_tri(left, env)?;
+                if l == Some(true) {
+                    return Ok(Some(true));
+                }
+                let r = self.eval_tri(right, env)?;
+                Ok(match (l, r) {
+                    (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                })
+            }
+            BExpr::Unary { op: UnaryOp::Not, expr, .. } => Ok(self.eval_tri(expr, env)?.map(|b| !b)),
+            BExpr::Binary { op, left, right, .. } if is_cmp(*op) => {
+                if let (Some(a), Some(b)) = (int_val(left, env), int_val(right, env)) {
+                    return Ok(match (a, b) {
+                        (Some(a), Some(b)) => Some(cmp_holds(*op, a.cmp(&b))),
+                        _ => None,
+                    });
+                }
+                if let (Some(Value::Text(a)), Some(Value::Text(b))) = (operand(left, env), operand(right, env)) {
+                    return Ok(Some(cmp_holds(*op, a.as_str().cmp(b.as_str()))));
+                }
+                self.eval(e, env)?.as_bool()
+            }
+            BExpr::Like { expr, pattern, negated, ci: false } => {
+                if let (Some(Value::Text(sv)), Some(Value::Text(pv))) = (operand(expr, env), operand(pattern, env)) {
+                    return Ok(Some(like_match(sv, pv)? != *negated));
+                }
+                self.eval(e, env)?.as_bool()
+            }
+            BExpr::IsNull { expr, negated } => {
+                if let Some(v) = operand(expr, env) {
+                    return Ok(Some(v.is_null() != *negated));
+                }
+                self.eval(e, env)?.as_bool()
+            }
+            _ => self.eval(e, env)?.as_bool(),
+        }
     }
 
     fn push_sort_keys(&mut self, keys: &[SortKey], r: &[Value], env: Option<&Env>, out: &mut Vec<Value>) -> Result<()> {
@@ -662,11 +751,18 @@ impl<'a> Executor<'a> {
                         continue;
                     }
                 }
+                if let [a] = spec.args.as_slice() {
+                    // single argument: read a plain column in place
+                    if let Some(v) = operand(a, &e) {
+                        states[gi].1[ai].add(spec, std::slice::from_ref(v))?;
+                        continue;
+                    }
+                }
                 args.clear();
                 for a in &spec.args {
                     args.push(ex.eval(a, &e)?);
                 }
-                states[gi].1[ai].add(spec, &mut args)?;
+                states[gi].1[ai].add(spec, &args)?;
             }
             Ok(true)
         })?;
@@ -752,10 +848,16 @@ impl<'a> Executor<'a> {
                     }
                     _ => {}
                 }
-                // fast path: integer operands that are columns or constants
-                if let (Some(Value::Int(a)), Some(Value::Int(b))) = (operand(left, env), operand(right, env)) {
-                    if let Some(v) = int_binary(*op, *a, *b, *ty) {
-                        return v;
+                // fast path: integer expressions of columns and constants
+                if let (Some(a), Some(b)) = (int_val(left, env), int_val(right, env)) {
+                    match (a, b) {
+                        (Some(a), Some(b)) => {
+                            if let Some(v) = int_binary(*op, a, b, *ty) {
+                                return v;
+                            }
+                        }
+                        _ if is_cmp(*op) || is_int_arith(*op, *ty) => return Ok(Value::Null),
+                        _ => {}
                     }
                 }
                 let l = self.eval(left, env)?;
@@ -1303,6 +1405,65 @@ fn extend_masked(row: &mut Row, src: &[Value], mask: Option<&Vec<bool>>, base: u
     }
 }
 
+#[inline]
+fn is_cmp(op: BinaryOp) -> bool {
+    use BinaryOp::*;
+    matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq)
+}
+
+#[inline]
+fn is_int_arith(op: BinaryOp, ty: DataType) -> bool {
+    use BinaryOp::*;
+    matches!(op, Add | Sub | Mul | Mod) && matches!(ty, DataType::Int2 | DataType::Int4 | DataType::Int8)
+}
+
+#[inline]
+fn cmp_holds(op: BinaryOp, o: Ordering) -> bool {
+    use BinaryOp::*;
+    match op {
+        Eq => o == Ordering::Equal,
+        NotEq => o != Ordering::Equal,
+        Lt => o == Ordering::Less,
+        LtEq => o != Ordering::Greater,
+        Gt => o == Ordering::Greater,
+        _ => o != Ordering::Less,
+    }
+}
+
+/// Value of an integer expression built from columns, constants and
+/// `+ - * %` without allocating: `Some(None)` is NULL; `None` means the
+/// expression is not of that shape or needs the general path (overflow,
+/// division by zero), which then reports the error.
+fn int_val(e: &BExpr, env: &Env) -> Option<Option<i64>> {
+    match e {
+        BExpr::Col { depth, idx } => match env.get(*depth, *idx).ok()? {
+            Value::Int(i) => Some(Some(*i)),
+            Value::Null => Some(None),
+            _ => None,
+        },
+        BExpr::Const(Value::Int(i)) => Some(Some(*i)),
+        BExpr::Binary { op, left, right, ty } if is_int_arith(*op, *ty) => {
+            let a = int_val(left, env)?;
+            let b = int_val(right, env)?;
+            let (Some(a), Some(b)) = (a, b) else { return Some(None) };
+            let r = match op {
+                BinaryOp::Add => a.checked_add(b)?,
+                BinaryOp::Sub => a.checked_sub(b)?,
+                BinaryOp::Mul => a.checked_mul(b)?,
+                _ => {
+                    if b == 0 {
+                        return None;
+                    }
+                    a.checked_rem(b).unwrap_or(0)
+                }
+            };
+            check_int_range(r, *ty).ok()?;
+            Some(Some(r))
+        }
+        _ => None,
+    }
+}
+
 /// A column of the current row or a constant, without cloning.
 #[inline]
 fn operand<'x>(e: &'x BExpr, env: &'x Env) -> Option<&'x Value> {
@@ -1646,6 +1807,36 @@ fn row_key<'a>(vals: impl Iterator<Item = &'a Value>) -> HKey {
     vals.map(|v| v.key_part()).collect()
 }
 
+/// Stable sort order of `n` rows whose sort keys are stored row-major in
+/// `kvals`. A single integer key is sorted as packed integers (the row
+/// number breaks ties, so the order equals the stable comparison sort).
+fn sort_perm(keys: &[SortKey], kvals: &[Value], n: usize) -> Vec<u32> {
+    if let [k] = keys {
+        if kvals.iter().all(|v| matches!(v, Value::Int(_) | Value::Null)) {
+            let mut packed: Vec<(u8, u64, u32)> = kvals
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match v {
+                    Value::Int(x) => {
+                        let c = (*x as u64) ^ (1 << 63);
+                        (1, if k.asc { c } else { !c }, i as u32)
+                    }
+                    _ => (if k.nulls_first { 0 } else { 2 }, 0, i as u32),
+                })
+                .collect();
+            packed.sort_unstable();
+            return packed.into_iter().map(|(_, _, i)| i).collect();
+        }
+    }
+    let nk = keys.len();
+    let mut perm: Vec<u32> = (0..n as u32).collect();
+    perm.sort_by(|&a, &b| {
+        let (a, b) = (a as usize * nk, b as usize * nk);
+        cmp_keys(keys, &kvals[a..a + nk], &kvals[b..b + nk])
+    });
+    perm
+}
+
 fn cmp_keys(keys: &[SortKey], a: &[Value], b: &[Value]) -> Ordering {
     for (i, k) in keys.iter().enumerate() {
         let o = compare_sort(&a[i], &b[i], k.asc, k.nulls_first);
@@ -1816,7 +2007,7 @@ struct AggWithState {
 }
 
 impl AggWithState {
-    fn add(&mut self, spec: &AggSpec, args: &mut Vec<Value>) -> Result<()> {
+    fn add(&mut self, spec: &AggSpec, args: &[Value]) -> Result<()> {
         if spec.func == AggFunc::CountStar {
             if let AggAcc::Count(c) = &mut self.acc {
                 *c += 1;
@@ -1831,7 +2022,7 @@ impl AggWithState {
                 return Ok(());
             }
         }
-        let v = std::mem::replace(&mut args[0], Value::Null);
+        let v = &args[0];
         match &mut self.acc {
             AggAcc::Count(c) => *c += 1,
             AggAcc::SumInt(s, any) => {
@@ -1843,7 +2034,7 @@ impl AggWithState {
                 *any = true;
             }
             AggAcc::SumNum(s, any) => {
-                s.add(&v)?;
+                s.add(v)?;
                 *any = true;
             }
             AggAcc::Avg(s, n) => {
@@ -1851,7 +2042,7 @@ impl AggWithState {
                 *n += 1;
             }
             AggAcc::AvgNum(s, n) => {
-                s.add(&v)?;
+                s.add(v)?;
                 *n += 1;
             }
             AggAcc::MinMax(cur) => {
@@ -1864,7 +2055,7 @@ impl AggWithState {
                     }
                 };
                 if replace {
-                    *cur = Some(v);
+                    *cur = Some(v.clone());
                 }
             }
             AggAcc::Bool(cur) => {
