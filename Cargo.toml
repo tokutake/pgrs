@@ -10,3 +10,7 @@ s3 = ["dep:ureq"]
 
 [dependencies]
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

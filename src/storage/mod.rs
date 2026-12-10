@@ -85,7 +85,6 @@ pub fn read_only_error(what: &str) -> PgError {
 /// A decoded checkpoint control record.
 struct Control {
     generation: u64,
-    redo_lsn: u64,
     data: Vec<u8>,
 }
 
@@ -360,26 +359,25 @@ impl Storage {
     /// is missing.
     pub fn fetch_replica_update(pos: &ReplicaPosition) -> Result<ReplicaUpdate> {
         let store = pos.store.as_ref();
-        let mut generation = pos.generation;
-        if newest_control(store)?.is_some_and(|(g, _)| g != pos.generation) {
-            // A checkpoint happened. If it covers WAL we have not applied,
-            // that WAL may already be deleted: start over from it.
-            if let Some(c) = find_control(store)? {
-                if c.redo_lsn > pos.applied_lsn {
-                    return Ok(ReplicaUpdate::Reload(Box::new(Storage::open_replica(pos.store.clone())?)));
-                }
-                generation = c.generation;
-            }
+        let reload = || -> Result<ReplicaUpdate> { Ok(ReplicaUpdate::Reload(Box::new(Storage::open_replica(pos.store.clone())?))) };
+        let current = |store: &dyn BlobStore| -> Result<u64> { Ok(newest_control(store)?.map(|(g, _)| g).unwrap_or(0)) };
+        // A checkpoint renumbers tuple ids, and the WAL after it uses the
+        // new numbers (it may also have deleted WAL we have not applied):
+        // a replica starts over from every new checkpoint.
+        if current(store)? != pos.generation {
+            return reload();
         }
         let wal = read_wal(store, pos.applied_lsn, false)?;
-        if wal.records.first().is_some_and(|(lsn, _)| *lsn != pos.applied_lsn + 1) {
-            // a checkpoint removed WAL between our reads
-            return Ok(ReplicaUpdate::Reload(Box::new(Storage::open_replica(pos.store.clone())?)));
+        // WAL written after a new checkpoint is only listed once its control
+        // record exists, so checking again tells us whether what we just
+        // read still belongs to our generation.
+        if current(store)? != pos.generation || wal.records.first().is_some_and(|(lsn, _)| *lsn != pos.applied_lsn + 1) {
+            return reload();
         }
-        if wal.records.is_empty() && generation == pos.generation {
+        if wal.records.is_empty() {
             return Ok(ReplicaUpdate::None);
         }
-        Ok(ReplicaUpdate::Apply { records: wal.records, generation })
+        Ok(ReplicaUpdate::Apply { records: wal.records, generation: pos.generation })
     }
 
     /// Apply what `fetch_replica_update` found. Returns false (and changes
@@ -655,7 +653,7 @@ impl Storage {
             .tuples
             .iter()
             .filter(move |(_, t)| snap.visible(t, clog))
-            .map(|(tid, t)| (*tid, t.values.as_slice())))
+            .map(|(tid, t)| (tid, t.values.as_slice())))
     }
 
     /// All visible tuples, borrowed from the heap.
@@ -789,9 +787,19 @@ impl Storage {
     /// heap_update: delete the old version and insert the new one.
     pub fn update(&mut self, tx: &mut Transaction, oid: Oid, tid: Tid, values: Vec<Value>) -> Result<Tid> {
         Self::check_not_null(&self.rel(oid)?.def, &values)?;
+        // Like a HOT update, a new version whose unique keys equal the old
+        // version's cannot introduce a duplicate: the old version already
+        // held those keys.
+        let keys_unchanged = {
+            let rel = self.rel(oid)?;
+            let old = rel.heap.tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
+            rel.def.indexes.iter().zip(&rel.heap.indexes).filter(|(d, _)| d.unique).all(|(_, idx)| {
+                idx.columns.iter().all(|&c| old.values[c].sort_cmp(&values[c]) == std::cmp::Ordering::Equal)
+            })
+        };
         self.delete(tx, oid, tid)?;
-        if let Err(e) = self.check_unique(tx, oid, &values, Some(tid)) {
-            return Err(e);
+        if !keys_unchanged {
+            self.check_unique(tx, oid, &values, Some(tid))?;
         }
         let rel = self.rel_mut(oid)?;
         let ntid = rel.heap.alloc_tid();
@@ -973,7 +981,7 @@ impl Storage {
                 .tuples
                 .iter()
                 .filter(|(_, t)| mvcc::dead_for_all(t, &self.clog))
-                .map(|(tid, _)| *tid)
+                .map(|(tid, _)| tid)
                 .collect();
             for tid in dead {
                 rel.heap.remove_tuple(tid);
@@ -982,6 +990,12 @@ impl Storage {
             for t in rel.heap.tuples.values_mut() {
                 t.xmin = FROZEN_XID;
                 t.xmax = INVALID_XID;
+            }
+            // Without a WAL nothing refers to tids once every transaction
+            // has ended, so the empty slots can be reclaimed here; with a
+            // WAL this is done at checkpoint.
+            if self.store.is_none() && rel.heap.tuples.holes() > rel.heap.tuples.len() + 1024 {
+                rel.heap.compact();
             }
         }
         self.clog.forget_all_finished();
@@ -1001,11 +1015,17 @@ impl Storage {
             return Err(fenced_error());
         }
         self.vacuum();
+        // The image is written with tids renumbered 0..n (reclaiming the
+        // slots of removed versions); the in-memory heaps are renumbered the
+        // same way once the new control file is in place.
         let generation = self.checkpoint_gen + 1;
         let base = format!("{BASE_PREFIX}{generation}-{:016x}", unique_id());
         let mut heaps = Vec::with_capacity(self.relations.len());
         for rel in self.relations.values() {
-            let data = Heap::encode_pages(rel.heap.tuples.iter().map(|(tid, t)| (*tid, t.values.as_slice())))?;
+            // The image is written with tids renumbered 0..n (reclaiming the
+            // slots of removed versions); the in-memory heaps are renumbered
+            // the same way once the control record is in place.
+            let data = Heap::encode_pages(rel.heap.tuples.values().enumerate().map(|(i, t)| (i as Tid, t.values.as_slice())))?;
             heaps.push((format!("{base}/{}", rel.def.oid), data));
         }
         put_many(store.as_ref(), &heaps)?;
@@ -1024,7 +1044,7 @@ impl Storage {
         e.u32(rels.len() as u32);
         for r in rels {
             r.def.encode(&mut e);
-            e.u64(r.heap.next_tid);
+            e.u64(r.heap.tuples.len() as u64);
         }
         e.u32(self.sequences.lock().unwrap().len() as u32);
         for (n, s) in self.sequences.lock().unwrap().iter() {
@@ -1041,6 +1061,13 @@ impl Storage {
             }
             flusher.fence();
             return Err(fenced_error());
+        }
+        // WAL records from here on must use the tids of the new image.
+        // (Replicas therefore reload whenever a new checkpoint appears.)
+        for rel in self.relations.values_mut() {
+            if rel.heap.tuples.holes() > 0 || rel.heap.next_tid != rel.heap.tuples.len() as Tid {
+                rel.heap.compact();
+            }
         }
         self.checkpoint_gen = generation;
         self.applied_lsn = redo_lsn;
@@ -1246,8 +1273,7 @@ fn find_control(store: &dyn BlobStore) -> Result<Option<Control>> {
         return Err(PgError::new("XX001", format!("unsupported data format version {version}")));
     }
     let generation = d.u64()?;
-    let redo_lsn = d.u64()?;
-    Ok(Some(Control { generation, redo_lsn, data }))
+    Ok(Some(Control { generation, data }))
 }
 
 /// Read the WAL records after `after_lsn`. For a local directory with

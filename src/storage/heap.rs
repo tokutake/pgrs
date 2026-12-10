@@ -82,9 +82,86 @@ impl BTreeIndex {
     }
 }
 
+/// Tuple versions indexed directly by tid (tids are allocated in increasing
+/// order and never reused, so a slot array keeps physical order and makes
+/// scans a linear walk instead of a tree traversal).
+#[derive(Debug, Default, Clone)]
+pub struct TupleMap {
+    slots: Vec<Option<Tuple>>,
+    len: usize,
+    /// No live slot below this index (skips the dead prefix left by vacuum).
+    start: usize,
+}
+
+impl TupleMap {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn insert(&mut self, tid: Tid, t: Tuple) -> Option<Tuple> {
+        let i = tid as usize;
+        if i >= self.slots.len() {
+            self.slots.resize_with(i + 1, || None);
+        }
+        let old = self.slots[i].replace(t);
+        if old.is_none() {
+            self.len += 1;
+            self.start = self.start.min(i);
+        }
+        old
+    }
+    pub fn remove(&mut self, tid: &Tid) -> Option<Tuple> {
+        let i = *tid as usize;
+        let t = self.slots.get_mut(i)?.take()?;
+        self.len -= 1;
+        if self.len == 0 {
+            self.slots.clear();
+            self.start = 0;
+        } else if i == self.start {
+            while self.slots[self.start].is_none() {
+                self.start += 1;
+            }
+        }
+        Some(t)
+    }
+    #[inline]
+    pub fn get(&self, tid: &Tid) -> Option<&Tuple> {
+        self.slots.get(*tid as usize)?.as_ref()
+    }
+    #[inline]
+    pub fn get_mut(&mut self, tid: &Tid) -> Option<&mut Tuple> {
+        self.slots.get_mut(*tid as usize)?.as_mut()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (Tid, &Tuple)> + '_ {
+        let start = self.start.min(self.slots.len());
+        self.slots[start..].iter().enumerate().filter_map(move |(i, t)| t.as_ref().map(|t| ((start + i) as Tid, t)))
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Tuple> + '_ {
+        let start = self.start.min(self.slots.len());
+        self.slots[start..].iter().filter_map(|t| t.as_ref())
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Tuple> + '_ {
+        let start = self.start.min(self.slots.len());
+        self.slots[start..].iter_mut().filter_map(|t| t.as_mut())
+    }
+}
+
+impl TupleMap {
+    /// Slots left empty by removed versions.
+    pub fn holes(&self) -> usize {
+        self.slots.len() - self.len
+    }
+}
+
+impl std::ops::Index<&Tid> for TupleMap {
+    type Output = Tuple;
+    fn index(&self, tid: &Tid) -> &Tuple {
+        self.get(tid).expect("no tuple for tid")
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Heap {
-    pub tuples: BTreeMap<Tid, Tuple>,
+    pub tuples: TupleMap,
     pub next_tid: Tid,
     /// Parallel to `TableDef::indexes`.
     pub indexes: Vec<BTreeIndex>,
@@ -109,6 +186,21 @@ impl Heap {
         Some(t)
     }
 
+    /// Renumber the tuples 0..n in their current order, dropping the empty
+    /// slots, and rebuild the indexes. Only valid when nothing refers to
+    /// tids (no running transaction and no WAL records after this point
+    /// that name old tids).
+    pub fn compact(&mut self) {
+        let old = std::mem::take(&mut self.tuples);
+        for (i, t) in old.slots.into_iter().flatten().enumerate() {
+            self.tuples.insert(i as Tid, t);
+        }
+        self.next_tid = self.tuples.len() as Tid;
+        for i in 0..self.indexes.len() {
+            self.rebuild_index(i);
+        }
+    }
+
     pub fn alloc_tid(&mut self) -> Tid {
         let t = self.next_tid;
         self.next_tid += 1;
@@ -120,8 +212,8 @@ impl Heap {
             columns: self.indexes[i].columns.clone(),
             map: BTreeMap::new(),
         };
-        for (tid, t) in &self.tuples {
-            idx.insert(&t.values, *tid);
+        for (tid, t) in self.tuples.iter() {
+            idx.insert(&t.values, tid);
         }
         self.indexes[i] = idx;
     }

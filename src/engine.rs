@@ -1013,8 +1013,14 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
     let snap = ex.snap.clone();
     drop(ex);
     let count = updates.len();
-    for (tid, newv) in &updates {
-        st.update(tx, def.oid, *tid, newv.clone())?;
+    if ret_exprs.is_empty() {
+        for (tid, newv) in updates.drain(..) {
+            st.update(tx, def.oid, tid, newv)?;
+        }
+    } else {
+        for (tid, newv) in &updates {
+            st.update(tx, def.oid, *tid, newv.clone())?;
+        }
     }
     let mut ret_rows = Vec::new();
     if !ret_exprs.is_empty() {

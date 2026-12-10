@@ -124,6 +124,30 @@ fn replica_catches_up_across_checkpoints() {
 }
 
 #[test]
+fn replica_survives_tid_renumbering_at_checkpoint() {
+    let store = mem();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id int primary key, v int)");
+    let values: Vec<String> = (1..=50).map(|i| format!("({i}, 0)")).collect();
+    exec(&mut p, &format!("insert into t values {}", values.join(", ")));
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    let mut r = Session::new(replica.clone());
+    // updates leave holes; the checkpoint renumbers every tuple
+    for i in 0..5 {
+        exec(&mut p, &format!("update t set v = v + {i} where id % 3 = 0"));
+    }
+    replica.refresh().unwrap();
+    primary.checkpoint().unwrap();
+    // WAL after the checkpoint names tuples by their new tids
+    exec(&mut p, "delete from t where id <= 5; update t set v = -1 where id = 40");
+    replica.refresh().unwrap();
+    let all = "select id, v from t order by id";
+    assert_eq!(flat(&mut r, all), flat(&mut p, all));
+    assert_eq!(val(&mut r, "select count(*) from t"), "45");
+}
+
+#[test]
 fn replicas_scale_reads_while_primary_writes() {
     let store = mem();
     let primary = Engine::open_store(store.clone()).unwrap();

@@ -175,3 +175,64 @@ fn concurrent_commits_are_all_durable() {
     drop(s);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn integer_expression_fast_path_keeps_null_and_error_rules() {
+    let mut s = session();
+    exec(&mut s, "create table x (id int primary key, n int, b bigint)");
+    exec(&mut s, "insert into x values (1, 5, 10), (2, null, 20), (3, -7, null), (4, 2147483647, 9223372036854775807)");
+    assert_eq!(val(&mut s, "select count(*) from x where id < 4 and n + 1 > 0"), "1");
+    assert_eq!(val(&mut s, "select count(*) from x where id < 4 and not (n > 0)"), "1");
+    assert_eq!(val(&mut s, "select count(*) from x where n > 0 or n is null"), "3");
+    assert_eq!(val(&mut s, "select count(*) from x where id < 4 and n % 2 = 1 and b > 0"), "1");
+    assert_eq!(val(&mut s, "select count(*) from x where id < 4 and n % 2 = -1"), "1");
+    assert_eq!(flat(&mut s, "select id, n * 2 - b from x where id < 4 order by id"), vec!["1|0", "2|NULL", "3|NULL"]);
+    assert_eq!(err(&mut s, "select count(*) from x where n % (id - 1) = 0").code, "22012");
+    assert_eq!(err(&mut s, "select n + 1 from x where id = 4").code, "22003");
+    assert_eq!(err(&mut s, "select count(*) from x where b * 2 > 0").code, "22003");
+}
+
+#[test]
+fn integer_sort_is_stable_with_nulls_and_direction() {
+    let mut s = session();
+    exec(&mut s, "create table y (id int primary key, k int)");
+    let rows: Vec<String> = (0..300)
+        .map(|i| if i % 17 == 0 { format!("({i}, null)") } else { format!("({i}, {})", (i * 7919) % 23 - 11) })
+        .collect();
+    exec(&mut s, &format!("insert into y values {}", rows.join(",")));
+    for dir in ["", " desc", " nulls first", " desc nulls last"] {
+        // equal keys keep their input (id) order
+        let got = flat(&mut s, &format!("select id, k from y order by k{dir}"));
+        let want = flat(&mut s, &format!("select id, k from y order by k{dir}, id"));
+        assert_eq!(got, want, "order by k{dir}");
+    }
+    assert_eq!(flat(&mut s, "select k from y order by k limit 2"), vec!["-11", "-11"]);
+    assert_eq!(flat(&mut s, "select k from y order by k desc limit 1"), vec!["NULL"]);
+    // mixed key types fall back to the general comparison
+    assert_eq!(flat(&mut s, "select v from (values (2.5), (1), (null), (2)) t(v) order by v"), vec!["1", "2", "2.5", "NULL"]);
+}
+
+#[test]
+fn update_unique_checks_and_scan_order() {
+    let mut s = session();
+    exec(&mut s, "create table u (id int primary key, code text unique, v int)");
+    exec(&mut s, "insert into u values (1, 'a', 0), (2, 'b', 0), (3, 'c', 0)");
+    // keys unchanged: no false duplicate
+    assert_eq!(run(&mut s, "update u set v = v + 1").tag, "UPDATE 3");
+    assert_eq!(run(&mut s, "update u set id = id, code = code where id = 2").tag, "UPDATE 1");
+    // changed keys are still checked
+    assert_eq!(err(&mut s, "update u set id = 3 where id = 2").code, "23505");
+    assert_eq!(err(&mut s, "update u set code = 'a' where id = 3").code, "23505");
+    assert_eq!(run(&mut s, "update u set id = id + 10").tag, "UPDATE 3");
+    assert_eq!(flat(&mut s, "select id, code, v from u order by id"), vec!["11|a|1", "12|b|1", "13|c|1"]);
+    // an updated row moves to the end of the heap, deleted rows disappear
+    exec(&mut s, "update u set v = 5 where id = 11");
+    exec(&mut s, "delete from u where id = 12");
+    assert_eq!(flat(&mut s, "select id from u"), vec!["13", "11"]);
+    exec(&mut s, "begin");
+    exec(&mut s, "delete from u");
+    exec(&mut s, "insert into u values (20, 'z', 0)");
+    assert_eq!(flat(&mut s, "select id from u"), vec!["20"]);
+    exec(&mut s, "rollback");
+    assert_eq!(flat(&mut s, "select id from u"), vec!["13", "11"]);
+}
