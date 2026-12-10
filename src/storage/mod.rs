@@ -455,6 +455,19 @@ impl Storage {
         Ok(rel.heap.tuples.slot_range(lo, hi).filter(move |t| snap.visible(t, clog)).map(|t| t.values.as_slice()))
     }
 
+    /// Like `scan_slots`, with each tuple's tid.
+    pub fn scan_slots_tid<'a>(
+        &'a self,
+        oid: Oid,
+        snap: &'a Snapshot,
+        lo: usize,
+        hi: usize,
+    ) -> Result<impl Iterator<Item = (Tid, &'a [Value])> + 'a> {
+        let rel = self.rel(oid)?;
+        let clog = &self.clog;
+        Ok(rel.heap.tuples.slot_range_tid(lo, hi).filter(move |(_, t)| snap.visible(t, clog)).map(|(tid, t)| (tid, t.values.as_slice())))
+    }
+
     /// All visible tuples, borrowed from the heap.
     pub fn scan_rows<'a>(&'a self, oid: Oid, snap: &Snapshot) -> Result<Vec<&'a [Value]>> {
         let rel = self.rel(oid)?;
@@ -538,14 +551,15 @@ impl Storage {
     pub fn insert(&mut self, tx: &mut Transaction, oid: Oid, values: Vec<Value>) -> Result<Tid> {
         Self::check_not_null(&self.rel(oid)?.def, &values)?;
         self.check_unique(tx, oid, &values, None)?;
+        let logged = self.wal.is_some();
         let rel = self.rel_mut(oid)?;
         let tid = rel.heap.alloc_tid();
-        rel.heap.insert_tuple(
-            tid,
-            Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values: values.clone() },
-        );
+        let redo = if logged { Some(values.clone()) } else { None };
+        rel.heap.insert_tuple(tid, Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values });
         tx.undo.push(UndoOp::Insert { oid, tid });
-        tx.redo.push(WalOp::Insert { oid, tid, values });
+        if let Some(values) = redo {
+            tx.redo.push(WalOp::Insert { oid, tid, values });
+        }
         tx.wrote = true;
         Ok(tid)
     }
@@ -577,7 +591,9 @@ impl Storage {
         tx.undo.push(UndoOp::SetXmax { oid, tid, old_xmax: t.xmax, old_cmax: t.cmax });
         t.xmax = xid;
         t.cmax = cid;
-        tx.redo.push(WalOp::Delete { oid, tid });
+        if self.wal.is_some() {
+            tx.redo.push(WalOp::Delete { oid, tid });
+        }
         tx.wrote = true;
         self.dead_tuples += 1;
         Ok(())
@@ -600,14 +616,15 @@ impl Storage {
         if !keys_unchanged {
             self.check_unique(tx, oid, &values, Some(tid))?;
         }
+        let logged = self.wal.is_some();
         let rel = self.rel_mut(oid)?;
         let ntid = rel.heap.alloc_tid();
-        rel.heap.insert_tuple(
-            ntid,
-            Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values: values.clone() },
-        );
+        let redo = if logged { Some(values.clone()) } else { None };
+        rel.heap.insert_tuple(ntid, Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values });
         tx.undo.push(UndoOp::Insert { oid, tid: ntid });
-        tx.redo.push(WalOp::Insert { oid, tid: ntid, values });
+        if let Some(values) = redo {
+            tx.redo.push(WalOp::Insert { oid, tid: ntid, values });
+        }
         Ok(ntid)
     }
 
@@ -776,9 +793,7 @@ impl Storage {
                 .filter(|(_, t)| mvcc::dead_for_all(t, &self.clog))
                 .map(|(tid, _)| tid)
                 .collect();
-            for tid in dead {
-                rel.heap.remove_tuple(tid);
-            }
+            rel.heap.remove_tuples(&dead);
             // freeze survivors
             for t in rel.heap.tuples.values_mut() {
                 t.xmin = FROZEN_XID;

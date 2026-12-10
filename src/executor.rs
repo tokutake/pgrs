@@ -2760,6 +2760,68 @@ impl<'a> Executor<'a> {
         })
     }
 
+    /// The target rows of an UPDATE, computed by parallel workers: for each
+    /// row of the modify scan `plan` (a table scan with tids, optionally
+    /// under one filter) in scan order, its tid and its new values (`assigns`
+    /// evaluated on the old row, then coerced to `tys`). None if the plan or
+    /// an expression is not safe for workers or the table is small. Errors
+    /// are those a sequential pass would hit first.
+    pub fn par_update_rows(
+        &mut self,
+        plan: &Plan,
+        ncols: usize,
+        assigns: &[(usize, BExpr)],
+        tys: &[DataType],
+    ) -> Result<Option<Vec<(u64, Row)>>> {
+        let (oid, pred) = match plan {
+            Plan::SeqScan { oid, with_tid: true, .. } => (*oid, None),
+            Plan::Filter { input, pred } => match &**input {
+                Plan::SeqScan { oid, with_tid: true, .. } => (*oid, Some(pred)),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        // the tid column (ncols) is not stored in the tuple
+        let reads_tid = |e: &BExpr| cols_used(std::iter::once(e)).iter().skip(ncols).any(|&u| u);
+        if pred.is_some_and(|p| !par_safe(p) || reads_tid(p)) || assigns.iter().any(|(_, e)| !par_safe(e) || reads_tid(e)) {
+            return Ok(None);
+        }
+        let (lo, hi) = self.st.scan_bounds(oid)?;
+        let workers = parallel_workers(hi - lo);
+        if workers <= 1 {
+            return Ok(None);
+        }
+        PARALLEL_SCANS.with(|c| c.set(c.get() + 1));
+        let st = self.st;
+        let per = (hi - lo).div_ceil(workers);
+        let sh = Shared((pred, assigns));
+        let parts = self.par_run(workers, |ex, w| {
+            let (pred, assigns) = *sh.get();
+            let (a, b) = (lo + w * per, (lo + (w + 1) * per).min(hi));
+            let snap = ex.snap.clone();
+            let mut out = Vec::new();
+            for (tid, r) in st.scan_slots_tid(oid, &snap, a, b)? {
+                let e = Env { row: r, parent: None };
+                if let Some(p) = pred {
+                    if !ex.eval_bool(p, &e)? {
+                        continue;
+                    }
+                }
+                let mut newv: Row = r[..ncols].to_vec();
+                for (k, (i, x)) in assigns.iter().enumerate() {
+                    newv[*i] = ex.eval(x, &e)?.assign(tys[k])?;
+                }
+                out.push((tid, newv));
+            }
+            Ok(out)
+        })?;
+        let mut rows = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+        for p in parts {
+            rows.extend(p);
+        }
+        Ok(Some(rows))
+    }
+
     /// Rows of `plan` computed by parallel workers, in the same order as a
     /// sequential run. None if the plan shape is not supported.
     fn par_rows(&mut self, plan: &Plan) -> Result<Option<Vec<Row>>> {

@@ -197,3 +197,64 @@ fn flat_or_err(s: &mut Session, sql: &str) -> Result<Vec<String>, String> {
         Err(e) => Err(format!("{} {}", e.code, e)),
     }
 }
+
+/// Run `sqls` on a fresh table with 1 and with 4 workers; each statement's
+/// outcome (tag or error, RETURNING rows) and the final table must match.
+fn update_both(sqls: &[&str], expect_parallel: bool) {
+    let mut outs = Vec::new();
+    for workers in [1, 4] {
+        let mut s = session();
+        table(&mut s);
+        set_parallel_workers(Some(workers));
+        let before = parallel_scans();
+        let mut out = Vec::new();
+        for sql in sqls {
+            let mut res = s.execute(sql);
+            out.push(match res.pop().unwrap() {
+                Ok(r) => format!("{} {:?}", r.tag, r.rows),
+                Err(e) => format!("{} {}", e.code, e),
+            });
+        }
+        if workers == 4 {
+            assert_eq!(parallel_scans() > before, expect_parallel, "parallel or not: {sqls:?}");
+        }
+        out.push(format!("{:?}", flat(&mut s, "select * from t order by id")));
+        // index lookups must find the new versions
+        out.push(format!("{:?}", flat(&mut s, "select id, v, a from t where id = 4000")));
+        out.push(format!("{:?}", flat(&mut s, "select id, v, a from t where id = 39999")));
+        set_parallel_workers(None);
+        outs.push(out);
+    }
+    assert_eq!(outs[0], outs[1], "{sqls:?}");
+}
+
+#[test]
+fn parallel_update_matches_sequential() {
+    update_both(&["update t set v = v + 1, a = a * 2 where id % 4 = 0"], true);
+    update_both(&["update t set note = note || 'x', b = not b"], true);
+    update_both(&["update t set a = a + 1 where g = 7 returning id, a, note"], true);
+    update_both(&["update t set v = 10 / (id - 39000) where id % 2 = 0"], true);
+    update_both(&["update t set v = v / (id - 20) where 10 / (id - 30000) > 0"], true);
+    update_both(&["update t set v = 99999999999 where id > 1000"], true);
+    // unique key changes are checked one row at a time, in scan order
+    update_both(&["update t set id = id + 1 where id % 2 = 0"], true);
+    update_both(&["update t set id = 40000 + id where id > 100"], true);
+    // in a transaction, after earlier changes of the same transaction
+    update_both(
+        &[
+            "begin",
+            "delete from t where id % 10 = 7",
+            "update t set g = g + 1000 where id % 3 = 1",
+            "update t set v = v + g where id % 3 = 1",
+            "rollback",
+            "update t set v = -v where id % 5 = 0",
+        ],
+        true,
+    );
+    // repeated updates leave dead versions for vacuum and compaction
+    let many: Vec<String> = (0..12).map(|i| format!("update t set v = v + {i} where id % 2 = {}", i % 2)).collect();
+    update_both(&many.iter().map(|s| s.as_str()).collect::<Vec<_>>(), true);
+    // subqueries and volatile functions stay sequential
+    update_both(&["update t set v = (select max(v) from t) where id % 1000 = 0"], false);
+    update_both(&["update t set v = 1 where id = 5"], false);
+}
