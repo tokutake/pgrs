@@ -57,11 +57,14 @@ fn main() {
         ok(&mut s, sql);
         let reps: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(15);
         let mut best = f64::MAX;
+        let mut tot = 0.0;
         for _ in 0..reps {
             let t = Instant::now();
             ok(&mut s, sql);
-            best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+            let e = t.elapsed().as_secs_f64() * 1000.0;
+            tot += e;
+            best = best.min(e);
         }
-        println!("{name:12} {best:8.2} ms");
+        println!("{name:12} {best:8.2} ms  mean {:8.2}", tot / reps as f64);
     }
 }

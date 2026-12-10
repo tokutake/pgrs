@@ -58,10 +58,58 @@ impl Ord for Key {
     }
 }
 
+/// Tids under one index key. Almost every key of a unique index (and most
+/// keys of others) has a single tid, which is kept inline instead of in a
+/// separately allocated vector.
+#[derive(Debug, Clone)]
+pub enum TidList {
+    One(Tid),
+    Many(Vec<Tid>),
+}
+
+impl TidList {
+    #[inline]
+    pub fn as_slice(&self) -> &[Tid] {
+        match self {
+            TidList::One(t) => std::slice::from_ref(t),
+            TidList::Many(v) => v,
+        }
+    }
+    fn push(&mut self, tid: Tid) {
+        match self {
+            TidList::One(t) => *self = TidList::Many(vec![*t, tid]),
+            TidList::Many(v) => v.push(tid),
+        }
+    }
+    /// Remove `tid`; returns true if the list is now empty.
+    fn remove(&mut self, tid: Tid) -> bool {
+        match self {
+            TidList::One(t) => *t == tid,
+            TidList::Many(v) => {
+                v.retain(|t| *t != tid);
+                match v.len() {
+                    0 => true,
+                    1 => {
+                        *self = TidList::One(v[0]);
+                        false
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+    fn map_tids(&mut self, f: impl Fn(Tid) -> Tid) {
+        match self {
+            TidList::One(t) => *t = f(*t),
+            TidList::Many(v) => v.iter_mut().for_each(|t| *t = f(*t)),
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct BTreeIndex {
     pub columns: Vec<usize>,
-    pub map: BTreeMap<Key, Vec<Tid>>,
+    pub map: BTreeMap<Key, TidList>,
 }
 
 impl BTreeIndex {
@@ -69,13 +117,17 @@ impl BTreeIndex {
         Key(self.columns.iter().map(|&c| values[c].clone()).collect())
     }
     pub fn insert(&mut self, values: &[Value], tid: Tid) {
-        self.map.entry(self.key_of(values)).or_default().push(tid);
+        match self.map.entry(self.key_of(values)) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(TidList::One(tid));
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().push(tid),
+        }
     }
     pub fn remove(&mut self, values: &[Value], tid: Tid) {
         let k = self.key_of(values);
         if let Some(v) = self.map.get_mut(&k) {
-            v.retain(|t| *t != tid);
-            if v.is_empty() {
+            if v.remove(tid) {
                 self.map.remove(&k);
             }
         }
@@ -147,6 +199,12 @@ impl TupleMap {
         let hi = hi.min(self.slots.len());
         self.slots[lo.min(hi)..hi].iter().filter_map(|t| t.as_ref())
     }
+    /// Tuples in slots `lo..hi` with their tids, in tid order.
+    pub fn slot_range_tid(&self, lo: usize, hi: usize) -> impl Iterator<Item = (Tid, &Tuple)> + '_ {
+        let hi = hi.min(self.slots.len());
+        let lo = lo.min(hi);
+        self.slots[lo..hi].iter().enumerate().filter_map(move |(i, t)| t.as_ref().map(|t| ((lo + i) as Tid, t)))
+    }
     pub fn values(&self) -> impl Iterator<Item = &Tuple> + '_ {
         let start = self.start.min(self.slots.len());
         self.slots[start..].iter().filter_map(|t| t.as_ref())
@@ -190,6 +248,41 @@ impl Heap {
         self.tuples.insert(tid, t);
     }
 
+    /// Remove many tuple versions at once (`dead` in increasing tid order).
+    /// When they are a sizeable share of the heap, each index is swept once
+    /// instead of looking up every removed key.
+    pub fn remove_tuples(&mut self, dead: &[Tid]) {
+        if self.indexes.is_empty() || dead.len() * 16 < self.tuples.len() {
+            for &tid in dead {
+                self.remove_tuple(tid);
+            }
+            return;
+        }
+        let mut is_dead = vec![false; self.tuples.slots.len()];
+        for &tid in dead {
+            if self.tuples.remove(&tid).is_some() {
+                is_dead[tid as usize] = true;
+            }
+        }
+        let gone = |t: Tid| is_dead.get(t as usize).copied().unwrap_or(false);
+        for idx in &mut self.indexes {
+            idx.map.retain(|_, v| match v {
+                TidList::One(t) => !gone(*t),
+                TidList::Many(ts) => {
+                    ts.retain(|t| !gone(*t));
+                    match ts.len() {
+                        0 => false,
+                        1 => {
+                            *v = TidList::One(ts[0]);
+                            true
+                        }
+                        _ => true,
+                    }
+                }
+            });
+        }
+    }
+
     pub fn remove_tuple(&mut self, tid: Tid) -> Option<Tuple> {
         let t = self.tuples.remove(&tid)?;
         for idx in &mut self.indexes {
@@ -204,12 +297,22 @@ impl Heap {
     /// that name old tids).
     pub fn compact(&mut self) {
         let old = std::mem::take(&mut self.tuples);
-        for (i, t) in old.slots.into_iter().flatten().enumerate() {
-            self.tuples.insert(i as Tid, t);
+        // new tid of each old slot (slots keep their order, so the index
+        // entries only need their tids renumbered, not their keys rebuilt)
+        let mut remap: Vec<Tid> = Vec::with_capacity(old.slots.len());
+        let mut slots: Vec<Option<Tuple>> = Vec::with_capacity(old.len);
+        for t in old.slots {
+            remap.push(slots.len() as Tid);
+            if t.is_some() {
+                slots.push(t);
+            }
         }
+        self.tuples = TupleMap { len: slots.len(), slots, start: 0 };
         self.next_tid = self.tuples.len() as Tid;
-        for i in 0..self.indexes.len() {
-            self.rebuild_index(i);
+        for idx in &mut self.indexes {
+            for v in idx.map.values_mut() {
+                v.map_tids(|t| remap[t as usize]);
+            }
         }
     }
 
