@@ -442,6 +442,19 @@ impl Storage {
             .map(|(tid, t)| (tid, t.values.as_slice())))
     }
 
+    /// Slot range of a table's heap (see `scan_slots`).
+    pub fn scan_bounds(&self, oid: Oid) -> Result<(usize, usize)> {
+        Ok(self.rel(oid)?.heap.tuples.slot_bounds())
+    }
+
+    /// Visible tuples in heap slots `lo..hi`, in physical order. Scanning
+    /// consecutive ranges yields the same rows as `scan`.
+    pub fn scan_slots<'a>(&'a self, oid: Oid, snap: &'a Snapshot, lo: usize, hi: usize) -> Result<impl Iterator<Item = &'a [Value]> + 'a> {
+        let rel = self.rel(oid)?;
+        let clog = &self.clog;
+        Ok(rel.heap.tuples.slot_range(lo, hi).filter(move |t| snap.visible(t, clog)).map(|t| t.values.as_slice()))
+    }
+
     /// All visible tuples, borrowed from the heap.
     pub fn scan_rows<'a>(&'a self, oid: Oid, snap: &Snapshot) -> Result<Vec<&'a [Value]>> {
         let rel = self.rel(oid)?;
