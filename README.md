@@ -11,6 +11,7 @@ psql -h 127.0.0.1 -p 5432 -U postgres         # 認証は trust 相当
 ```
 
 `--memory` を付けると、永続化しないインメモリモードで起動します。
+データの置き場所は切り替えられます。オブジェクトストレージに置くと、読み取り専用レプリカを何台でも足して読み取りをスケールアウトできます ([スケールアウトとサーバレス運用](#スケールアウトとサーバレス運用))。
 
 ## 構成 (PostgreSQL のソースとの対応)
 
@@ -21,17 +22,63 @@ psql -h 127.0.0.1 -p 5432 -U postgres         # 認証は trust 相当
 | `planner.rs`, `plan.rs` | 名前解決、型推論、述語のプッシュダウン、ハッシュ結合、インデックススキャンの選択 | `parser/analyze.c`, `optimizer/` |
 | `executor.rs` | 式の評価、集約、ソート、結合、集合演算、組み込み関数 | `executor/`, `utils/adt/` |
 | `engine.rs` | セッション、トランザクションブロック、DDL/DML の実行 | `tcop/postgres.c`, `commands/` |
-| `storage/` | MVCC ヒープ、B-tree インデックス、WAL、チェックポイント、8KB スロット付きページ | `access/heap`, `access/transam`, `storage/page` |
+| `storage/` | MVCC ヒープ、B-tree インデックス、WAL、チェックポイント、8KB スロット付きページ、レプリカの追従 | `access/heap`, `access/transam`, `storage/page`, `replication/` |
+| `storage/blob.rs`, `storage/s3.rs` | データの置き場所 (ローカルディレクトリ / S3 互換オブジェクトストレージ) | — |
 | `protocol.rs` | 簡易クエリと拡張クエリ (Parse/Bind/Describe/Execute/Sync) のプロトコル | `libpq/`, `tcop/` |
 
 ### トランザクションと永続化
 
 * **MVCC**: タプルごとに xmin/xmax/cmin/cmax を持ち、スナップショットで可視性を判定します (`HeapTupleSatisfiesMVCC` と同じ考え方)。分離レベルは READ COMMITTED です。
 * **書き込み競合**: 他のトランザクションが更新中の行に当たったときは、そのトランザクションの終了を待ってから文を再実行します (EvalPlanQual の簡略版)。デッドロックは待ち関係のグラフで検出します。
-* **WAL**: コミットごとに redo レコードを 1 件書き、fsync してから応答します。各レコードには CRC32 と LSN が付きます。fsync はロックの外で行い、同時にコミットするトランザクションは 1 回の fsync を共有します (グループコミット)。
+* **WAL**: コミットごとに redo レコードを 1 件書き、永続化してから応答します。各レコードには CRC32 と LSN が付きます。ローカルディレクトリでは追記ファイル `pg_wal` に書いて fsync し、オブジェクトストレージではまとめて 1 つのオブジェクト `wal/<先頭LSN>` として PUT します。書き込みはロックの外で行い、同時にコミットするトランザクションは 1 回の fsync / PUT を共有します (グループコミット)。
 * **ロック**: ストレージは読み書きロックで守ります。自動コミットの SELECT は共有ロックで並行に動き、それ以外の文は排他ロックで 1 つずつ動きます。
-* **チェックポイント**: ヒープを 8KB ページ形式で新しい世代ディレクトリに書き出し、`pg_control` をアトミックに置き換えてから WAL を切り詰めます。
+* **チェックポイント**: ヒープを 8KB ページ形式で新しい世代 (`base/<世代>-<ID>/`) に書き出し、それを指す制御レコード `control/<世代>` を作成してから WAL を切り詰めます。以前の形式 (`pg_control`) のデータディレクトリもそのまま読め、次のチェックポイントで新しい形式に移ります。
 * **リカバリ**: 起動時に最後のチェックポイントを読み、それ以降の WAL を再生します。末尾の書きかけのレコードは捨てます。
+
+## スケールアウトとサーバレス運用
+
+コンピュート (pgrs のプロセス) が状態を持たないように、データをオブジェクトストレージ (S3、Cloudflare R2、MinIO など S3 互換のもの) に置けます。
+書き込みを受けるプライマリは 1 台で、読み取り専用のレプリカは同じストレージを見て何台でも起動できます。
+コンテナや VM が落ちたり入れ替わったりしても、新しいプロセスがストレージから状態を復元します。
+
+```sh
+cargo build --release --features s3      # HTTPS クライアント (ureq) を含めてビルド。既定のビルドは依存なしのまま
+
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_REGION=ap-northeast-1
+# R2 / MinIO などは AWS_ENDPOINT_URL=https://<account>.r2.cloudflarestorage.com (R2 は AWS_REGION=auto)
+
+pgrs --store s3://my-bucket/prod -h 0.0.0.0 -p 5432                      # プライマリ (1 台)
+pgrs --store s3://my-bucket/prod -h 0.0.0.0 -p 5432 --replica            # レプリカ (必要なだけ)
+```
+
+| 設定 | 環境変数 | 既定値 |
+|---|---|---|
+| `-D DIR` / `--store LOCATION` / `--memory` | `PGRS_STORE` | `./data` |
+| `--replica` | `PGRS_REPLICA=1` | プライマリ |
+| `-p PORT` / `-h ADDR` | `PORT` / `PGRS_HOST` | `5432` / `127.0.0.1` |
+| `--max-connections N` | `PGRS_MAX_CONNECTIONS` | `1000` |
+| `--poll-interval MS` (レプリカが新しい WAL を確認する間隔) | `PGRS_POLL_INTERVAL_MS` | `1000` |
+
+`--store` には `s3://BUCKET/PREFIX`、`file:///PATH` (またはパス)、`memory://` を指定できます。
+ローカルディレクトリでも、同じディレクトリを指すレプリカを起動できます (`--store DIR --replica`)。
+
+### 仕組み
+
+* **レプリカ**: 起動時に最新のチェックポイントを読み、そのあとは `--poll-interval` ごとにプライマリが書いた WAL を取り込みます。1 つの WAL レコード (= 1 トランザクション) は丸ごと適用するので、途中までの状態は見えません。追いつく前に WAL がチェックポイントで消えていたら、チェックポイントから読み直します。
+* **書き込みの拒否**: レプリカへの書き込みは、PostgreSQL のホットスタンバイと同じく `25006 cannot execute INSERT in a read-only transaction` を返します。`SHOW transaction_read_only`、`pg_is_in_recovery()`、接続時の `in_hot_standby` / `default_transaction_read_only` でロールを判別できます。
+* **振り分け**: libpq の複数ホスト指定がそのまま使えます。書き込みは `host=a,b,c target_session_attrs=read-write` でプライマリへ、読み取りは `target_session_attrs=prefer-standby load_balance_hosts=random` (libpq 16 以降) でレプリカへ分散できます。前段に TCP ロードバランサを置いてもかまいません。
+* **フェイルオーバー**: プライマリが落ちたら、どこかで `--replica` なしで起動し直せば新しいプライマリになります。WAL と制御レコードは「既存なら失敗する」条件付き書き込み (`If-None-Match: *`) で作るため、旧プライマリが生きていても履歴を上書きできません。新しいプライマリは起動時に次の LSN を確保するので、旧プライマリは次の書き込みに失敗し、その時点でレプリカに切り替わります。
+* **接続数の上限**: 上限を超えた接続には `FATAL 53300 sorry, too many clients already` を返して切断します。アクセスが急増してもスレッドとメモリを使い切って全体が落ちることはなく、あふれた分だけがエラーになります。
+
+### 制約
+
+* 書き込みはプライマリ 1 台に集まります。スケールアウトするのは読み取りだけです。
+* レプリケーションは非同期です。レプリカには最大でおよそ `--poll-interval` の遅れがあり、プライマリに書いた直後にレプリカから読んでも見えないことがあります。
+* オブジェクトストレージでは、コミットの遅延に PUT 1 回分 (数十 ms) が加わります。同時に来たコミットは 1 回の PUT にまとめます。
+* チェックポイントはデータベース全体を書き出し、その間は他の処理を止めます。WAL が 16MB またはオブジェクト 500 個を超えると実行されます。
+* 起動時にデータベース全体をメモリに読み込みます。コールドスタートの時間とメモリ量はデータ量に比例します。
+* フェンシングは、条件付き PUT に対応したストアが前提です (S3、R2、MinIO は対応)。ローカルディレクトリでは、プライマリは 1 プロセスだけにしてください。
+* レプリカのポーリングごとに LIST が 2 回発生します。台数と間隔に応じてリクエスト料金がかかります。
 
 ## 対応している SQL
 
@@ -59,6 +106,8 @@ cargo test
 * `tests/queries.rs`: SQL の動作 (演算、NULL の三値論理、結合、集約、サブクエリ、制約、トランザクション、並行セッションの MVCC)
 * `tests/durability.rs`: WAL の再生、チェックポイント、書きかけの WAL、ロールバックした DDL
 * `tests/fast_paths.rs`: 高速化した実行経路 (上位 N 件のソート、ハッシュのキー、結合の列の省略、読み取りの並行実行、グループコミット)
+* `tests/scaling.rs`: オブジェクトストレージ上での再起動、レプリカの追従 (チェックポイントをまたぐ場合を含む)、並行読み取りの一貫性、二重プライマリのフェンシング、接続数の上限
+* `tests/s3_store.rs`: S3 クライアント (`cargo test --features s3` で実行)。SigV4 署名を検証する S3 互換のテスト用サーバに対して、条件付き PUT、一覧のページング、リトライ、データベース全体の動作を確認
 * 各モジュール内の単体テスト (字句解析、構文解析、ページ形式、可視性判定、CRC、MD5、numeric のバイナリ形式など)
 
 ## 今後の予定 (未対応の主な機能)

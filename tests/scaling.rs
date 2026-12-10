@@ -1,0 +1,286 @@
+//! Shared storage, read replicas and primary failover.
+//!
+//! These run against the in-process object store (`MemStore`), which
+//! behaves like S3: no local WAL file, one create-only object per WAL batch.
+
+mod common;
+use common::*;
+use pgrs::engine::{Engine, Session};
+use pgrs::storage::blob::{BlobStore, FsStore, MemStore};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn mem() -> Arc<dyn BlobStore> {
+    Arc::new(MemStore::default())
+}
+
+fn keys(store: &Arc<dyn BlobStore>, prefix: &str) -> Vec<String> {
+    store.list(prefix).unwrap()
+}
+
+#[test]
+fn object_store_survives_restart() {
+    let store = mem();
+    {
+        let engine = Engine::open_store(store.clone()).unwrap();
+        let mut s = Session::new(engine.clone());
+        exec(&mut s, "create table t (id serial primary key, v text)");
+        exec(&mut s, "insert into t (v) values ('a'), ('b'), ('c')");
+        exec(&mut s, "update t set v = 'B' where id = 2");
+        exec(&mut s, "delete from t where id = 3");
+        exec(&mut s, "begin; insert into t (v) values ('uncommitted')");
+        std::mem::forget(s); // crash: no commit, no checkpoint
+    }
+    assert!(!keys(&store, "wal/").is_empty(), "commits are in WAL objects");
+    assert_eq!(keys(&store, "control/").len(), 1);
+    let engine = Engine::open_store(store.clone()).unwrap();
+    let mut s = Session::new(engine.clone());
+    assert_eq!(flat(&mut s, "select id, v from t order by id"), vec!["1|a", "2|B"]);
+    exec(&mut s, "insert into t (v) values ('d')");
+    assert_eq!(err(&mut s, "insert into t values (1, 'dup')").code, "23505");
+    // checkpoint: WAL objects it covers and older generations are removed
+    drop(s);
+    engine.checkpoint().unwrap();
+    assert_eq!(keys(&store, "wal/"), Vec::<String>::new());
+    assert_eq!(keys(&store, "control/").len(), 1);
+    let bases: std::collections::BTreeSet<String> =
+        keys(&store, "base/").iter().map(|k| k.split('/').nth(1).unwrap().to_string()).collect();
+    assert_eq!(bases.len(), 1, "{bases:?}");
+    drop(engine);
+    let engine = Engine::open_store(store).unwrap();
+    let mut s = Session::new(engine);
+    assert_eq!(flat(&mut s, "select v from t order by id"), vec!["a", "B", "d"]);
+}
+
+#[test]
+fn replica_follows_primary() {
+    let store = mem();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id serial primary key, v text)");
+    exec(&mut p, "insert into t (v) values ('a')");
+
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    let mut r = Session::new(replica.clone());
+    assert_eq!(flat(&mut r, "select v from t"), vec!["a"]);
+
+    exec(&mut p, "insert into t (v) values ('b'), ('c')");
+    exec(&mut p, "begin; update t set v = 'A' where id = 1; delete from t where id = 3; commit");
+    exec(&mut p, "create index t_v on t (v)");
+    assert_eq!(flat(&mut r, "select v from t order by id"), vec!["a"], "not refreshed yet");
+    assert!(replica.refresh().unwrap());
+    assert!(!replica.refresh().unwrap(), "nothing new");
+    assert_eq!(flat(&mut r, "select v from t order by id"), vec!["A", "b"]);
+
+    // writes are refused the way a PostgreSQL hot standby refuses them
+    let e = err(&mut r, "insert into t (v) values ('x')");
+    assert_eq!((e.code.as_str(), e.message.as_str()), ("25006", "cannot execute INSERT in a read-only transaction"));
+    assert_eq!(err(&mut r, "update t set v = 'x'").message, "cannot execute UPDATE in a read-only transaction");
+    assert_eq!(err(&mut r, "create table u (x int)").message, "cannot execute CREATE TABLE in a read-only transaction");
+    assert_eq!(err(&mut r, "truncate t").message, "cannot execute TRUNCATE TABLE in a read-only transaction");
+    assert_eq!(err(&mut r, "select nextval('t_id_seq')").message, "cannot execute nextval() in a read-only transaction");
+    exec(&mut r, "begin; select count(*) from t; commit");
+
+    // clients can tell the roles apart
+    assert_eq!(val(&mut r, "show transaction_read_only"), "on");
+    assert_eq!(val(&mut r, "select pg_is_in_recovery()"), "t");
+    assert_eq!(val(&mut p, "show transaction_read_only"), "off");
+    assert_eq!(val(&mut p, "select pg_is_in_recovery()"), "f");
+
+    // sequences continue on the primary
+    exec(&mut p, "insert into t (v) values ('d')");
+    replica.refresh().unwrap();
+    assert_eq!(flat(&mut r, "select id, v from t order by id"), vec!["1|A", "2|b", "4|d"]);
+}
+
+#[test]
+fn replica_catches_up_across_checkpoints() {
+    let store = mem();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (x int)");
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    let mut r = Session::new(replica.clone());
+
+    // the replica misses WAL that a checkpoint then deletes
+    exec(&mut p, "insert into t values (1), (2)");
+    primary.checkpoint().unwrap();
+    assert!(keys(&store, "wal/").is_empty());
+    assert!(replica.refresh().unwrap());
+    assert_eq!(val(&mut r, "select sum(x) from t"), "3");
+
+    // a checkpoint the replica had already caught up with needs no reload
+    exec(&mut p, "insert into t values (10)");
+    replica.refresh().unwrap();
+    primary.checkpoint().unwrap();
+    exec(&mut p, "insert into t values (100)");
+    replica.refresh().unwrap();
+    assert_eq!(val(&mut r, "select sum(x) from t"), "113");
+
+    // DDL that rewrites the table
+    exec(&mut p, "alter table t add column y text default 'y'; alter table t rename to t2");
+    replica.refresh().unwrap();
+    assert_eq!(flat(&mut r, "select x, y from t2 order by x"), vec!["1|y", "2|y", "10|y", "100|y"]);
+}
+
+#[test]
+fn replicas_scale_reads_while_primary_writes() {
+    let store = mem();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id int primary key, v int)");
+    let replicas: Vec<Arc<Engine>> =
+        (0..3).map(|_| Engine::open_replica(store.clone(), Some(Duration::from_millis(5))).unwrap()).collect();
+
+    let writer = std::thread::spawn(move || {
+        let primary = primary;
+        for i in 1..=200 {
+            exec(&mut p, &format!("insert into t values ({i}, {i})"));
+            if i % 50 == 0 {
+                // checkpoints remove WAL that slow replicas may still need
+                primary.checkpoint().unwrap();
+            }
+        }
+    });
+    let mut readers = Vec::new();
+    for (n, replica) in replicas.iter().enumerate() {
+        for _ in 0..4 {
+            let replica = replica.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut s = Session::new(replica);
+                let mut last = 0i64;
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while last < 200 {
+                    assert!(Instant::now() < deadline, "replica {n} stuck at {last}");
+                    let row = rows(&mut s, "select count(*), coalesce(sum(v), 0) from t");
+                    let (count, sum): (i64, i64) = (row[0][0].parse().unwrap(), row[0][1].parse().unwrap());
+                    // every snapshot is a whole prefix of the primary's commits
+                    assert_eq!(sum, count * (count + 1) / 2, "replica {n} saw a partial state");
+                    assert!(count >= last, "replica {n} went backwards");
+                    last = count;
+                }
+            }));
+        }
+    }
+    writer.join().unwrap();
+    for r in readers {
+        r.join().unwrap();
+    }
+}
+
+#[test]
+fn second_primary_fences_the_first() {
+    let store = mem();
+    let old = Engine::open_store(store.clone()).unwrap();
+    let mut a = Session::new(old.clone());
+    exec(&mut a, "create table t (x int)");
+    exec(&mut a, "insert into t values (1)");
+
+    // failover: a new primary starts while the old one is still running
+    let new = Engine::open_store(store.clone()).unwrap();
+    let mut b = Session::new(new.clone());
+    exec(&mut b, "insert into t values (2)");
+
+    // the old primary's next commit fails instead of forking the history
+    let e = err(&mut a, "insert into t values (999)");
+    assert_eq!(e.code, "25006", "{}", e.message);
+    assert!(old.is_read_only());
+    assert_eq!(val(&mut a, "show transaction_read_only"), "on");
+    // ... and it turns into a replica of the new primary
+    old.refresh().unwrap();
+    assert_eq!(val(&mut a, "select sum(x) from t"), "3");
+    assert_eq!(err(&mut a, "insert into t values (999)").code, "25006");
+
+    exec(&mut b, "insert into t values (4)");
+    new.checkpoint().unwrap();
+    drop((a, b, old, new));
+    let engine = Engine::open_store(store).unwrap();
+    let mut s = Session::new(engine);
+    assert_eq!(flat(&mut s, "select x from t order by x"), vec!["1", "2", "4"]);
+}
+
+#[test]
+fn stale_primary_cannot_checkpoint_over_new_one() {
+    let store = mem();
+    let old = Engine::open_store(store.clone()).unwrap();
+    let mut a = Session::new(old.clone());
+    exec(&mut a, "create table t (x int); insert into t values (1)");
+    let new = Engine::open_store(store.clone()).unwrap();
+    let mut b = Session::new(new.clone());
+    exec(&mut b, "insert into t values (2)");
+    new.checkpoint().unwrap();
+    // the old primary never wrote again; its checkpoint must not win
+    assert_eq!(old.checkpoint().unwrap_err().code, "25006");
+    drop((a, b, old, new));
+    let engine = Engine::open_store(store).unwrap();
+    let mut s = Session::new(engine);
+    assert_eq!(val(&mut s, "select sum(x) from t"), "3");
+}
+
+#[test]
+fn local_directory_replica() {
+    let dir = std::env::temp_dir().join(format!("pgrs-test-localrep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let primary = Engine::open(&dir).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (x int)");
+    exec(&mut p, "insert into t values (1)");
+    let replica = Engine::open_replica(Arc::new(FsStore::new(&dir).unwrap()), None).unwrap();
+    let mut r = Session::new(replica.clone());
+    assert_eq!(val(&mut r, "select sum(x) from t"), "1");
+    exec(&mut p, "insert into t values (2)");
+    replica.refresh().unwrap();
+    assert_eq!(val(&mut r, "select sum(x) from t"), "3");
+    primary.checkpoint().unwrap();
+    exec(&mut p, "insert into t values (4)");
+    replica.refresh().unwrap();
+    assert_eq!(val(&mut r, "select sum(x) from t"), "7");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn connection_limit_refuses_with_53300() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn startup(addr: std::net::SocketAddr) -> (TcpStream, u8, Vec<u8>) {
+        let mut c = TcpStream::connect(addr).unwrap();
+        let mut body = Vec::new();
+        body.extend_from_slice(&196608i32.to_be_bytes());
+        body.extend_from_slice(b"user\0postgres\0\0");
+        let mut pkt = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        pkt.extend_from_slice(&body);
+        c.write_all(&pkt).unwrap();
+        let mut head = [0u8; 5];
+        c.read_exact(&mut head).unwrap();
+        let len = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize - 4;
+        let mut rest = vec![0u8; len];
+        c.read_exact(&mut rest).unwrap();
+        (c, head[0], rest)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let engine = Engine::in_memory();
+    std::thread::spawn(move || {
+        pgrs::protocol::serve_listener(engine, listener, pgrs::protocol::ServeOptions { max_connections: 2 }).unwrap();
+    });
+    let (c1, t1, _) = startup(addr);
+    let (_c2, t2, _) = startup(addr);
+    assert_eq!((t1, t2), (b'R', b'R'));
+    let (_, t3, body) = startup(addr);
+    assert_eq!(t3, b'E');
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("53300") && text.contains("too many clients") && text.contains("FATAL"), "{text}");
+    // a slot frees up when a client leaves
+    drop(c1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (_c, t, _) = startup(addr);
+        if t == b'R' {
+            break;
+        }
+        assert!(Instant::now() < deadline, "slot was not released");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

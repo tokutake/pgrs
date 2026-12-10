@@ -1,24 +1,38 @@
 //! Storage manager: catalog, heaps, MVCC, write-ahead log and checkpoints.
 //!
 //! Durability model (a simplified version of PostgreSQL's):
-//!  * Every committed transaction appends one WAL record (its redo ops) and
-//!    fsyncs before the commit is acknowledged.
+//!  * Every committed transaction appends one WAL record (its redo ops),
+//!    which is durable before the commit is acknowledged (see `wal`).
 //!  * A checkpoint writes every heap as 8 KiB pages into a fresh generation
-//!    directory, then atomically replaces the control/catalog file that
-//!    remembers the generation and the last WAL LSN it covers.
-//!  * Recovery loads the last checkpoint and replays WAL records after it.
+//!    (`base/<gen>-<id>/<oid>`), then creates the control record
+//!    `control/<gen>` that names it and the last WAL LSN it covers.
+//!  * Recovery loads the newest checkpoint and replays WAL records after it.
+//!
+//! The data lives in a `BlobStore`: a local directory (the WAL is then an
+//! append-only file) or an object store shared by several servers. With an
+//! object store, one server is the primary and any number of read-only
+//! replicas follow its WAL (`fetch_replica_update`). WAL objects and
+//! control records are create-only, so a second primary cannot overwrite
+//! the first one's history: whichever loses the race is "fenced" and stops
+//! writing.
 
+pub mod blob;
 pub mod catalog;
 pub mod codec;
 pub mod heap;
 pub mod mvcc;
+#[cfg(feature = "s3")]
+pub mod s3;
+pub mod wal;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use blob::{get_many, put_many, put_new_checked, BlobStore, FsStore};
+use wal::{fenced_error, parse_frames, wal_key_lsn, Segment, WalFlusher, WalSink, WAL_PREFIX};
 
 use catalog::{Column, IndexDef, Oid, TableDef, FIRST_NORMAL_OID};
 use codec::{crc32, Dec, Enc};
@@ -28,12 +42,79 @@ use mvcc::{Cid, Clog, Snapshot, TxStatus, Xid, FIRST_NORMAL_XID, FROZEN_XID, INV
 use crate::error::{PgError, Result};
 use crate::types::Value;
 
-const CONTROL_FILE: &str = "pg_control";
+/// Control file of data directories written before control records were
+/// versioned (format 1); still read, replaced by the next checkpoint.
+const LEGACY_CONTROL: &str = "pg_control";
+const CONTROL_PREFIX: &str = "control/";
+const BASE_PREFIX: &str = "base/";
+/// The WAL file of a local data directory.
 const WAL_FILE: &str = "pg_wal";
 const MAGIC: &[u8; 4] = b"PGRS";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 /// Checkpoint once the WAL grows beyond this size (and no xact is running).
 const CHECKPOINT_WAL_SIZE: u64 = 16 * 1024 * 1024;
+/// ... or once there are this many WAL objects (each is one GET at startup).
+const CHECKPOINT_WAL_SEGMENTS: usize = 500;
+
+fn control_key(generation: u64) -> String {
+    format!("{CONTROL_PREFIX}{generation:020}")
+}
+
+/// Generation of a `base/<gen>[-<id>]/<oid>` key.
+fn base_key_generation(key: &str) -> Option<u64> {
+    key.strip_prefix(BASE_PREFIX)?.split('/').next()?.split('-').next()?.parse().ok()
+}
+
+/// A per-checkpoint id, so two servers racing to write the same generation
+/// never write to the same heap objects.
+fn unique_id() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let mut x = t ^ ((std::process::id() as u64) << 32) ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // splitmix64 finaliser
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+pub fn read_only_error(what: &str) -> PgError {
+    PgError::new("25006", format!("cannot execute {what} in a read-only transaction"))
+}
+
+/// A decoded checkpoint control record.
+struct Control {
+    generation: u64,
+    redo_lsn: u64,
+    data: Vec<u8>,
+}
+
+/// WAL read back from the store.
+struct WalRead {
+    /// Records after the requested LSN, in order.
+    records: Vec<(u64, Vec<WalOp>)>,
+    /// Objects seen (object stores).
+    segments: Vec<Segment>,
+    /// Valid length of the WAL file (local directories).
+    file_len: u64,
+}
+
+/// What a replica has to do to catch up with the primary.
+pub enum ReplicaUpdate {
+    /// Nothing new.
+    None,
+    /// Apply these WAL records; the newest checkpoint is `generation`.
+    Apply { records: Vec<(u64, Vec<WalOp>)>, generation: u64 },
+    /// The replica fell behind a checkpoint: replace it with a fresh copy.
+    Reload(Box<Storage>),
+}
+
+/// Where a replica is (taken under the lock, used without it).
+pub struct ReplicaPosition {
+    store: Arc<dyn BlobStore>,
+    generation: u64,
+    applied_lsn: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct Sequence {
@@ -105,38 +186,13 @@ pub struct Transaction {
     pub currvals: HashMap<String, i64>,
 }
 
-/// Flushes the WAL for committing transactions. Several transactions that
-/// wait at the same time share one fsync (group commit).
-#[derive(Debug)]
-pub struct WalFlusher {
-    file: File,
-    /// Highest record number known to be on disk.
-    flushed: Mutex<u64>,
-    /// Number of records written so far.
-    written: AtomicU64,
-}
-
-impl WalFlusher {
-    /// Wait until record `seq` is on disk.
-    pub fn flush_upto(&self, seq: u64) -> Result<()> {
-        let mut flushed = self.flushed.lock().unwrap_or_else(|p| p.into_inner());
-        if *flushed >= seq {
-            return Ok(());
-        }
-        let target = self.written.load(AtomicOrdering::SeqCst);
-        self.file.sync_data()?;
-        *flushed = target;
-        Ok(())
-    }
-}
-
 pub struct Relation {
     pub def: TableDef,
     pub heap: Heap,
 }
 
 pub struct Storage {
-    data_dir: Option<PathBuf>,
+    store: Option<Arc<dyn BlobStore>>,
     relations: HashMap<Oid, Relation>,
     names: HashMap<String, Oid>,
     pub sequences: std::sync::Mutex<BTreeMap<String, Sequence>>,
@@ -145,18 +201,21 @@ pub struct Storage {
     pub clog: Clog,
     active: HashSet<Xid>,
     waiting: HashMap<Xid, Xid>,
-    wal: Option<File>,
+    /// Present on a primary with durable storage.
     flusher: Option<Arc<WalFlusher>>,
     wal_size: u64,
-    next_lsn: u64,
+    /// Last WAL record reflected in memory (recovery / replica position).
+    applied_lsn: u64,
     checkpoint_gen: u64,
     dead_tuples: usize,
+    /// A replica (or a primary that was superseded): no writes.
+    read_only: bool,
 }
 
 impl Storage {
     pub fn in_memory() -> Storage {
         Storage {
-            data_dir: None,
+            store: None,
             relations: HashMap::new(),
             names: HashMap::new(),
             sequences: std::sync::Mutex::new(BTreeMap::new()),
@@ -165,35 +224,188 @@ impl Storage {
             clog: Clog::default(),
             active: HashSet::new(),
             waiting: HashMap::new(),
-            wal: None,
             flusher: None,
             wal_size: 0,
-            next_lsn: 1,
+            applied_lsn: 0,
             checkpoint_gen: 0,
             dead_tuples: 0,
+            read_only: false,
         }
     }
 
-    /// Open (or initialise) a data directory and run crash recovery.
+    /// Open (or initialise) a local data directory and run crash recovery.
     pub fn open(dir: &Path) -> Result<Storage> {
-        fs::create_dir_all(dir)?;
+        Storage::open_store(Arc::new(FsStore::new(dir)?))
+    }
+
+    /// Open a store as the primary: recover, then take over the WAL.
+    pub fn open_store(store: Arc<dyn BlobStore>) -> Result<Storage> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let (mut s, wal, replayed, had_control) = Storage::load(store.clone(), false)?;
+            let sink = match store.local_dir() {
+                Some(dir) => WalSink::File(OpenOptions::new().create(true).append(true).open(dir.join(WAL_FILE))?),
+                None => WalSink::Objects(store.clone()),
+            };
+            s.wal_size = wal.file_len;
+            let flusher = Arc::new(WalFlusher::new(sink, s.applied_lsn + 1, wal.file_len, wal.segments));
+            s.flusher = Some(flusher.clone());
+            if store.local_dir().is_none() {
+                // Claim the next LSN with an empty record. A previous primary
+                // that is still running now fails its next write instead of
+                // ours. If someone wrote there first, recover again.
+                let seq = flusher.append(encode_payload(&[]));
+                if let Err(e) = flusher.flush_upto(seq) {
+                    if flusher.is_fenced() && attempt < 5 {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                s.applied_lsn = flusher.last_lsn();
+                if !had_control || flusher.segment_count() > CHECKPOINT_WAL_SEGMENTS / 2 {
+                    s.checkpoint()?;
+                }
+            } else if !had_control || replayed > 0 {
+                s.checkpoint()?;
+            }
+            return Ok(s);
+        }
+    }
+
+    /// Open a store as a read-only replica (no WAL is written, nothing is
+    /// repaired). Use `fetch_replica_update` to follow the primary.
+    pub fn open_replica(store: Arc<dyn BlobStore>) -> Result<Storage> {
+        // A checkpoint on the primary can delete what we are reading; retry.
+        let mut last = None;
+        for _ in 0..5 {
+            match Storage::load(store.clone(), true) {
+                Ok((s, ..)) => return Ok(s),
+                Err(e) => last = Some(e),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Err(last.unwrap())
+    }
+
+    /// Load the newest checkpoint and replay the WAL after it.
+    /// Returns the storage, what was read of the WAL, how many records were
+    /// replayed and whether a checkpoint existed.
+    fn load(store: Arc<dyn BlobStore>, replica: bool) -> Result<(Storage, WalRead, usize, bool)> {
         let mut s = Storage::in_memory();
-        s.data_dir = Some(dir.to_path_buf());
-        let control = dir.join(CONTROL_FILE);
-        let mut redo_lsn = 0;
-        if control.exists() {
-            redo_lsn = s.load_checkpoint(&control)?;
+        s.store = Some(store.clone());
+        s.read_only = replica;
+        let control = find_control(store.as_ref())?;
+        let had_control = control.is_some();
+        if let Some(c) = &control {
+            s.load_checkpoint(c)?;
         }
-        s.next_lsn = redo_lsn + 1;
-        let replayed = s.replay_wal(redo_lsn)?;
-        let wal = OpenOptions::new().create(true).append(true).open(dir.join(WAL_FILE))?;
-        s.flusher = Some(Arc::new(WalFlusher { file: wal.try_clone()?, flushed: Mutex::new(0), written: AtomicU64::new(0) }));
-        s.wal = Some(wal);
-        s.wal_size = fs::metadata(dir.join(WAL_FILE))?.len();
-        if !control.exists() || replayed > 0 {
-            s.checkpoint()?;
+        let wal = read_wal(store.as_ref(), s.applied_lsn, !replica)?;
+        let replayed = wal.records.len();
+        s.apply_records(&wal.records)?;
+        Ok((s, WalRead { records: Vec::new(), ..wal }, replayed, had_control))
+    }
+
+    /// Replay WAL records, which must continue exactly where we are.
+    fn apply_records(&mut self, records: &[(u64, Vec<WalOp>)]) -> Result<()> {
+        for (lsn, ops) in records {
+            if *lsn != self.applied_lsn + 1 {
+                return Err(PgError::new(
+                    "XX001",
+                    format!("WAL is missing records {} to {}", self.applied_lsn + 1, lsn - 1),
+                ));
+            }
+            for op in ops {
+                self.redo(op.clone());
+            }
+            self.applied_lsn = *lsn;
         }
-        Ok(s)
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ replicas
+
+    /// True for replicas and for a primary that another server superseded.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only || self.flusher.as_ref().is_some_and(|f| f.is_fenced())
+    }
+
+    /// True for a primary that another server superseded.
+    pub fn is_fenced(&self) -> bool {
+        self.flusher.as_ref().is_some_and(|f| f.is_fenced())
+    }
+
+    /// True for a replica that follows a store.
+    pub fn is_replica(&self) -> bool {
+        self.read_only && self.store.is_some()
+    }
+
+    /// Stop being the primary (after being fenced) and follow the store as
+    /// a replica from the last record this server wrote.
+    pub fn demote(&mut self) {
+        if let Some(f) = self.flusher.take() {
+            self.applied_lsn = f.last_lsn();
+        }
+        self.read_only = true;
+    }
+
+    pub fn replica_position(&self) -> Option<ReplicaPosition> {
+        if !self.is_replica() {
+            return None;
+        }
+        Some(ReplicaPosition { store: self.store.clone()?, generation: self.checkpoint_gen, applied_lsn: self.applied_lsn })
+    }
+
+    /// Find out (without holding the storage lock) what a replica at `pos`
+    /// is missing.
+    pub fn fetch_replica_update(pos: &ReplicaPosition) -> Result<ReplicaUpdate> {
+        let store = pos.store.as_ref();
+        let mut generation = pos.generation;
+        if newest_control(store)?.is_some_and(|(g, _)| g != pos.generation) {
+            // A checkpoint happened. If it covers WAL we have not applied,
+            // that WAL may already be deleted: start over from it.
+            if let Some(c) = find_control(store)? {
+                if c.redo_lsn > pos.applied_lsn {
+                    return Ok(ReplicaUpdate::Reload(Box::new(Storage::open_replica(pos.store.clone())?)));
+                }
+                generation = c.generation;
+            }
+        }
+        let wal = read_wal(store, pos.applied_lsn, false)?;
+        if wal.records.first().is_some_and(|(lsn, _)| *lsn != pos.applied_lsn + 1) {
+            // a checkpoint removed WAL between our reads
+            return Ok(ReplicaUpdate::Reload(Box::new(Storage::open_replica(pos.store.clone())?)));
+        }
+        if wal.records.is_empty() && generation == pos.generation {
+            return Ok(ReplicaUpdate::None);
+        }
+        Ok(ReplicaUpdate::Apply { records: wal.records, generation })
+    }
+
+    /// Apply what `fetch_replica_update` found. Returns false (and changes
+    /// nothing) if the records do not continue where this replica is.
+    pub fn apply_replica_update(&mut self, records: &[(u64, Vec<WalOp>)], generation: u64) -> bool {
+        if records.first().is_some_and(|(lsn, _)| *lsn != self.applied_lsn + 1) {
+            return false;
+        }
+        if self.apply_records(records).is_err() {
+            return false;
+        }
+        self.checkpoint_gen = generation;
+        true
+    }
+
+    /// LSN of the last WAL record this server has applied or written.
+    pub fn last_lsn(&self) -> u64 {
+        match &self.flusher {
+            Some(f) => f.last_lsn(),
+            None => self.applied_lsn,
+        }
+    }
+
+    /// Where the data lives, for messages.
+    pub fn location(&self) -> String {
+        self.store.as_ref().map(|s| s.describe()).unwrap_or_else(|| "memory".into())
     }
 
     // ------------------------------------------------------------ catalog access
@@ -364,6 +576,9 @@ impl Storage {
         if tx.redo.is_empty() {
             return Ok(None);
         }
+        if self.read_only {
+            return Err(read_only_error("a write"));
+        }
         self.write_wal(&tx.redo)
     }
 
@@ -389,7 +604,8 @@ impl Storage {
         if !self.active.is_empty() {
             return;
         }
-        if self.wal_size > CHECKPOINT_WAL_SIZE {
+        let segments = self.flusher.as_ref().map(|f| f.segment_count()).unwrap_or(0);
+        if self.wal_size > CHECKPOINT_WAL_SIZE || segments > CHECKPOINT_WAL_SEGMENTS {
             // A failed checkpoint is not fatal: the WAL still has everything.
             let _ = self.checkpoint();
         } else if self.dead_tuples > 10_000 {
@@ -712,6 +928,9 @@ impl Storage {
     }
 
     pub fn nextval(&self, tx: &mut Transaction, name: &str) -> Result<i64> {
+        if self.is_read_only() {
+            return Err(read_only_error("nextval()"));
+        }
         let mut seqs = self.sequences.lock().unwrap();
         let s = seqs
             .get_mut(name)
@@ -727,6 +946,9 @@ impl Storage {
     }
 
     pub fn setval(&self, tx: &mut Transaction, name: &str, v: i64, is_called: bool) -> Result<i64> {
+        if self.is_read_only() {
+            return Err(read_only_error("setval()"));
+        }
         let mut seqs = self.sequences.lock().unwrap();
         let s = seqs
             .get_mut(name)
@@ -768,30 +990,35 @@ impl Storage {
 
     /// Write a consistent image of the database and truncate the WAL.
     pub fn checkpoint(&mut self) -> Result<()> {
-        let Some(dir) = self.data_dir.clone() else {
-            return Ok(());
+        let (Some(store), Some(flusher)) = (self.store.clone(), self.flusher.clone()) else {
+            return Ok(()); // in memory, or a replica
         };
         if !self.active.is_empty() {
             return Err(PgError::new("55000", "cannot checkpoint while transactions are running"));
         }
+        flusher.flush_all()?;
+        if flusher.is_fenced() {
+            return Err(fenced_error());
+        }
         self.vacuum();
         let generation = self.checkpoint_gen + 1;
-        let base = dir.join("base").join(generation.to_string());
-        fs::create_dir_all(&base)?;
+        let base = format!("{BASE_PREFIX}{generation}-{:016x}", unique_id());
+        let mut heaps = Vec::with_capacity(self.relations.len());
         for rel in self.relations.values() {
-            Heap::write_file(
-                &base.join(rel.def.oid.to_string()),
-                rel.heap.tuples.iter().map(|(tid, t)| (*tid, t.values.as_slice())),
-            )?;
+            let data = Heap::encode_pages(rel.heap.tuples.iter().map(|(tid, t)| (*tid, t.values.as_slice())))?;
+            heaps.push((format!("{base}/{}", rel.def.oid), data));
         }
-        sync_dir(&base)?;
-        // control file: magic, version, generation, redo lsn, next oid, catalog, sequences
+        put_many(store.as_ref(), &heaps)?;
+        let redo_lsn = flusher.last_lsn();
+        // control record: magic, version, generation, redo lsn, next oid,
+        // base location, catalog, sequences, crc
         let mut e = Enc::new();
         e.buf.extend_from_slice(MAGIC);
         e.u32(FORMAT_VERSION);
         e.u64(generation);
-        e.u64(self.next_lsn - 1);
+        e.u64(redo_lsn);
         e.u32(self.next_oid);
+        e.str(&base);
         let mut rels: Vec<&Relation> = self.relations.values().collect();
         rels.sort_by_key(|r| r.def.oid);
         e.u32(rels.len() as u32);
@@ -807,61 +1034,62 @@ impl Storage {
         }
         let crc = crc32(&e.buf);
         e.u32(crc);
-        let tmp = dir.join(format!("{CONTROL_FILE}.tmp"));
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(&e.buf)?;
-            f.sync_all()?;
+        if !put_new_checked(store.as_ref(), &control_key(generation), &e.buf)? {
+            // another server checkpointed this generation: it is the primary now
+            for (key, _) in &heaps {
+                let _ = store.delete(key);
+            }
+            flusher.fence();
+            return Err(fenced_error());
         }
-        fs::rename(&tmp, dir.join(CONTROL_FILE))?;
-        sync_dir(&dir)?;
         self.checkpoint_gen = generation;
-        // Everything up to next_lsn-1 is now in the checkpoint.
-        if let Some(w) = self.wal.as_mut() {
-            w.set_len(0)?;
-            w.sync_all()?;
-        } else {
-            let _ = File::create(dir.join(WAL_FILE));
-        }
+        self.applied_lsn = redo_lsn;
+        // Everything up to redo_lsn is now in the checkpoint.
+        flusher.truncate(redo_lsn)?;
         self.wal_size = 0;
-        // remove older generations
-        if let Ok(entries) = fs::read_dir(dir.join("base")) {
-            for ent in entries.flatten() {
-                if ent.file_name() != generation.to_string().as_str() {
-                    let _ = fs::remove_dir_all(ent.path());
-                }
+        // Older generations are no longer needed. (A replica still loading
+        // one notices the missing objects and starts over.)
+        for key in store.list(CONTROL_PREFIX)? {
+            if key.strip_prefix(CONTROL_PREFIX).and_then(|g| g.parse::<u64>().ok()).is_some_and(|g| g < generation) {
+                store.delete(&key)?;
+            }
+        }
+        if store.local_dir().is_some() {
+            store.delete(LEGACY_CONTROL)?;
+        }
+        for key in store.list(BASE_PREFIX)? {
+            if base_key_generation(&key).is_some_and(|g| g < generation) {
+                store.delete(&key)?;
             }
         }
         Ok(())
     }
 
-    fn load_checkpoint(&mut self, control: &Path) -> Result<u64> {
-        let data = fs::read(control)?;
-        if data.len() < 8 || &data[..4] != MAGIC {
-            return Err(PgError::new("XX001", "invalid control file"));
-        }
-        let (body, crc) = data.split_at(data.len() - 4);
-        if crc32(body) != u32::from_le_bytes(crc.try_into().unwrap()) {
-            return Err(PgError::new("XX001", "incorrect checksum in control file"));
-        }
+    fn load_checkpoint(&mut self, control: &Control) -> Result<()> {
+        let data = &control.data;
+        let (body, _) = data.split_at(data.len() - 4);
         let mut d = Dec::new(&body[4..]);
         let version = d.u32()?;
-        if version != FORMAT_VERSION {
-            return Err(PgError::new("XX001", format!("unsupported data format version {version}")));
-        }
-        let generation = d.u64()?;
+        let _generation = d.u64()?;
         let redo_lsn = d.u64()?;
         self.next_oid = d.u32()?;
-        let base = self.data_dir.as_ref().unwrap().join("base").join(generation.to_string());
+        let base = if version >= 2 { d.str()? } else { format!("{BASE_PREFIX}{}", control.generation) };
         let n = d.u32()?;
+        let mut defs = Vec::with_capacity(n as usize);
         for _ in 0..n {
             let def = TableDef::decode(&mut d)?;
             let next_tid = d.u64()?;
+            defs.push((def, next_tid));
+        }
+        let keys: Vec<String> = defs.iter().map(|(def, _)| format!("{base}/{}", def.oid)).collect();
+        let heaps = get_many(self.store.as_ref().unwrap().as_ref(), &keys)?;
+        for (((def, next_tid), key), data) in defs.into_iter().zip(&keys).zip(heaps) {
+            let data = data.ok_or_else(|| PgError::new("XX001", format!("could not read heap \"{key}\": not found")))?;
             let mut heap = Heap::default();
             for idx in &def.indexes {
                 heap.indexes.push(heap::BTreeIndex { columns: idx.columns.clone(), map: BTreeMap::new() });
             }
-            for (tid, values) in Heap::read_file(&base.join(def.oid.to_string()))? {
+            for (tid, values) in Heap::decode_pages(&data, key)? {
                 heap.insert_tuple(tid, frozen(values));
             }
             heap.next_tid = heap.next_tid.max(next_tid);
@@ -875,81 +1103,22 @@ impl Storage {
             let is_called = d.u8()? != 0;
             self.sequences.lock().unwrap().insert(name, Sequence { last_value, is_called });
         }
-        self.checkpoint_gen = generation;
-        Ok(redo_lsn)
+        self.checkpoint_gen = control.generation;
+        self.applied_lsn = redo_lsn;
+        Ok(())
     }
 
     // ------------------------------------------------------------ WAL
 
-    /// Append a WAL record (not yet flushed); returns its flush ticket.
+    /// Queue a WAL record (not yet durable); returns its flush ticket.
     fn write_wal(&mut self, ops: &[WalOp]) -> Result<Option<(Arc<WalFlusher>, u64)>> {
-        let (Some(wal), Some(f)) = (self.wal.as_mut(), self.flusher.as_ref()) else {
+        let Some(f) = self.flusher.as_ref() else {
             return Ok(None);
         };
-        let mut e = Enc::new();
-        e.u64(self.next_lsn);
-        e.u32(ops.len() as u32);
-        for op in ops {
-            encode_op(&mut e, op);
-        }
-        let mut rec = Vec::with_capacity(e.buf.len() + 8);
-        rec.extend_from_slice(&(e.buf.len() as u32).to_le_bytes());
-        rec.extend_from_slice(&crc32(&e.buf).to_le_bytes());
-        rec.extend_from_slice(&e.buf);
-        wal.write_all(&rec)?;
-        self.wal_size += rec.len() as u64;
-        self.next_lsn += 1;
-        let seq = f.written.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let payload = encode_payload(ops);
+        self.wal_size += payload.len() as u64 + 16;
+        let seq = f.append(payload);
         Ok(Some((f.clone(), seq)))
-    }
-
-    fn replay_wal(&mut self, redo_lsn: u64) -> Result<usize> {
-        let path = self.data_dir.as_ref().unwrap().join(WAL_FILE);
-        let mut data = Vec::new();
-        match File::open(&path) {
-            Ok(mut f) => {
-                f.read_to_end(&mut data)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(e.into()),
-        }
-        let mut pos = 0;
-        let mut replayed = 0;
-        let mut valid_end = 0;
-        while pos + 8 <= data.len() {
-            let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
-            let crc = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
-            if pos + 8 + len > data.len() {
-                break; // torn write at the end: the xact never committed
-            }
-            let body = &data[pos + 8..pos + 8 + len];
-            if crc32(body) != crc {
-                break;
-            }
-            let mut d = Dec::new(body);
-            let lsn = d.u64()?;
-            let n = d.u32()?;
-            let mut ops = Vec::with_capacity(n as usize);
-            for _ in 0..n {
-                ops.push(decode_op(&mut d)?);
-            }
-            if lsn > redo_lsn {
-                for op in ops {
-                    self.redo(op);
-                }
-                replayed += 1;
-            }
-            self.next_lsn = self.next_lsn.max(lsn + 1);
-            pos += 8 + len;
-            valid_end = pos;
-        }
-        if valid_end < data.len() {
-            // discard the torn tail so later appends start at a record boundary
-            let f = OpenOptions::new().write(true).open(&path)?;
-            f.set_len(valid_end as u64)?;
-            f.sync_all()?;
-        }
-        Ok(replayed)
     }
 
     fn redo(&mut self, op: WalOp) {
@@ -1043,12 +1212,120 @@ fn apply_rewrite(heap: &mut Heap, rw: &Rewrite) {
     }
 }
 
-fn sync_dir(dir: &Path) -> Result<()> {
-    // fsync on a directory makes renames durable (no-op where unsupported)
-    if let Ok(f) = File::open(dir) {
-        let _ = f.sync_all();
+/// Generation and key of the newest control record (one LIST).
+fn newest_control(store: &dyn BlobStore) -> Result<Option<(u64, String)>> {
+    Ok(store
+        .list(CONTROL_PREFIX)?
+        .into_iter()
+        .filter_map(|k| Some((k.strip_prefix(CONTROL_PREFIX)?.parse::<u64>().ok()?, k)))
+        .max())
+}
+
+/// The newest checkpoint control record, verified.
+fn find_control(store: &dyn BlobStore) -> Result<Option<Control>> {
+    let newest = newest_control(store)?;
+    let data = match &newest {
+        Some((_, key)) => store
+            .get(key)?
+            .ok_or_else(|| PgError::new("XX001", format!("control record \"{key}\" disappeared while reading it")))?,
+        None => match store.get(LEGACY_CONTROL)? {
+            Some(d) => d,
+            None => return Ok(None),
+        },
+    };
+    if data.len() < 12 || &data[..4] != MAGIC {
+        return Err(PgError::new("XX001", "invalid control file"));
     }
-    Ok(())
+    let (body, crc) = data.split_at(data.len() - 4);
+    if crc32(body) != u32::from_le_bytes(crc.try_into().unwrap()) {
+        return Err(PgError::new("XX001", "incorrect checksum in control file"));
+    }
+    let mut d = Dec::new(&body[4..]);
+    let version = d.u32()?;
+    if version != 1 && version != FORMAT_VERSION {
+        return Err(PgError::new("XX001", format!("unsupported data format version {version}")));
+    }
+    let generation = d.u64()?;
+    let redo_lsn = d.u64()?;
+    Ok(Some(Control { generation, redo_lsn, data }))
+}
+
+/// Read the WAL records after `after_lsn`. For a local directory with
+/// `repair`, a torn record at the end of the file (a crash mid-write; that
+/// transaction never committed) is cut off.
+fn read_wal(store: &dyn BlobStore, after_lsn: u64, repair: bool) -> Result<WalRead> {
+    let mut out = WalRead { records: Vec::new(), segments: Vec::new(), file_len: 0 };
+    let push = |out: &mut WalRead, lsn: u64, payload: &[u8]| -> Result<()> {
+        if lsn > after_lsn {
+            out.records.push((lsn, decode_payload(payload)?));
+        }
+        Ok(())
+    };
+    if let Some(dir) = store.local_dir() {
+        let path = dir.join(WAL_FILE);
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        let (frames, valid_end) = parse_frames(&data);
+        for (lsn, payload) in frames {
+            push(&mut out, lsn, payload)?;
+        }
+        if repair && valid_end < data.len() {
+            // discard the torn tail so later appends start at a record boundary
+            let f = OpenOptions::new().write(true).open(&path)?;
+            f.set_len(valid_end as u64)?;
+            f.sync_all()?;
+        }
+        out.file_len = valid_end as u64;
+        return Ok(out);
+    }
+    let keys: Vec<(u64, String)> = store.list(WAL_PREFIX)?.into_iter().filter_map(|k| Some((wal_key_lsn(&k)?, k))).collect();
+    // Each object holds whole batches, and recovery / replicas always stop
+    // at an object boundary: objects starting at or before `after_lsn` are
+    // already reflected.
+    let wanted: Vec<String> = keys.iter().filter(|(first, _)| *first > after_lsn).map(|(_, k)| k.clone()).collect();
+    let fetched = get_many(store, &wanted)?;
+    let mut fetched = wanted.iter().zip(fetched);
+    for (i, (first, key)) in keys.iter().enumerate() {
+        if *first <= after_lsn {
+            let last = keys.get(i + 1).map(|(n, _)| n - 1).unwrap_or(after_lsn).min(after_lsn);
+            out.segments.push(Segment { key: key.clone(), first: *first, last });
+            continue;
+        }
+        let (_, data) = fetched.next().expect("fetched every wanted key");
+        let data = data.ok_or_else(|| PgError::new("XX001", format!("WAL object \"{key}\" disappeared while reading it")))?;
+        let (frames, valid_end) = parse_frames(&data);
+        if valid_end != data.len() || frames.is_empty() || frames[0].0 != *first {
+            return Err(PgError::new("XX001", format!("invalid WAL object \"{key}\"")));
+        }
+        let last = frames.last().unwrap().0;
+        for (lsn, payload) in frames {
+            push(&mut out, lsn, payload)?;
+        }
+        out.segments.push(Segment { key: key.clone(), first: *first, last });
+    }
+    Ok(out)
+}
+
+fn encode_payload(ops: &[WalOp]) -> Vec<u8> {
+    let mut e = Enc::new();
+    e.u32(ops.len() as u32);
+    for op in ops {
+        encode_op(&mut e, op);
+    }
+    e.buf
+}
+
+fn decode_payload(payload: &[u8]) -> Result<Vec<WalOp>> {
+    let mut d = Dec::new(payload);
+    let n = d.u32()?;
+    let mut ops = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        ops.push(decode_op(&mut d)?);
+    }
+    Ok(ops)
 }
 
 fn encode_op(e: &mut Enc, op: &WalOp) {

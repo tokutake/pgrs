@@ -763,6 +763,7 @@ impl<'a> Planner<'a> {
                 (vec![t, t], t)
             }
             ("nextval" | "currval", 1) => (vec![text], DataType::Int8),
+            ("pg_is_in_recovery", 0) => (vec![], DataType::Bool),
             ("setval", 2) => (vec![text, DataType::Int8], DataType::Int8),
             ("setval", 3) => (vec![text, DataType::Int8, DataType::Bool], DataType::Int8),
             ("version" | "current_database" | "current_user" | "session_user" | "current_schema" | "current_catalog" | "user", 0) => {

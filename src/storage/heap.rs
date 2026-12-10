@@ -6,9 +6,6 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write;
-use std::path::Path;
 
 use super::codec::{Dec, Enc};
 use super::mvcc::{Cid, Xid};
@@ -138,12 +135,9 @@ impl Heap {
         self.rebuild_index(n);
     }
 
-    /// Write all tuples to a heap file in slotted-page format.
+    /// Encode tuples as a heap file image in slotted-page format.
     /// Only the given tuples (already filtered for visibility) are written.
-    pub fn write_file<'a>(
-        path: &Path,
-        tuples: impl Iterator<Item = (Tid, &'a [Value])>,
-    ) -> Result<()> {
+    pub fn encode_pages<'a>(tuples: impl Iterator<Item = (Tid, &'a [Value])>) -> Result<Vec<u8>> {
         let mut out: Vec<u8> = Vec::new();
         let mut page = Page::new();
         for (tid, values) in tuples {
@@ -165,24 +159,13 @@ impl Heap {
         if page.count() > 0 {
             out.extend_from_slice(&page.data);
         }
-        let tmp = path.with_extension("tmp");
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&out)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(out)
     }
 
-    pub fn read_file(path: &Path) -> Result<Vec<(Tid, Vec<Value>)>> {
-        let data = match fs::read(path) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
-            Err(e) => return Err(e.into()),
-        };
+    /// Decode a heap file image written by `encode_pages`.
+    pub fn decode_pages(data: &[u8], name: &str) -> Result<Vec<(Tid, Vec<Value>)>> {
         if data.len() % BLCKSZ != 0 {
-            return Err(PgError::new("XX001", format!("invalid heap file size: {}", path.display())));
+            return Err(PgError::new("XX001", format!("invalid heap file size: {name}")));
         }
         let mut out = Vec::new();
         for chunk in data.chunks(BLCKSZ) {
@@ -268,18 +251,14 @@ mod tests {
 
     #[test]
     fn page_file_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("pgrs-heap-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("16384");
         let rows: Vec<(Tid, Vec<Value>)> = (0..2000)
             .map(|i| (i, vec![Value::Int(i as i64), Value::Text(format!("row {i}"))]))
             .collect();
-        Heap::write_file(&path, rows.iter().map(|(t, v)| (*t, v.as_slice()))).unwrap();
-        let size = fs::metadata(&path).unwrap().len() as usize;
-        assert_eq!(size % BLCKSZ, 0);
-        assert!(size > BLCKSZ);
-        let back = Heap::read_file(&path).unwrap();
-        assert_eq!(back, rows);
-        fs::remove_dir_all(&dir).unwrap();
+        let data = Heap::encode_pages(rows.iter().map(|(t, v)| (*t, v.as_slice()))).unwrap();
+        assert_eq!(data.len() % BLCKSZ, 0);
+        assert!(data.len() > BLCKSZ);
+        assert_eq!(Heap::decode_pages(&data, "16384").unwrap(), rows);
+        assert!(Heap::encode_pages(std::iter::empty()).unwrap().is_empty());
+        assert!(Heap::decode_pages(&data[..100], "16384").is_err());
     }
 }
