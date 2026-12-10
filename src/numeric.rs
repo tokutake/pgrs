@@ -153,17 +153,63 @@ fn pow10(k: usize) -> Vec<u8> {
 }
 
 fn mag_from_u128(mut v: u128) -> Vec<u8> {
-    let mut out = Vec::new();
-    while v > 0 {
-        out.push((v % 10) as u8);
-        v /= 10;
+    let mut buf = [0u8; 40];
+    let mut n = 0;
+    if v <= u64::MAX as u128 {
+        let mut w = v as u64;
+        while w > 0 {
+            buf[n] = (w % 10) as u8;
+            w /= 10;
+            n += 1;
+        }
+    } else {
+        while v > 0 {
+            buf[n] = (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
     }
-    out
+    buf[..n].to_vec()
 }
 
 // ------------------------------------------------------------ Dec
 
+/// Values with at most this many digits take the i128 fast paths.
+const SMALL_DIGITS: usize = 36;
+
+fn pow10_i128(k: u32) -> Option<i128> {
+    10i128.checked_pow(k)
+}
+
 impl Dec {
+    /// The signed magnitude as an integer (value * 10^scale), if small.
+    #[inline]
+    fn small(&self) -> Option<i128> {
+        if self.mag.len() > SMALL_DIGITS {
+            return None;
+        }
+        let mut v: i128 = 0;
+        for &d in self.mag.iter().rev() {
+            v = v * 10 + d as i128;
+        }
+        Some(if self.neg { -v } else { v })
+    }
+
+    #[inline]
+    fn from_small(v: i128, scale: u32) -> Dec {
+        Dec { neg: v < 0, mag: mag_from_u128(v.unsigned_abs()), scale }
+    }
+
+    /// Both operands as integers at the common scale, if they fit.
+    #[inline]
+    fn small_pair(&self, o: &Dec) -> Option<(i128, i128, u32)> {
+        let (a, b) = (self.small()?, o.small()?);
+        let s = self.scale.max(o.scale);
+        let a = a.checked_mul(pow10_i128(s - self.scale)?)?;
+        let b = b.checked_mul(pow10_i128(s - o.scale)?)?;
+        Some((a, b, s))
+    }
+
     fn new(neg: bool, mag: Vec<u8>, scale: u32) -> Dec {
         let mag = norm(mag);
         let neg = neg && !mag.is_empty();
@@ -197,6 +243,9 @@ impl Dec {
             (true, false) => return Ordering::Less,
             _ => {}
         }
+        if let Some((a, b, _)) = self.small_pair(o) {
+            return a.cmp(&b);
+        }
         let s = self.scale.max(o.scale);
         let c = mag_cmp(&self.mag_at(s), &o.mag_at(s));
         if self.neg {
@@ -207,6 +256,11 @@ impl Dec {
     }
 
     fn add(&self, o: &Dec) -> Dec {
+        if let Some((a, b, s)) = self.small_pair(o) {
+            if let Some(v) = a.checked_add(b) {
+                return Dec::from_small(v, s);
+            }
+        }
         let s = self.scale.max(o.scale);
         let (a, b) = (self.mag_at(s), o.mag_at(s));
         if self.neg == o.neg {
@@ -232,6 +286,11 @@ impl Dec {
     }
 
     fn mul(&self, o: &Dec) -> Dec {
+        if let (Some(a), Some(b)) = (self.small(), o.small()) {
+            if let Some(v) = a.checked_mul(b) {
+                return Dec::from_small(v, self.scale + o.scale);
+            }
+        }
         Dec::new(self.neg != o.neg, mag_mul(&self.mag, &o.mag), self.scale + o.scale)
     }
 
@@ -266,6 +325,12 @@ impl Dec {
     fn round_impl(&self, s: i64, round: bool) -> Dec {
         let drop = self.scale as i64 - s;
         let out_scale = s.max(0) as u32;
+        if drop == 0 {
+            return self.clone();
+        }
+        if let Some(r) = self.round_small(drop, s, out_scale, round) {
+            return r;
+        }
         if drop <= 0 {
             return Dec::new(self.neg, self.mag_at(out_scale), out_scale);
         }
@@ -279,6 +344,29 @@ impl Dec {
         }
         let q = if s < 0 { mag_shift(&q, (-s) as usize) } else { q };
         Dec::new(self.neg, q, out_scale)
+    }
+
+    /// `round_impl` on the i128 representation; None if it does not fit.
+    fn round_small(&self, drop: i64, s: i64, out_scale: u32, round: bool) -> Option<Dec> {
+        let v = self.small()?;
+        if drop < 0 {
+            return Some(Dec::from_small(v.checked_mul(pow10_i128(u32::try_from(-drop).ok()?)?)?, out_scale));
+        }
+        let Some(den) = u32::try_from(drop).ok().and_then(pow10_i128) else {
+            // more than 38 digits dropped: |v| < 10^36 rounds to zero
+            return Some(Dec::zero(out_scale));
+        };
+        let m = v.unsigned_abs();
+        let den = den as u128;
+        let (mut q, r) = (m / den, m % den);
+        if round && r != 0 && r >= den - r {
+            q += 1;
+        }
+        let mut q = q as i128;
+        if s < 0 {
+            q = q.checked_mul(pow10_i128(u32::try_from(-s).ok()?)?)?;
+        }
+        Some(Dec::from_small(if v < 0 { -q } else { q }, out_scale))
     }
 
     fn floor_ceil(&self, ceil: bool) -> Dec {
@@ -1117,6 +1205,83 @@ mod tests {
 
     fn n(s: &str) -> Numeric {
         Numeric::parse(s).unwrap()
+    }
+
+    // The original digit-by-digit algorithms, as references for the i128
+    // fast paths.
+    fn ref_add(x: &Dec, o: &Dec) -> Dec {
+        let s = x.scale.max(o.scale);
+        let (a, b) = (x.mag_at(s), o.mag_at(s));
+        if x.neg == o.neg {
+            return Dec::new(x.neg, mag_add(&a, &b), s);
+        }
+        match mag_cmp(&a, &b) {
+            Ordering::Equal => Dec::zero(s),
+            Ordering::Greater => Dec::new(x.neg, mag_sub(&a, &b), s),
+            Ordering::Less => Dec::new(o.neg, mag_sub(&b, &a), s),
+        }
+    }
+
+    fn ref_cmp(x: &Dec, o: &Dec) -> Ordering {
+        match (x.neg, o.neg) {
+            (false, true) => return Ordering::Greater,
+            (true, false) => return Ordering::Less,
+            _ => {}
+        }
+        let s = x.scale.max(o.scale);
+        let c = mag_cmp(&x.mag_at(s), &o.mag_at(s));
+        if x.neg { c.reverse() } else { c }
+    }
+
+    fn ref_round(x: &Dec, s: i64, round: bool) -> Dec {
+        let drop = x.scale as i64 - s;
+        let out_scale = s.max(0) as u32;
+        if drop <= 0 {
+            return Dec::new(x.neg, x.mag_at(out_scale), out_scale);
+        }
+        let den = pow10(drop as usize);
+        let (mut q, r) = mag_divmod(&x.mag, &den);
+        if round && !r.is_empty() {
+            let twice = mag_add(&r, &r);
+            if mag_cmp(&twice, &den) != Ordering::Less {
+                q = mag_add(&q, &[1]);
+            }
+        }
+        let q = if s < 0 { mag_shift(&q, (-s) as usize) } else { q };
+        Dec::new(x.neg, q, out_scale)
+    }
+
+    #[test]
+    fn small_fast_paths_match_digit_algorithms() {
+        let mut seed: u64 = 7;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        let mut vals = Vec::new();
+        for _ in 0..400 {
+            let digits = 1 + rnd(42) as usize;
+            let mut mag: Vec<u8> = (0..digits).map(|_| rnd(10) as u8).collect();
+            if rnd(4) == 0 {
+                mag.iter_mut().for_each(|d| *d = 9);
+            }
+            vals.push(Dec::new(rnd(2) == 0, mag, rnd(12) as u32));
+        }
+        vals.push(Dec::zero(0));
+        vals.push(Dec::zero(3));
+        for (i, a) in vals.iter().enumerate() {
+            for s in -3..14 {
+                assert_eq!(a.round(s), ref_round(a, s, true), "round {a:?} {s}");
+                assert_eq!(a.trunc(s), ref_round(a, s, false), "trunc {a:?} {s}");
+            }
+            for b in vals.iter().skip(i % 7).step_by(7) {
+                assert_eq!(a.add(b), ref_add(a, b), "add {a:?} {b:?}");
+                assert_eq!(a.cmp(b), ref_cmp(a, b), "cmp {a:?} {b:?}");
+                assert_eq!(a.mul(b), Dec::new(a.neg != b.neg, mag_mul(&a.mag, &b.mag), a.scale + b.scale), "mul {a:?} {b:?}");
+            }
+        }
     }
 
     #[test]

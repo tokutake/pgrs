@@ -656,6 +656,32 @@ impl Storage {
             .map(|(tid, t)| (tid, t.values.as_slice())))
     }
 
+    /// Slot range of a table's heap (see `scan_slots`).
+    pub fn scan_bounds(&self, oid: Oid) -> Result<(usize, usize)> {
+        Ok(self.rel(oid)?.heap.tuples.slot_bounds())
+    }
+
+    /// Visible tuples in heap slots `lo..hi`, in physical order. Scanning
+    /// consecutive ranges yields the same rows as `scan`.
+    pub fn scan_slots<'a>(&'a self, oid: Oid, snap: &'a Snapshot, lo: usize, hi: usize) -> Result<impl Iterator<Item = &'a [Value]> + 'a> {
+        let rel = self.rel(oid)?;
+        let clog = &self.clog;
+        Ok(rel.heap.tuples.slot_range(lo, hi).filter(move |t| snap.visible(t, clog)).map(|t| t.values.as_slice()))
+    }
+
+    /// Like `scan_slots`, with each tuple's tid.
+    pub fn scan_slots_tid<'a>(
+        &'a self,
+        oid: Oid,
+        snap: &'a Snapshot,
+        lo: usize,
+        hi: usize,
+    ) -> Result<impl Iterator<Item = (Tid, &'a [Value])> + 'a> {
+        let rel = self.rel(oid)?;
+        let clog = &self.clog;
+        Ok(rel.heap.tuples.slot_range_tid(lo, hi).filter(move |(_, t)| snap.visible(t, clog)).map(|(tid, t)| (tid, t.values.as_slice())))
+    }
+
     /// All visible tuples, borrowed from the heap.
     pub fn scan_rows<'a>(&'a self, oid: Oid, snap: &Snapshot) -> Result<Vec<&'a [Value]>> {
         let rel = self.rel(oid)?;
@@ -680,6 +706,127 @@ impl Storage {
             }
         }
         Ok(out)
+    }
+
+    /// Whether searching a single integer index for `lo..=hi` beats a
+    /// sequential scan: the range must cover at most a tenth of the index's
+    /// key span (a uniform-distribution estimate, as no statistics exist).
+    pub fn index_range_selective(&self, oid: Oid, index_no: usize, lo: Option<i64>, hi: Option<i64>) -> bool {
+        let Ok(rel) = self.rel(oid) else { return false };
+        let Some(idx) = rel.heap.indexes.get(index_no) else { return false };
+        if idx.map.len() <= 1000 {
+            return true;
+        }
+        let (Some((Key(a), _)), Some((Key(b), _))) = (idx.map.first_key_value(), idx.map.last_key_value()) else {
+            return true;
+        };
+        let ([Value::Int(min)], [Value::Int(max)]) = (a.as_slice(), b.as_slice()) else { return false };
+        let (min, max) = (*min as i128, *max as i128);
+        let l = lo.map_or(min, |v| (v as i128).max(min));
+        let h = hi.map_or(max, |v| (v as i128).min(max));
+        (h - l) * 10 <= max - min
+    }
+
+    /// Tids (in tid order, without duplicates) of the tuples whose single
+    /// integer index key is in `list`, or within `lo..=hi`.
+    pub fn index_range_tids(&self, oid: Oid, index_no: usize, list: Option<&[i64]>, lo: Option<i64>, hi: Option<i64>) -> Result<Option<Vec<Tid>>> {
+        use std::ops::Bound;
+        let rel = self.rel(oid)?;
+        let idx = &rel.heap.indexes[index_no];
+        let mut tids: Vec<Tid> = Vec::new();
+        match list {
+            Some(list) => {
+                for &v in list {
+                    tids.extend_from_slice(idx.lookup(&Key(vec![Value::Int(v)])));
+                }
+            }
+            None => {
+                let b = |v: Option<i64>| v.map_or(Bound::Unbounded, |v| Bound::Included(Key(vec![Value::Int(v)])));
+                if let (Some(l), Some(h)) = (lo, hi) {
+                    if l > h {
+                        return Ok(Some(Vec::new()));
+                    }
+                }
+                for (_, t) in idx.map.range((b(lo), b(hi))) {
+                    tids.extend_from_slice(t.as_slice());
+                }
+            }
+        }
+        tids.sort_unstable();
+        tids.dedup();
+        Ok(Some(tids))
+    }
+
+    /// The single-column index on integer column `col` usable for an ordered
+    /// walk: (index number, whether it holds a NULL key, live tuple count).
+    pub fn int_order_index(&self, oid: Oid, col: usize) -> Option<(usize, bool, usize)> {
+        let rel = self.rel(oid).ok()?;
+        if !matches!(rel.def.columns.get(col)?.ty, crate::types::DataType::Int2 | crate::types::DataType::Int4 | crate::types::DataType::Int8) {
+            return None;
+        }
+        let ii = rel.heap.indexes.iter().position(|i| i.columns.len() == 1 && i.columns[0] == col)?;
+        let has_null = rel.heap.indexes[ii].map.contains_key(&Key(vec![Value::Null]));
+        Some((ii, has_null, rel.heap.tuples.len()))
+    }
+
+    /// Visible tuples of a single integer index in key order (descending
+    /// when `desc`; NULL keys sort last ascending, first descending), with
+    /// equal keys in tid order, like a stable sort of a sequential scan.
+    /// `lo..=hi` limits the integer keys; NULL keys are skipped when a
+    /// bound is given.
+    pub fn index_ordered<'s>(
+        &'s self,
+        oid: Oid,
+        index_no: usize,
+        lo: Option<i64>,
+        hi: Option<i64>,
+        desc: bool,
+        snap: &'s Snapshot,
+    ) -> Result<Box<dyn Iterator<Item = (Tid, &'s [Value])> + 's>> {
+        use std::ops::Bound;
+        let rel = self.rel(oid)?;
+        let idx = &rel.heap.indexes[index_no];
+        if let (Some(l), Some(h)) = (lo, hi) {
+            if l > h {
+                return Ok(Box::new(std::iter::empty()));
+            }
+        }
+        let b = |v: Option<i64>| v.map_or(Bound::Unbounded, |v| Bound::Included(Key(vec![Value::Int(v)])));
+        // with a lower bound only, stop before the NULL keys
+        let hi_b = match (lo, hi) {
+            (Some(_), None) => Bound::Excluded(Key(vec![Value::Null])),
+            _ => b(hi),
+        };
+        let range = idx.map.range((b(lo), hi_b));
+        let keys: Box<dyn Iterator<Item = (&Key, &heap::TidList)>> = if desc { Box::new(range.rev()) } else { Box::new(range) };
+        let clog = &self.clog;
+        let tuples = &rel.heap.tuples;
+        Ok(Box::new(keys.flat_map(move |(_, t)| {
+            let s = t.as_slice();
+            let sorted = s.is_sorted();
+            let owned: Vec<Tid> = if sorted {
+                Vec::new()
+            } else {
+                let mut v = s.to_vec();
+                v.sort_unstable();
+                v
+            };
+            (0..s.len()).filter_map(move |i| {
+                let tid = if sorted { s[i] } else { owned[i] };
+                let t = tuples.get(&tid)?;
+                snap.visible(t, clog).then_some((tid, t.values.as_slice()))
+            })
+        })))
+    }
+
+    /// Visible tuples with the given tids (skipping any that are gone).
+    pub fn fetch_visible<'a>(&'a self, oid: Oid, tids: &'a [Tid], snap: &'a Snapshot) -> Result<impl Iterator<Item = (Tid, &'a [Value])> + 'a> {
+        let rel = self.rel(oid)?;
+        let clog = &self.clog;
+        Ok(tids.iter().filter_map(move |tid| {
+            let t = rel.heap.tuples.get(tid)?;
+            snap.visible(t, clog).then_some((*tid, t.values.as_slice()))
+        }))
     }
 
     fn check_unique(&self, tx: &Transaction, oid: Oid, values: &[Value], skip: Option<Tid>) -> Result<()> {
@@ -739,14 +886,15 @@ impl Storage {
     pub fn insert(&mut self, tx: &mut Transaction, oid: Oid, values: Vec<Value>) -> Result<Tid> {
         Self::check_not_null(&self.rel(oid)?.def, &values)?;
         self.check_unique(tx, oid, &values, None)?;
+        let logged = self.flusher.is_some();
         let rel = self.rel_mut(oid)?;
         let tid = rel.heap.alloc_tid();
-        rel.heap.insert_tuple(
-            tid,
-            Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values: values.clone() },
-        );
+        let redo = if logged { Some(values.clone()) } else { None };
+        rel.heap.insert_tuple(tid, Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values });
         tx.undo.push(UndoOp::Insert { oid, tid });
-        tx.redo.push(WalOp::Insert { oid, tid, values });
+        if let Some(values) = redo {
+            tx.redo.push(WalOp::Insert { oid, tid, values });
+        }
         tx.wrote = true;
         Ok(tid)
     }
@@ -778,7 +926,9 @@ impl Storage {
         tx.undo.push(UndoOp::SetXmax { oid, tid, old_xmax: t.xmax, old_cmax: t.cmax });
         t.xmax = xid;
         t.cmax = cid;
-        tx.redo.push(WalOp::Delete { oid, tid });
+        if self.flusher.is_some() {
+            tx.redo.push(WalOp::Delete { oid, tid });
+        }
         tx.wrote = true;
         self.dead_tuples += 1;
         Ok(())
@@ -801,14 +951,15 @@ impl Storage {
         if !keys_unchanged {
             self.check_unique(tx, oid, &values, Some(tid))?;
         }
+        let logged = self.flusher.is_some();
         let rel = self.rel_mut(oid)?;
         let ntid = rel.heap.alloc_tid();
-        rel.heap.insert_tuple(
-            ntid,
-            Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values: values.clone() },
-        );
+        let redo = if logged { Some(values.clone()) } else { None };
+        rel.heap.insert_tuple(ntid, Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values });
         tx.undo.push(UndoOp::Insert { oid, tid: ntid });
-        tx.redo.push(WalOp::Insert { oid, tid: ntid, values });
+        if let Some(values) = redo {
+            tx.redo.push(WalOp::Insert { oid, tid: ntid, values });
+        }
         Ok(ntid)
     }
 
@@ -983,9 +1134,7 @@ impl Storage {
                 .filter(|(_, t)| mvcc::dead_for_all(t, &self.clog))
                 .map(|(tid, _)| tid)
                 .collect();
-            for tid in dead {
-                rel.heap.remove_tuple(tid);
-            }
+            rel.heap.remove_tuples(&dead);
             // freeze survivors
             for t in rel.heap.tuples.values_mut() {
                 t.xmin = FROZEN_XID;

@@ -213,6 +213,50 @@ fn integer_sort_is_stable_with_nulls_and_direction() {
 }
 
 #[test]
+fn radix_sort_over_wide_bigint_keys() {
+    let mut s = session();
+    exec(&mut s, "create table w (id int primary key, k bigint)");
+    let mut x: u64 = 99;
+    let rows: Vec<String> = (0..2000)
+        .map(|i| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            match i % 9 {
+                0 => format!("({i}, null)"),
+                // repeated keys on every byte pass, including the extremes
+                1 => format!("({i}, {})", [i64::MIN, i64::MAX, -1, 0, 1 << 40][(i / 9) % 5]),
+                _ => format!("({i}, {})", x as i64 >> (i % 50)),
+            }
+        })
+        .collect();
+    exec(&mut s, &format!("insert into w values {}", rows.join(",")));
+    for dir in ["", " desc", " nulls first", " desc nulls last"] {
+        // through a projection (owned rows) and without one
+        for cols in ["id, k", "*"] {
+            let got = flat(&mut s, &format!("select {cols} from w order by k{dir}"));
+            let want = flat(&mut s, &format!("select {cols} from w order by k{dir}, id"));
+            assert_eq!(got, want, "select {cols} order by k{dir}");
+        }
+    }
+}
+
+#[test]
+fn numeric_arithmetic_beyond_the_fast_path() {
+    let mut s = session();
+    // 36-digit operands use i128; larger ones and overflowing results fall back
+    let big = "9".repeat(36);
+    assert_eq!(val(&mut s, &format!("select {big} + 1")), format!("1{}", "0".repeat(36)));
+    assert_eq!(val(&mut s, &format!("select -{big} - {big}")), format!("-1{}8", "9".repeat(35)));
+    assert_eq!(val(&mut s, &format!("select {big} * {big}")), format!("{}8{}1", "9".repeat(35), "0".repeat(35)));
+    assert_eq!(val(&mut s, &format!("select {big}.5::numeric(40,0)")), format!("1{}", "0".repeat(36)));
+    assert_eq!(val(&mut s, "select 0.000000000000000000000000000000000000000049::numeric(5,2)"), "0.00");
+    assert_eq!(val(&mut s, "select round(-2.5), round(2.45, 1), trunc(-2.59, 1), round(1234.5, -2)"), "-3");
+    assert_eq!(flat(&mut s, "select round(2.45, 1), trunc(-2.59, 1), round(1250, -2), round(-0.004, 2)"), vec!["2.5|-2.5|1300|0.00"]);
+    assert_eq!(flat(&mut s, "select 1.10 = 1.1, 0.1 + 0.20, 12.345 * -0.1, 2.5 > 2.49"), vec!["t|0.30|-1.2345|t"]);
+}
+
+#[test]
 fn update_unique_checks_and_scan_order() {
     let mut s = session();
     exec(&mut s, "create table u (id int primary key, code text unique, v int)");
@@ -235,4 +279,89 @@ fn update_unique_checks_and_scan_order() {
     assert_eq!(flat(&mut s, "select id from u"), vec!["20"]);
     exec(&mut s, "rollback");
     assert_eq!(flat(&mut s, "select id from u"), vec!["13", "11"]);
+}
+
+fn big_table(s: &mut Session) {
+    exec(s, "create table r (id int primary key, k bigint, v int, s text)");
+    exec(s, "create index r_k on r (k)");
+    let rows: Vec<String> = (1..=5000)
+        .map(|i| {
+            let k = if i % 50 == 0 { "null".to_string() } else { (i * 3).to_string() };
+            format!("({i}, {k}, {}, 'x{}')", i % 13, i % 20)
+        })
+        .collect();
+    exec(s, &format!("insert into r values {}", rows.join(",")));
+}
+
+#[test]
+fn index_range_scans_match_seq_scans() {
+    let mut s = session();
+    big_table(&mut s);
+    // `id + 0` / `k + 0` hide the column from the index planner
+    for cond in [
+        "id between 100 and 200",
+        "id >= 4990",
+        "3 > id",
+        "id < 10 and id > 5",
+        "id between 200 and 100",
+        "id < null",
+        "id in (5, 3, 3, null, 9999999999, 1, -7)",
+        "id in (1, 2.5, 3)",
+        "id < 4.5 and id > 1",
+        "id between -5 and 2",
+        "id <= -2147483649",
+        "k between 30 and 60",
+        "k in (3, 6, 150, null)",
+        "k < 9999999999 and k > 14900",
+        "id between 10 and 20 and v % 2 = 0",
+    ] {
+        let seq = cond.replace("id", "id + 0").replace("k ", "k + 0 ");
+        let want = flat(&mut s, &format!("select id, k, v from r where {seq}"));
+        let got = flat(&mut s, &format!("select id, k, v from r where {cond}"));
+        assert_eq!(got, want, "{cond}");
+    }
+    let plan = flat(&mut s, "explain select id from r where id between 1 and 5").join("\n");
+    assert!(plan.contains("Index Scan using r_pkey"), "{plan}");
+    let plan = flat(&mut s, "explain select id from r where id in (1, 2)").join("\n");
+    assert!(plan.contains("Index Scan using r_pkey"), "{plan}");
+    // a wide range keeps the (parallel) sequential scan
+    let plan = flat(&mut s, "explain select id from r where id > 10").join("\n");
+    assert!(plan.contains("Seq Scan"), "{plan}");
+
+    // DML through the range scan, and visibility of new versions
+    exec(&mut s, "update r set v = 100 where id between 10 and 20");
+    exec(&mut s, "delete from r where id in (11, 12, 13)");
+    assert_eq!(flat(&mut s, "select count(*), sum(v) from r where id between 8 and 22"), vec!["12|834"]);
+    exec(&mut s, "begin");
+    exec(&mut s, "update r set id = id + 10000 where id < 5");
+    assert_eq!(flat(&mut s, "select id from r where id between 10001 and 10010"), vec!["10001", "10002", "10003", "10004"]);
+    assert_eq!(flat(&mut s, "select id from r where id between 1 and 5"), vec!["5"]);
+    exec(&mut s, "rollback");
+    assert_eq!(flat(&mut s, "select id from r where id between 1 and 5"), vec!["1", "2", "3", "4", "5"]);
+}
+
+#[test]
+fn hashed_in_subquery_matches_linear() {
+    let mut s = session();
+    big_table(&mut s);
+    // `= any` / `<> all` take the linear path and are equivalent to IN / NOT IN
+    for (lhs, sub) in [
+        ("v", "select id from r where id < 20"),
+        ("v", "select k::int from r where id < 101"),
+        ("v", "select id from r where id < 0"),
+        ("v::numeric", "select id::numeric / 2 from r where id < 40"),
+        ("s", "select 'x' || id from r where id < 15"),
+        ("v + 0.5", "select id + 0.5 from r where id < 15"),
+        ("v::float8", "select id::float8 from r where id < 15"),
+        ("null::int", "select id from r where id < 15"),
+        ("k", "select k from r where id between 40 and 60"),
+    ] {
+        let q = |w: &str| format!("select count(*), count(nullif(true, ({w}) is null)), sum(id) from r where ({w}) is not false");
+        let got_in = flat(&mut s, &q(&format!("{lhs} in ({sub})")));
+        let want_in = flat(&mut s, &q(&format!("{lhs} = any ({sub})")));
+        assert_eq!(got_in, want_in, "{lhs} in ({sub})");
+        let got_not = flat(&mut s, &q(&format!("{lhs} not in ({sub})")));
+        let want_not = flat(&mut s, &q(&format!("{lhs} <> all ({sub})")));
+        assert_eq!(got_not, want_not, "{lhs} not in ({sub})");
+    }
 }

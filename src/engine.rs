@@ -999,17 +999,24 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
     };
     let mut ex = Executor::new(st, tx, params);
     let ncols = def.columns.len();
-    let mut updates: Vec<(u64, Row)> = Vec::new();
-    ex.for_each_row(&plan, None, &mut |ex, row| {
-        let tid = row[ncols].as_i64().unwrap() as u64;
-        let mut newv: Row = row[..ncols].to_vec();
-        let env = Env { row, parent: None };
-        for (i, e) in &assigns {
-            newv[*i] = ex.eval(e, &env)?.assign(def.columns[*i].ty)?;
+    let tys: Vec<DataType> = assigns.iter().map(|(i, _)| def.columns[*i].ty).collect();
+    let mut updates: Vec<(u64, Row)> = match ex.par_update_rows(&plan, ncols, &assigns, &tys)? {
+        Some(u) => u,
+        None => {
+            let mut updates = Vec::new();
+            ex.for_each_row(&plan, None, &mut |ex, row| {
+                let tid = row[ncols].as_i64().unwrap() as u64;
+                let mut newv: Row = row[..ncols].to_vec();
+                let env = Env { row, parent: None };
+                for (i, e) in &assigns {
+                    newv[*i] = ex.eval(e, &env)?.assign(def.columns[*i].ty)?;
+                }
+                updates.push((tid, newv));
+                Ok(true)
+            })?;
+            updates
         }
-        updates.push((tid, newv));
-        Ok(true)
-    })?;
+    };
     let snap = ex.snap.clone();
     drop(ex);
     let count = updates.len();
