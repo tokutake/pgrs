@@ -16,5 +16,6 @@ pub mod pghash;
 pub mod plan;
 pub mod planner;
 pub mod protocol;
+pub mod sha256;
 pub mod storage;
 pub mod types;

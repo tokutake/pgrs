@@ -3,7 +3,13 @@ name = "pgrs"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Object storage (S3 / R2 / MinIO / GCS XML API) backend. The default build
+# stays dependency-free; HTTPS needs a TLS stack, which std does not have.
+s3 = ["dep:ureq"]
+
 [dependencies]
+ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
 
 [profile.release]
 lto = "fat"

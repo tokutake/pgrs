@@ -1638,6 +1638,8 @@ impl<'a> Executor<'a> {
                 let parts: Vec<String> = a[1..].iter().filter(|v| !v.is_null()).map(|v| v.to_text()).collect();
                 return Ok(Value::Text(parts.join(&sep)));
             }
+            // true on replicas (PostgreSQL: on a standby in recovery)
+            "pg_is_in_recovery" => return Ok(Value::Bool(self.st.is_read_only())),
             "version" => {
                 return Ok(Value::Text(format!(
                     "PostgreSQL 16.0 (pgrs {}, a Rust port) on {}, 64-bit",

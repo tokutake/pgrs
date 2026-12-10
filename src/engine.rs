@@ -2,7 +2,8 @@
 //! entry points for DML).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::{Duration, Instant};
 
 use crate::ast::*;
@@ -14,7 +15,8 @@ use crate::plan::{BExpr, ColInfo, Plan, Row, Scope};
 use crate::planner::Planner;
 use crate::storage::catalog::{Column, TableDef};
 use crate::storage::mvcc::TxStatus;
-use crate::storage::{Rewrite, Storage, Transaction};
+use crate::storage::blob::BlobStore;
+use crate::storage::{read_only_error, ReplicaUpdate, Rewrite, Storage, Transaction};
 use crate::types::{DataType, Value};
 
 #[derive(Debug, Clone)]
@@ -33,15 +35,48 @@ impl QueryResult {
 
 pub struct Engine {
     storage: RwLock<Storage>,
+    me: Weak<Engine>,
+    /// A thread is following the store as a replica.
+    following: AtomicBool,
+    /// How often a replica polls the store for new WAL.
+    poll_interval: Duration,
 }
 
+/// Default interval at which replicas poll the object store.
+pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1000);
+
 impl Engine {
-    pub fn in_memory() -> Arc<Engine> {
-        Arc::new(Engine { storage: RwLock::new(Storage::in_memory()) })
+    fn wrap(st: Storage, poll_interval: Duration) -> Arc<Engine> {
+        Arc::new_cyclic(|me| Engine {
+            storage: RwLock::new(st),
+            me: me.clone(),
+            following: AtomicBool::new(false),
+            poll_interval,
+        })
     }
 
+    pub fn in_memory() -> Arc<Engine> {
+        Engine::wrap(Storage::in_memory(), DEFAULT_POLL_INTERVAL)
+    }
+
+    /// Open a local data directory.
     pub fn open(dir: &std::path::Path) -> Result<Arc<Engine>> {
-        Ok(Arc::new(Engine { storage: RwLock::new(Storage::open(dir)?) }))
+        Ok(Engine::wrap(Storage::open(dir)?, DEFAULT_POLL_INTERVAL))
+    }
+
+    /// Open a store as the primary (the server that accepts writes).
+    pub fn open_store(store: Arc<dyn BlobStore>) -> Result<Arc<Engine>> {
+        Ok(Engine::wrap(Storage::open_store(store)?, DEFAULT_POLL_INTERVAL))
+    }
+
+    /// Open a store as a read-only replica. With `poll`, a background thread
+    /// keeps it up to date; without, call `refresh`.
+    pub fn open_replica(store: Arc<dyn BlobStore>, poll: Option<Duration>) -> Result<Arc<Engine>> {
+        let e = Engine::wrap(Storage::open_replica(store)?, poll.unwrap_or(DEFAULT_POLL_INTERVAL));
+        if poll.is_some() {
+            e.start_following();
+        }
+        Ok(e)
     }
 
     /// Exclusive access (DDL/DML, transaction start and end).
@@ -54,32 +89,89 @@ impl Engine {
         self.storage.read().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Replicas, and primaries that another server superseded, refuse writes.
+    pub fn is_read_only(&self) -> bool {
+        self.read().is_read_only()
+    }
+
     /// Commit `tx`, flushing its WAL record without holding the lock so
     /// that concurrent commits can share one fsync.
     pub fn commit<'a>(&'a self, mut st: RwLockWriteGuard<'a, Storage>, mut tx: Transaction) -> Result<()> {
+        let mut result = Ok(());
         match st.commit_start(&mut tx) {
             Err(e) => {
                 st.abort(tx);
-                return Err(e);
+                result = Err(e);
             }
             Ok(Some((f, seq))) => {
                 drop(st);
                 let r = f.flush_upto(seq);
                 st = self.lock();
-                if let Err(e) = r {
-                    st.abort(tx);
-                    return Err(e);
+                match r {
+                    Err(e) => {
+                        st.abort(tx);
+                        result = Err(e);
+                    }
+                    Ok(()) => st.commit_finish(tx),
                 }
             }
-            Ok(None) => {}
+            Ok(None) => st.commit_finish(tx),
         }
-        st.commit_finish(tx);
-        Ok(())
+        if st.is_fenced() {
+            // Another server took over: stop writing, follow it instead.
+            eprintln!("pgrs: another server became the primary; continuing as a read-only replica");
+            st.demote();
+            drop(st);
+            self.start_following();
+        }
+        result
     }
 
     /// Write a checkpoint (used at shutdown).
     pub fn checkpoint(&self) -> Result<()> {
         self.lock().checkpoint()
+    }
+
+    /// Replica: apply what the primary wrote since the last call.
+    /// Returns whether anything changed.
+    pub fn refresh(&self) -> Result<bool> {
+        let Some(pos) = self.read().replica_position() else {
+            return Ok(false);
+        };
+        // network I/O happens without the lock; only applying takes it
+        match Storage::fetch_replica_update(&pos)? {
+            ReplicaUpdate::None => Ok(false),
+            ReplicaUpdate::Apply { records, generation } => Ok(self.lock().apply_replica_update(&records, generation)),
+            ReplicaUpdate::Reload(fresh) => {
+                *self.lock() = *fresh;
+                Ok(true)
+            }
+        }
+    }
+
+    fn start_following(&self) {
+        if self.following.swap(true, AtomicOrdering::SeqCst) {
+            return;
+        }
+        let me = self.me.clone();
+        let interval = self.poll_interval;
+        std::thread::spawn(move || {
+            let mut last_error: Option<String> = None;
+            loop {
+                std::thread::sleep(interval);
+                let Some(engine) = me.upgrade() else { break };
+                match engine.refresh() {
+                    Ok(_) => last_error = None,
+                    Err(e) => {
+                        // report each distinct problem once
+                        if last_error.as_deref() != Some(e.message.as_str()) {
+                            eprintln!("pgrs: replica could not catch up: {}", e.message);
+                            last_error = Some(e.message.clone());
+                        }
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -141,7 +233,20 @@ fn default_settings() -> BTreeMap<String, String> {
 
 impl Session {
     pub fn new(engine: Arc<Engine>) -> Session {
-        Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default() }
+        let mut s = Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default() };
+        s.sync_role_settings();
+        s
+    }
+
+    /// Settings that say whether this server accepts writes. Clients use
+    /// them to find the primary (libpq's target_session_attrs=read-write
+    /// reads in_hot_standby / default_transaction_read_only, or runs
+    /// SHOW transaction_read_only).
+    fn sync_role_settings(&mut self) {
+        let on = if self.engine.is_read_only() { "on" } else { "off" };
+        for k in ["transaction_read_only", "default_transaction_read_only", "in_hot_standby"] {
+            self.settings.insert(k.to_string(), on.to_string());
+        }
     }
 
     pub fn tx_state(&self) -> TxState {
@@ -265,6 +370,7 @@ impl Session {
                 return Ok(QueryResult::command("SET"));
             }
             Statement::Show { name } => {
+                self.sync_role_settings();
                 let key = name.to_lowercase();
                 if key == "all" {
                     let rows = self.settings.iter().map(|(k, v)| vec![Value::Text(k.clone()), Value::Text(v.clone())]).collect();
@@ -508,6 +614,11 @@ fn exec_statement(
     params: &[Value],
     notices: &mut Vec<(String, String)>,
 ) -> Result<QueryResult> {
+    if st.is_read_only() {
+        if let Some(cmd) = write_command(stmt) {
+            return Err(read_only_error(cmd));
+        }
+    }
     match stmt {
         Statement::Select(q) => exec_select(st, tx, q, params),
         Statement::Insert(ins) => exec_insert(st, tx, ins, params),
@@ -603,6 +714,24 @@ fn exec_statement(
             Err(PgError::internal("unexpected utility statement"))
         }
     }
+}
+
+/// The command name PostgreSQL reports when a read-only server refuses a
+/// statement (None for statements that only read).
+fn write_command(stmt: &Statement) -> Option<&'static str> {
+    Some(match stmt {
+        Statement::Insert(_) => "INSERT",
+        Statement::Update(_) => "UPDATE",
+        Statement::Delete(_) => "DELETE",
+        Statement::CreateTable(ct) if ct.as_query.is_some() => "CREATE TABLE AS",
+        Statement::CreateTable(_) => "CREATE TABLE",
+        Statement::DropTable { .. } => "DROP TABLE",
+        Statement::CreateIndex(_) => "CREATE INDEX",
+        Statement::DropIndex { .. } => "DROP INDEX",
+        Statement::AlterTable { .. } => "ALTER TABLE",
+        Statement::Truncate { .. } => "TRUNCATE TABLE",
+        _ => return None,
+    })
 }
 
 /// Assignment coercion of a value to a column type (INSERT/UPDATE).

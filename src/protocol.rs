@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::ast::Statement;
@@ -19,9 +19,44 @@ const CANCEL_REQUEST: i32 = 80877102;
 
 static NEXT_PID: AtomicU32 = AtomicU32::new(10000);
 
+/// Server settings.
+#[derive(Debug, Clone)]
+pub struct ServeOptions {
+    /// Connections beyond this are refused with SQLSTATE 53300 (as
+    /// PostgreSQL's max_connections), so a burst of clients cannot exhaust
+    /// threads and memory and take the server down for everyone.
+    pub max_connections: usize,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        ServeOptions { max_connections: 1000 }
+    }
+}
+
 pub fn serve(engine: Arc<Engine>, addr: &str) -> std::io::Result<()> {
+    serve_with(engine, addr, ServeOptions::default())
+}
+
+/// Counts a connection while it is open.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn serve_with(engine: Arc<Engine>, addr: &str, opts: ServeOptions) -> std::io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    eprintln!("pgrs: listening on {addr}");
+    serve_listener(engine, listener, opts)
+}
+
+/// Accept connections on an already bound listener.
+pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOptions) -> std::io::Result<()> {
+    let role = if engine.is_read_only() { "read-only replica" } else { "primary" };
+    eprintln!("pgrs: listening on {} as {role} (max_connections {})", listener.local_addr()?, opts.max_connections);
+    let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -30,10 +65,21 @@ pub fn serve(engine: Arc<Engine>, addr: &str) -> std::io::Result<()> {
                 continue;
             }
         };
+        let slot = Slot(open.clone());
+        let over_limit = open.fetch_add(1, Ordering::SeqCst) >= opts.max_connections;
         let engine = engine.clone();
         std::thread::spawn(move || {
+            let _slot = slot;
             let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
-            if let Err(e) = Connection::new(engine, stream).and_then(|mut c| c.run()) {
+            if over_limit {
+                // don't let a refused client hold the thread
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            }
+            let r = Connection::new(engine, stream).and_then(|mut c| {
+                c.over_limit = over_limit;
+                c.run()
+            });
+            if let Err(e) = r {
                 if e.kind() != std::io::ErrorKind::UnexpectedEof {
                     eprintln!("pgrs: connection {peer} ended: {e}");
                 }
@@ -140,6 +186,8 @@ struct Connection {
     pid: u32,
     /// Query text that error positions refer to.
     cur_sql: String,
+    /// Refuse the connection after the startup packet (too many clients).
+    over_limit: bool,
 }
 
 impl Connection {
@@ -155,6 +203,7 @@ impl Connection {
             portals: HashMap::new(),
             cur_sql: String::new(),
             pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
+            over_limit: false,
         })
     }
 
@@ -197,6 +246,13 @@ impl Connection {
                         let v = r.cstr()?;
                         params.insert(k, v);
                     }
+                    if self.over_limit {
+                        let mut e = PgError::new("53300", "sorry, too many clients already");
+                        e.severity = "FATAL";
+                        self.send_error(&e)?;
+                        self.writer.flush()?;
+                        return Ok(false);
+                    }
                     let user = params.get("user").cloned().unwrap_or_else(|| "postgres".into());
                     if let Some(app) = params.get("application_name") {
                         self.session.set_setting("application_name", app);
@@ -206,7 +262,10 @@ impl Connection {
                     m.i32(0);
                     self.send(&m)?;
                     let app = self.session.setting("application_name").unwrap_or("").to_string();
+                    let read_only = self.session.setting("in_hot_standby").unwrap_or("off").to_string();
                     for (k, v) in [
+                        ("in_hot_standby", read_only.as_str()),
+                        ("default_transaction_read_only", read_only.as_str()),
                         ("server_version", "16.0"),
                         ("server_encoding", "UTF8"),
                         ("client_encoding", "UTF8"),
