@@ -9,6 +9,7 @@ use crate::ast::{BinaryOp, JoinKind, SetOp, UnaryOp};
 use crate::error::{PgError, Result};
 use crate::plan::*;
 use crate::storage::heap::Key;
+use crate::storage::catalog::Oid;
 use crate::storage::mvcc::Snapshot;
 use crate::storage::{Storage, Transaction};
 use crate::types::{check_int_range, DataType, HKey, Value};
@@ -130,6 +131,11 @@ impl<'a> Executor<'a> {
                 Ok(rows.as_ref().clone())
             }
             Plan::Project { input, exprs } => {
+                if env.is_none() {
+                    if let Some(rows) = self.par_rows(plan)? {
+                        return Ok(rows);
+                    }
+                }
                 let mut out = Vec::new();
                 if is_join(input) {
                     self.join_mask = Some(cols_used(exprs.iter()));
@@ -146,6 +152,11 @@ impl<'a> Executor<'a> {
                 Ok(out)
             }
             Plan::SeqScan { .. } | Plan::Filter { .. } | Plan::Trim { .. } | Plan::NestedLoop { .. } | Plan::HashJoin { .. } => {
+                if env.is_none() {
+                    if let Some(rows) = self.par_rows(plan)? {
+                        return Ok(rows);
+                    }
+                }
                 let mut out = Vec::new();
                 self.for_each_row(plan, env, &mut |_, r| {
                     out.push(r.to_vec());
@@ -703,6 +714,11 @@ impl<'a> Executor<'a> {
     }
 
     fn aggregate(&mut self, input: &Plan, groups: &[BExpr], aggs: &[AggSpec], env: Option<&Env>, lookups: &mut Vec<usize>) -> Result<Vec<Row>> {
+        if env.is_none() {
+            if let Some(out) = self.par_aggregate(input, groups, aggs, lookups)? {
+                return Ok(out);
+            }
+        }
         let mut index = HashIndex::default();
         let mut gbuf: Vec<Value> = Vec::with_capacity(groups.len());
         let gcols = plain_cols(groups);
@@ -1653,6 +1669,32 @@ impl NumSum {
         Ok(())
     }
 
+    /// Add another partial sum (exact, so the order does not matter).
+    fn merge(&mut self, o: NumSum) -> Result<()> {
+        use crate::numeric::Numeric;
+        let mut extra: Vec<Numeric> = o.num.into_iter().collect();
+        match self.ints.checked_add(o.ints) {
+            Some(x) => self.ints = x,
+            None => extra.push(Numeric::parse(&o.ints.to_string())?),
+        }
+        if let Some(sc) = o.scale {
+            match self.scaled.checked_add(o.scaled) {
+                Some(x) if self.scale.is_none_or(|s| s == sc) => {
+                    self.scaled = x;
+                    self.scale = Some(sc);
+                }
+                _ => extra.push(Numeric::from_scaled(o.scaled, sc)),
+            }
+        }
+        for x in extra {
+            self.num = Some(match &self.num {
+                None => Numeric::zero().add(&x),
+                Some(s) => s.add(&x),
+            });
+        }
+        Ok(())
+    }
+
     fn finish(self) -> Result<crate::numeric::Numeric> {
         use crate::numeric::Numeric;
         let mut s = self.num.unwrap_or_else(Numeric::zero);
@@ -2046,15 +2088,7 @@ impl AggWithState {
                 *n += 1;
             }
             AggAcc::MinMax(cur) => {
-                let replace = match cur {
-                    None => true,
-                    Some(c) => {
-                        let o = v.sql_cmp(c)?.unwrap_or(Ordering::Equal);
-                        // ties take the newer value, like numeric_larger/text_larger
-                        (spec.func == AggFunc::Min && o != Ordering::Greater) || (spec.func == AggFunc::Max && o != Ordering::Less)
-                    }
-                };
-                if replace {
+                if minmax_replaces(spec, cur, v)? {
                     *cur = Some(v.clone());
                 }
             }
@@ -2076,6 +2110,39 @@ impl AggWithState {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Fold in the state of a later part of the input (see `mergeable`).
+    fn merge(&mut self, spec: &AggSpec, o: AggWithState) -> Result<()> {
+        match (&mut self.acc, o.acc) {
+            (AggAcc::Count(a), AggAcc::Count(b)) => *a += b,
+            (AggAcc::SumInt(a, any), AggAcc::SumInt(b, bany)) => {
+                *a += b;
+                *any |= bany;
+            }
+            (AggAcc::SumNum(a, any), AggAcc::SumNum(b, bany)) => {
+                a.merge(b)?;
+                *any |= bany;
+            }
+            (AggAcc::AvgNum(a, n), AggAcc::AvgNum(b, bn)) => {
+                a.merge(b)?;
+                *n += bn;
+            }
+            (AggAcc::MinMax(cur), AggAcc::MinMax(Some(v))) => {
+                if minmax_replaces(spec, cur, &v)? {
+                    *cur = Some(v);
+                }
+            }
+            (AggAcc::MinMax(_), AggAcc::MinMax(None)) => {}
+            (AggAcc::Bool(cur), AggAcc::Bool(b)) => {
+                *cur = match (*cur, b) {
+                    (None, x) | (x, None) => x,
+                    (Some(c), Some(b)) => Some(if spec.func == AggFunc::BoolAnd { c && b } else { c || b }),
+                };
+            }
+            _ => return Err(PgError::internal("aggregate states cannot be combined")),
         }
         Ok(())
     }
@@ -2124,6 +2191,18 @@ impl AggWithState {
             AggAcc::Str(s) => s.map(Value::Text).unwrap_or(Value::Null),
         })
     }
+}
+
+/// Does `v` replace the current min/max? Ties take the newer value, like
+/// numeric_larger/text_larger.
+fn minmax_replaces(spec: &AggSpec, cur: &Option<Value>, v: &Value) -> Result<bool> {
+    Ok(match cur {
+        None => true,
+        Some(c) => {
+            let o = v.sql_cmp(c)?.unwrap_or(Ordering::Equal);
+            (spec.func == AggFunc::Min && o != Ordering::Greater) || (spec.func == AggFunc::Max && o != Ordering::Less)
+        }
+    })
 }
 
 // ---------------------------------------------------------------- misc
@@ -2213,5 +2292,350 @@ mod tests {
     fn md5_vectors() {
         assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+    }
+}
+
+// ---------------------------------------------------------------- parallel scans
+
+/// Tables with at least this many heap slots are scanned by several threads
+/// (like PostgreSQL's parallel sequential scan with partial aggregation).
+pub const PARALLEL_MIN_SLOTS: usize = 32 * 1024;
+/// Smallest slot range given to one worker.
+const PARALLEL_CHUNK_MIN: usize = 16 * 1024;
+
+thread_local! {
+    static PARALLEL_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Override the number of worker threads on this thread (1 disables
+/// parallel scans; None restores the default). Used by tests and benchmarks.
+pub fn set_parallel_workers(n: Option<usize>) {
+    PARALLEL_LIMIT.with(|c| c.set(n));
+}
+
+thread_local! {
+    static PARALLEL_SCANS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of scans this thread has handed to parallel workers (for tests).
+pub fn parallel_scans() -> u64 {
+    PARALLEL_SCANS.with(|c| c.get())
+}
+
+fn parallel_workers(slots: usize) -> usize {
+    static DEFAULT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let max = PARALLEL_LIMIT.with(|c| c.get()).unwrap_or_else(|| {
+        *DEFAULT.get_or_init(|| {
+            std::env::var("PGRS_PARALLEL_WORKERS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
+                .clamp(1, 64)
+        })
+    });
+    // PGRS_PARALLEL_MIN_SLOTS lowers the thresholds (tests use 1 to run
+    // every scan of their small tables in parallel)
+    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let (min_slots, chunk) = match MIN.get_or_init(|| std::env::var("PGRS_PARALLEL_MIN_SLOTS").ok().and_then(|v| v.parse().ok())) {
+        Some(m) => ((*m).max(1), 1),
+        None => (PARALLEL_MIN_SLOTS, PARALLEL_CHUNK_MIN),
+    };
+    if slots < min_slots {
+        return 1;
+    }
+    max.min(slots / chunk).max(1)
+}
+
+/// Shares plan pieces with worker threads. Only built for expressions that
+/// `par_safe` accepted: those contain no subplans (whose result cache is the
+/// only interior mutability in a plan) and no volatile or session-state
+/// functions, so evaluating them from several threads at once is sound and
+/// gives the same values as evaluating them in turn.
+struct Shared<T>(T);
+unsafe impl<T> Sync for Shared<T> {}
+unsafe impl<T> Send for Shared<T> {}
+
+impl<T> Shared<T> {
+    // a method call makes closures capture the whole wrapper (edition 2021+
+    // closures would otherwise capture the non-Sync field itself)
+    fn get(&self) -> &T {
+        &self.0
+    }
+}
+
+/// Can `e` be evaluated by a worker thread with the same result?
+fn par_safe(e: &BExpr) -> bool {
+    match e {
+        BExpr::Const(_) | BExpr::UnknownLit(..) | BExpr::Param(_) => true,
+        // outer references would need the caller's Env
+        BExpr::Col { depth, .. } => *depth == 0,
+        BExpr::Unary { expr, .. } | BExpr::IsNull { expr, .. } | BExpr::IsBool { expr, .. } | BExpr::Cast { expr, .. } => par_safe(expr),
+        BExpr::Binary { left, right, .. } | BExpr::IsDistinct { left, right, .. } => par_safe(left) && par_safe(right),
+        BExpr::InList { expr, list, .. } => par_safe(expr) && list.iter().all(par_safe),
+        BExpr::InSub { .. } | BExpr::Exists { .. } | BExpr::ScalarSub(_) | BExpr::AnyAll { .. } => false,
+        BExpr::Like { expr, pattern, .. } => par_safe(expr) && par_safe(pattern),
+        BExpr::Case { operand, whens, else_expr } => {
+            operand.as_deref().is_none_or(par_safe)
+                && whens.iter().all(|(a, b)| par_safe(a) && par_safe(b))
+                && else_expr.as_deref().is_none_or(par_safe)
+        }
+        BExpr::Func { name, args, .. } => {
+            !matches!(name.as_str(), "random" | "gen_random_uuid" | "nextval" | "currval" | "setval" | "lastval")
+                && args.iter().all(par_safe)
+        }
+    }
+}
+
+/// A sequential scan of a table under zero or more filters (innermost
+/// first), all safe for workers.
+fn par_source(plan: &Plan) -> Option<(Oid, Vec<&BExpr>)> {
+    match plan {
+        Plan::SeqScan { oid, with_tid: false, .. } => Some((*oid, Vec::new())),
+        Plan::Filter { input, pred } if par_safe(pred) => {
+            let (oid, mut preds) = par_source(input)?;
+            preds.push(pred);
+            Some((oid, preds))
+        }
+        _ => None,
+    }
+}
+
+/// Partial aggregation state of one worker.
+struct PartAgg {
+    states: Vec<(Row, Vec<AggWithState>)>,
+    index: HashIndex,
+    /// Row number (within the worker's range) where each group first appeared.
+    first: Vec<usize>,
+    rows: usize,
+    gbuf: Vec<Value>,
+    args: Vec<Value>,
+}
+
+/// Aggregates whose partial states combine into exactly the sequential
+/// result (float sums depend on the order of addition, string_agg and
+/// DISTINCT on seeing every input in one place).
+fn mergeable(spec: &AggSpec) -> bool {
+    if spec.distinct {
+        return false;
+    }
+    match spec.func {
+        AggFunc::Count | AggFunc::CountStar | AggFunc::Min | AggFunc::Max | AggFunc::BoolAnd | AggFunc::BoolOr => true,
+        AggFunc::Sum => matches!(spec.ty, DataType::Int8 | DataType::Numeric(_)),
+        AggFunc::Avg => matches!(spec.ty, DataType::Numeric(_)),
+        AggFunc::StringAgg => false,
+    }
+}
+
+impl<'a> Executor<'a> {
+    /// Run `per_row` over the rows of a parallel-safe scan source, split into
+    /// consecutive slot ranges, one per worker. Returns the per-range states
+    /// in scan order, or None when the table is too small to split. On error,
+    /// returns the error of the first range that failed, which is the error
+    /// a sequential scan would have hit first.
+    fn par_scan<T, I, F>(&self, oid: Oid, preds: &[&BExpr], init: I, per_row: F) -> Result<Option<Vec<T>>>
+    where
+        T: Send,
+        I: Fn() -> T + Sync,
+        F: for<'w> Fn(&mut Executor<'w>, &mut T, &[Value]) -> Result<()> + Sync,
+    {
+        let (lo, hi) = self.st.scan_bounds(oid)?;
+        let workers = parallel_workers(hi - lo);
+        if workers <= 1 {
+            return Ok(None);
+        }
+        PARALLEL_SCANS.with(|c| c.set(c.get() + 1));
+        let st = self.st;
+        let snap: &Snapshot = &self.snap;
+        let params = self.params;
+        let (xid, cid) = (self.tx.xid, self.tx.cid);
+        let preds = Shared(preds);
+        let per = (hi - lo).div_ceil(workers);
+        let results: Vec<Result<T>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|w| {
+                    let (preds, init, per_row) = (&preds, &init, &per_row);
+                    let (a, b) = (lo + w * per, (lo + (w + 1) * per).min(hi));
+                    let snap = snap.clone();
+                    s.spawn(move || -> Result<T> {
+                        let mut tx = Transaction::virtual_tx();
+                        tx.xid = xid;
+                        tx.cid = cid;
+                        let snap = Rc::new(snap);
+                        let mut ex = Executor::with_snapshot(st, &mut tx, params, snap.clone());
+                        let mut state = init();
+                        'rows: for r in st.scan_slots(oid, &snap, a, b)? {
+                            let e = Env { row: r, parent: None };
+                            for p in *preds.get() {
+                                if !ex.eval_bool(p, &e)? {
+                                    continue 'rows;
+                                }
+                            }
+                            per_row(&mut ex, &mut state, r)?;
+                        }
+                        Ok(state)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        });
+        results.into_iter().collect::<Result<Vec<T>>>().map(Some)
+    }
+
+    /// Rows of `plan` computed by parallel workers, in the same order as a
+    /// sequential run. None if the plan shape is not supported.
+    fn par_rows(&mut self, plan: &Plan) -> Result<Option<Vec<Row>>> {
+        let (src, exprs): (&Plan, Option<&Vec<BExpr>>) = match plan {
+            Plan::Project { input, exprs } if exprs.iter().all(par_safe) => (input, Some(exprs)),
+            Plan::Project { .. } => return Ok(None),
+            p => (p, None),
+        };
+        let Some((oid, preds)) = par_source(src) else { return Ok(None) };
+        if preds.is_empty() && exprs.is_none() {
+            return Ok(None); // a bare scan is a plain copy; not worth threads
+        }
+        let exprs = Shared(exprs);
+        let parts = self.par_scan(oid, &preds, Vec::new, |ex, out: &mut Vec<Row>, r| {
+            match *exprs.get() {
+                None => out.push(r.to_vec()),
+                Some(xs) => {
+                    let e = Env { row: r, parent: None };
+                    let mut nr = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        nr.push(ex.eval(x, &e)?);
+                    }
+                    out.push(nr);
+                }
+            }
+            Ok(())
+        })?;
+        Ok(parts.map(|parts| {
+            let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+            for p in parts {
+                out.extend(p);
+            }
+            out
+        }))
+    }
+
+    /// Partial aggregation in workers, then a merge in scan order. The groups
+    /// come out in order of first appearance and `lookups` gets an equivalent
+    /// sequence for the hash-order emulation, so the result equals
+    /// `aggregate`'s. None if the plan shape or an aggregate is not supported.
+    fn par_aggregate(&mut self, input: &Plan, groups: &[BExpr], aggs: &[AggSpec], lookups: &mut Vec<usize>) -> Result<Option<Vec<Row>>> {
+        if !groups.iter().all(par_safe)
+            || !aggs.iter().all(|a| mergeable(a) && a.args.iter().chain(a.filter.iter()).all(par_safe))
+        {
+            return Ok(None);
+        }
+        let Some((oid, preds)) = par_source(input) else { return Ok(None) };
+        let gcols = plain_cols(groups);
+        let sh = Shared((groups, aggs, &gcols));
+        let init = || PartAgg {
+            states: if groups.is_empty() { vec![(vec![], aggs.iter().map(AggAcc::new).collect())] } else { Vec::new() },
+            index: HashIndex::default(),
+            first: if groups.is_empty() { vec![0] } else { Vec::new() },
+            rows: 0,
+            gbuf: Vec::new(),
+            args: Vec::new(),
+        };
+        let init = Shared(init);
+        let parts = self.par_scan(oid, &preds, || (init.get())(), |ex, p: &mut PartAgg, r| {
+            let (groups, aggs, gcols) = *sh.get();
+            let e = Env { row: r, parent: None };
+            let gi = if groups.is_empty() {
+                0
+            } else {
+                let h = if let Some(gc) = gcols {
+                    let h = hash_values(gc.iter().map(|&i| &r[i]));
+                    if let Some(i) = p.index.chain(h).find(|&i| keys_eq(p.states[i].0.iter(), gc.iter().map(|&i| &r[i]))) {
+                        Err(i)
+                    } else {
+                        p.gbuf.clear();
+                        p.gbuf.extend(gc.iter().map(|&i| r[i].clone()));
+                        Ok(h)
+                    }
+                } else {
+                    ex.eval_keys(groups, &e, &mut p.gbuf)?;
+                    let h = hash_values(p.gbuf.iter());
+                    match p.index.chain(h).find(|&i| keys_eq(p.states[i].0.iter(), p.gbuf.iter())) {
+                        Some(i) => Err(i),
+                        None => Ok(h),
+                    }
+                };
+                match h {
+                    Err(i) => i,
+                    Ok(h) => {
+                        p.states.push((p.gbuf.clone(), aggs.iter().map(AggAcc::new).collect()));
+                        p.first.push(p.rows);
+                        p.index.insert(h, p.states.len() - 1);
+                        p.states.len() - 1
+                    }
+                }
+            };
+            p.rows += 1;
+            for (ai, spec) in aggs.iter().enumerate() {
+                if let Some(f) = &spec.filter {
+                    if ex.eval(f, &e)? != Value::Bool(true) {
+                        continue;
+                    }
+                }
+                if let [a] = spec.args.as_slice() {
+                    if let Some(v) = operand(a, &e) {
+                        p.states[gi].1[ai].add(spec, std::slice::from_ref(v))?;
+                        continue;
+                    }
+                }
+                p.args.clear();
+                for a in &spec.args {
+                    let v = ex.eval(a, &e)?;
+                    p.args.push(v);
+                }
+                let args = std::mem::take(&mut p.args);
+                let res = p.states[gi].1[ai].add(spec, &args);
+                p.args = args;
+                res?;
+            }
+            Ok(())
+        })?;
+        let Some(parts) = parts else { return Ok(None) };
+        // merge in scan order
+        let mut states: Vec<(Row, Vec<AggWithState>)> = Vec::new();
+        let mut index = HashIndex::default();
+        let (mut offset, mut last_new) = (0usize, None::<usize>);
+        for part in parts {
+            for ((key, accs), first) in part.states.into_iter().zip(part.first) {
+                let h = hash_values(key.iter());
+                let found = if groups.is_empty() { states.first().map(|_| 0) } else { index.chain(h).find(|&i| keys_eq(states[i].0.iter(), key.iter())) };
+                match found {
+                    Some(gi) => {
+                        for ((acc, other), spec) in states[gi].1.iter_mut().zip(accs).zip(aggs) {
+                            acc.merge(spec, other)?;
+                        }
+                    }
+                    None => {
+                        states.push((key, accs));
+                        index.insert(h, states.len() - 1);
+                        lookups.push(states.len() - 1);
+                        last_new = Some(offset + first);
+                    }
+                }
+            }
+            offset += part.rows;
+        }
+        // the hash-order emulation can grow its table on any lookup after
+        // the last new group; one repeated lookup stands for all of them
+        if let Some(l) = last_new {
+            if offset > l + 1 && !groups.is_empty() {
+                lookups.push(lookups[0]);
+            }
+        }
+        let mut out = Vec::with_capacity(states.len());
+        for (mut g, accs) in states {
+            for (acc, spec) in accs.into_iter().zip(aggs) {
+                g.push(acc.finish(spec)?);
+            }
+            out.push(g);
+        }
+        Ok(Some(out))
     }
 }

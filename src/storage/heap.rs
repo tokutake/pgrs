@@ -138,6 +138,15 @@ impl TupleMap {
         let start = self.start.min(self.slots.len());
         self.slots[start..].iter().enumerate().filter_map(move |(i, t)| t.as_ref().map(|t| ((start + i) as Tid, t)))
     }
+    /// Slot index range that may hold tuples (for splitting a scan).
+    pub fn slot_bounds(&self) -> (usize, usize) {
+        (self.start.min(self.slots.len()), self.slots.len())
+    }
+    /// Tuples in slots `lo..hi`, in tid order.
+    pub fn slot_range(&self, lo: usize, hi: usize) -> impl Iterator<Item = &Tuple> + '_ {
+        let hi = hi.min(self.slots.len());
+        self.slots[lo.min(hi)..hi].iter().filter_map(|t| t.as_ref())
+    }
     pub fn values(&self) -> impl Iterator<Item = &Tuple> + '_ {
         let start = self.start.min(self.slots.len());
         self.slots[start..].iter().filter_map(|t| t.as_ref())
