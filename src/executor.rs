@@ -178,6 +178,11 @@ impl<'a> Executor<'a> {
                 })
             }
             Plan::Sort { input, keys } => {
+                if env.is_none() && keys.iter().all(|k| par_safe(&k.expr)) {
+                    if let Some(parts) = self.par_row_parts(input, true)? {
+                        return self.par_sort(parts, keys);
+                    }
+                }
                 let mut kvals: Vec<Value> = Vec::new();
                 let mut rows: Vec<Row> = Vec::new();
                 self.for_each_row(input, env, &mut |ex, r| {
@@ -213,6 +218,11 @@ impl<'a> Executor<'a> {
                 Ok(out)
             }
             Plan::Distinct { input, key_cols } => {
+                if env.is_none() {
+                    if let Some(parts) = self.par_row_parts(input, true)? {
+                        return self.par_distinct(parts, key_cols);
+                    }
+                }
                 let mut seen = HashIndex::default();
                 let mut out: Vec<Row> = Vec::new();
                 self.for_each_row(input, env, &mut |_, r| {
@@ -1630,7 +1640,7 @@ pub fn binary_op(op: BinaryOp, l: Value, r: Value, ty: DataType) -> Result<Value
 
 /// Exact numeric sum. Integers and same-scale numerics are added in i128;
 /// the result is the same as adding every input as a numeric in turn.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct NumSum {
     num: Option<crate::numeric::Numeric>,
     ints: i128,
@@ -2010,6 +2020,7 @@ fn like_match_units<T: Copy + PartialEq>(s: &[T], p: &[T], pct: T, us: T, esc: T
 
 // ---------------------------------------------------------------- aggregates
 
+#[derive(Clone)]
 enum AggAcc {
     Count(i64),
     SumInt(i128, bool),
@@ -2043,6 +2054,7 @@ impl AggAcc {
     }
 }
 
+#[derive(Clone)]
 struct AggWithState {
     acc: AggAcc,
     seen: Option<HashSet<HKey>>,
@@ -2302,6 +2314,9 @@ mod tests {
 pub const PARALLEL_MIN_SLOTS: usize = 32 * 1024;
 /// Smallest slot range given to one worker.
 const PARALLEL_CHUNK_MIN: usize = 16 * 1024;
+/// Partial groups needed before the merge of partial aggregates is split
+/// among threads.
+const PARALLEL_MERGE_MIN_GROUPS: usize = 4096;
 
 thread_local! {
     static PARALLEL_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -2335,15 +2350,23 @@ fn parallel_workers(slots: usize) -> usize {
     });
     // PGRS_PARALLEL_MIN_SLOTS lowers the thresholds (tests use 1 to run
     // every scan of their small tables in parallel)
-    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let (min_slots, chunk) = match MIN.get_or_init(|| std::env::var("PGRS_PARALLEL_MIN_SLOTS").ok().and_then(|v| v.parse().ok())) {
-        Some(m) => ((*m).max(1), 1),
+    let (min_slots, chunk) = match parallel_min_override() {
+        Some(m) => (m.max(1), 1),
         None => (PARALLEL_MIN_SLOTS, PARALLEL_CHUNK_MIN),
     };
     if slots < min_slots {
         return 1;
     }
     max.min(slots / chunk).max(1)
+}
+
+fn parallel_min_override() -> Option<usize> {
+    static MIN: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("PGRS_PARALLEL_MIN_SLOTS").ok().and_then(|v| v.parse().ok()))
+}
+
+fn parallel_merge_min() -> usize {
+    if parallel_min_override().is_some() { 1 } else { PARALLEL_MERGE_MIN_GROUPS }
 }
 
 /// Shares plan pieces with worker threads. Only built for expressions that
@@ -2386,23 +2409,84 @@ fn par_safe(e: &BExpr) -> bool {
     }
 }
 
+/// Hash join whose probe (left) side is split among workers; the build
+/// (right) side is computed once and shared read-only.
+struct ParJoin<'p> {
+    right: &'p Plan,
+    left_join: bool,
+    lkeys: &'p [BExpr],
+    rkeys: &'p [BExpr],
+    extra: Option<&'p BExpr>,
+    lwidth: usize,
+    rwidth: usize,
+}
+
 /// A sequential scan of a table under zero or more filters (innermost
-/// first), all safe for workers.
-fn par_source(plan: &Plan) -> Option<(Oid, Vec<&BExpr>)> {
+/// first), optionally probing one hash join with further filters above it
+/// (`post`), all safe for workers.
+struct ParSrc<'p> {
+    oid: Oid,
+    preds: Vec<&'p BExpr>,
+    join: Option<ParJoin<'p>>,
+    post: Vec<&'p BExpr>,
+}
+
+fn par_source(plan: &Plan) -> Option<ParSrc<'_>> {
     match plan {
-        Plan::SeqScan { oid, with_tid: false, .. } => Some((*oid, Vec::new())),
+        Plan::SeqScan { oid, with_tid: false, .. } => Some(ParSrc { oid: *oid, preds: Vec::new(), join: None, post: Vec::new() }),
         Plan::Filter { input, pred } if par_safe(pred) => {
-            let (oid, mut preds) = par_source(input)?;
-            preds.push(pred);
-            Some((oid, preds))
+            let mut s = par_source(input)?;
+            if s.join.is_some() {
+                s.post.push(pred);
+            } else {
+                s.preds.push(pred);
+            }
+            Some(s)
+        }
+        Plan::HashJoin { left, right, kind, lkeys, rkeys, extra, lwidth, rwidth }
+            if matches!(kind, JoinKind::Inner | JoinKind::Left) && lkeys.iter().all(par_safe) && extra.as_ref().is_none_or(par_safe) =>
+        {
+            let s = par_source(left)?;
+            if s.join.is_some() {
+                return None;
+            }
+            Some(ParSrc {
+                join: Some(ParJoin {
+                    right,
+                    left_join: matches!(kind, JoinKind::Left),
+                    lkeys,
+                    rkeys,
+                    extra: extra.as_ref(),
+                    lwidth: *lwidth,
+                    rwidth: *rwidth,
+                }),
+                ..s
+            })
         }
         _ => None,
     }
 }
 
+/// The build side of a parallel hash join.
+struct ParBuild<'r> {
+    rows: Vec<&'r [Value]>,
+    table: HashIndex,
+    /// Evaluated right keys (row-major) when the keys are not plain columns.
+    rkeyvals: Vec<Value>,
+    cols: Option<(Vec<usize>, Vec<usize>)>,
+    nk: usize,
+}
+
+/// Partition (0..n) of a hash, for splitting hash work among threads.
+#[inline]
+fn hash_part(h: u64, n: usize) -> usize {
+    (((h >> 32) * n as u64) >> 32) as usize
+}
+
 /// Partial aggregation state of one worker.
 struct PartAgg {
     states: Vec<(Row, Vec<AggWithState>)>,
+    hashes: Vec<u64>,
     index: HashIndex,
     /// Row number (within the worker's range) where each group first appeared.
     first: Vec<usize>,
@@ -2426,75 +2510,241 @@ fn mergeable(spec: &AggSpec) -> bool {
     }
 }
 
+/// Merge two sorted runs of (part, row) entries; on ties the entry of `a`
+/// comes first, so merging adjacent runs keeps the sort stable.
+fn merge_runs(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>, less: &(impl Fn((u32, u32), (u32, u32)) -> bool + Sync)) -> Vec<(u32, u32)> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if less(b[j], a[i]) {
+            out.push(b[j]);
+            j += 1;
+        } else {
+            out.push(a[i]);
+            i += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+/// Packed key of a single integer sort key (see `sort_perm`).
+fn packed_key(v: &Value, k: (bool, bool)) -> Option<(u8, u64)> {
+    match v {
+        Value::Int(x) => {
+            let c = (*x as u64) ^ (1 << 63);
+            Some((1, if k.0 { c } else { !c }))
+        }
+        Value::Null => Some((if k.1 { 0 } else { 2 }, 0)),
+        _ => None,
+    }
+}
+
+fn cmp_flags(flags: &[(bool, bool)], a: &[Value], b: &[Value]) -> Ordering {
+    for (i, &(asc, nf)) in flags.iter().enumerate() {
+        let o = compare_sort(&a[i], &b[i], asc, nf);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
 impl<'a> Executor<'a> {
-    /// Run `per_row` over the rows of a parallel-safe scan source, split into
-    /// consecutive slot ranges, one per worker. Returns the per-range states
-    /// in scan order, or None when the table is too small to split. On error,
-    /// returns the error of the first range that failed, which is the error
-    /// a sequential scan would have hit first.
-    fn par_scan<T, I, F>(&self, oid: Oid, preds: &[&BExpr], init: I, per_row: F) -> Result<Option<Vec<T>>>
+    /// Run `f(executor, i)` for i in 0..n on n threads, each with its own
+    /// executor sharing this one's snapshot. Results come back in order of
+    /// `i`; the error of the lowest failing `i` wins.
+    fn par_run<T, F>(&self, n: usize, f: F) -> Result<Vec<T>>
     where
         T: Send,
-        I: Fn() -> T + Sync,
-        F: for<'w> Fn(&mut Executor<'w>, &mut T, &[Value]) -> Result<()> + Sync,
+        F: for<'w> Fn(&mut Executor<'w>, usize) -> Result<T> + Sync,
     {
-        let (lo, hi) = self.st.scan_bounds(oid)?;
-        let workers = parallel_workers(hi - lo);
-        if workers <= 1 {
-            return Ok(None);
-        }
-        PARALLEL_SCANS.with(|c| c.set(c.get() + 1));
         let st = self.st;
         let snap: &Snapshot = &self.snap;
         let params = self.params;
         let (xid, cid) = (self.tx.xid, self.tx.cid);
-        let preds = Shared(preds);
-        let per = (hi - lo).div_ceil(workers);
         let results: Vec<Result<T>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
+            let handles: Vec<_> = (0..n)
                 .map(|w| {
-                    let (preds, init, per_row) = (&preds, &init, &per_row);
-                    let (a, b) = (lo + w * per, (lo + (w + 1) * per).min(hi));
+                    let f = &f;
                     let snap = snap.clone();
                     s.spawn(move || -> Result<T> {
                         let mut tx = Transaction::virtual_tx();
                         tx.xid = xid;
                         tx.cid = cid;
-                        let snap = Rc::new(snap);
-                        let mut ex = Executor::with_snapshot(st, &mut tx, params, snap.clone());
-                        let mut state = init();
-                        'rows: for r in st.scan_slots(oid, &snap, a, b)? {
-                            let e = Env { row: r, parent: None };
-                            for p in *preds.get() {
-                                if !ex.eval_bool(p, &e)? {
-                                    continue 'rows;
-                                }
-                            }
-                            per_row(&mut ex, &mut state, r)?;
-                        }
-                        Ok(state)
+                        let mut ex = Executor::with_snapshot(st, &mut tx, params, Rc::new(snap));
+                        f(&mut ex, w)
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
         });
-        results.into_iter().collect::<Result<Vec<T>>>().map(Some)
+        results.into_iter().collect()
     }
 
-    /// Rows of `plan` computed by parallel workers, in the same order as a
-    /// sequential run. None if the plan shape is not supported.
-    fn par_rows(&mut self, plan: &Plan) -> Result<Option<Vec<Row>>> {
+    /// Run `per_row` over the rows of a parallel-safe source, its table split
+    /// into consecutive slot ranges, one per worker. Returns the per-range
+    /// states in scan order, or None when the table is too small to split.
+    /// On error, returns the error of the first range that failed, which is
+    /// the error a sequential scan would have hit first. `mask` lists the
+    /// columns of joined rows the consumer reads (None: all).
+    fn par_scan<T, I, F>(&mut self, src: &ParSrc, mask: Option<Vec<bool>>, init: I, per_row: F) -> Result<Option<Vec<T>>>
+    where
+        T: Send,
+        I: Fn() -> T + Sync,
+        F: for<'w> Fn(&mut Executor<'w>, &mut T, &[Value]) -> Result<()> + Sync,
+    {
+        let (lo, hi) = self.st.scan_bounds(src.oid)?;
+        let workers = parallel_workers(hi - lo);
+        if workers <= 1 {
+            return Ok(None);
+        }
+        let mut mask = mask;
+        let owned: Vec<Row>;
+        let build = match &src.join {
+            None => None,
+            Some(j) => {
+                if let Some(m) = &mut mask {
+                    for (i, u) in cols_used(j.extra.into_iter().chain(src.post.iter().copied())).into_iter().enumerate() {
+                        if u {
+                            if m.len() <= i {
+                                m.resize(i + 1, false);
+                            }
+                            m[i] = true;
+                        }
+                    }
+                }
+                let rows: Vec<&[Value]> = match self.borrow_rows(j.right, None)? {
+                    Some(v) => v,
+                    None => {
+                        owned = self.exec(j.right, None)?;
+                        owned.iter().map(|r| r.as_slice()).collect()
+                    }
+                };
+                let cols = plain_cols(j.lkeys).zip(plain_cols(j.rkeys));
+                let mut rkeyvals = Vec::new();
+                let mut hashes: Vec<Option<u64>> = Vec::with_capacity(rows.len());
+                let mut kbuf = Vec::new();
+                for rr in rows.iter() {
+                    if let Some((_, rc)) = &cols {
+                        let null = rc.iter().any(|&i| rr[i].is_null());
+                        hashes.push(if null { None } else { Some(hash_values(rc.iter().map(|&i| &rr[i]))) });
+                        continue;
+                    }
+                    let e = Env { row: rr, parent: None };
+                    let has_null = self.eval_keys(j.rkeys, &e, &mut kbuf)?;
+                    hashes.push(if has_null { None } else { Some(hash_values(kbuf.iter())) });
+                    rkeyvals.append(&mut kbuf);
+                }
+                let mut table = HashIndex::with_capacity(rows.len());
+                for (i, h) in hashes.iter().enumerate().rev() {
+                    if let Some(h) = h {
+                        table.insert(*h, i);
+                    }
+                }
+                Some(ParBuild { rows, table, rkeyvals, cols, nk: j.rkeys.len() })
+            }
+        };
+        PARALLEL_SCANS.with(|c| c.set(c.get() + 1));
+        let st = self.st;
+        let per = (hi - lo).div_ceil(workers);
+        let sh = Shared((src, &build, &mask));
+        self.par_run(workers, |ex, w| {
+            let (src, build, mask) = *sh.get();
+            let mask = mask.as_ref();
+            let (a, b) = (lo + w * per, (lo + (w + 1) * per).min(hi));
+            let snap = ex.snap.clone();
+            let mut state = init();
+            let mut row: Row = Vec::new();
+            let mut kbuf: Vec<Value> = Vec::new();
+            'rows: for r in st.scan_slots(src.oid, &snap, a, b)? {
+                let e = Env { row: r, parent: None };
+                for p in &src.preds {
+                    if !ex.eval_bool(p, &e)? {
+                        continue 'rows;
+                    }
+                }
+                let (Some(j), Some(bd)) = (&src.join, build) else {
+                    per_row(ex, &mut state, r)?;
+                    continue;
+                };
+                let h = match &bd.cols {
+                    Some((lc, _)) => {
+                        if lc.iter().any(|&i| r[i].is_null()) { None } else { Some(hash_values(lc.iter().map(|&i| &r[i]))) }
+                    }
+                    None => {
+                        if ex.eval_keys(j.lkeys, &e, &mut kbuf)? { None } else { Some(hash_values(kbuf.iter())) }
+                    }
+                };
+                let mut matched = false;
+                if let Some(h) = h {
+                    for ri in bd.table.chain(h) {
+                        let rr = bd.rows[ri];
+                        let eq = match &bd.cols {
+                            Some((lc, rc)) => keys_eq(lc.iter().map(|&i| &r[i]), rc.iter().map(|&i| &rr[i])),
+                            None => keys_eq(kbuf.iter(), bd.rkeyvals[ri * bd.nk..(ri + 1) * bd.nk].iter()),
+                        };
+                        if !eq {
+                            continue;
+                        }
+                        row.clear();
+                        extend_masked(&mut row, r, mask, 0);
+                        extend_masked(&mut row, rr, mask, j.lwidth);
+                        let je = Env { row: &row, parent: None };
+                        if let Some(c) = j.extra {
+                            if !ex.eval_bool(c, &je)? {
+                                continue;
+                            }
+                        }
+                        matched = true;
+                        let mut pass = true;
+                        for p in &src.post {
+                            if !ex.eval_bool(p, &je)? {
+                                pass = false;
+                                break;
+                            }
+                        }
+                        if pass {
+                            per_row(ex, &mut state, &row)?;
+                        }
+                    }
+                }
+                if !matched && j.left_join {
+                    row.clear();
+                    extend_masked(&mut row, r, mask, 0);
+                    row.extend(std::iter::repeat_n(Value::Null, j.rwidth));
+                    let je = Env { row: &row, parent: None };
+                    for p in &src.post {
+                        if !ex.eval_bool(p, &je)? {
+                            continue 'rows;
+                        }
+                    }
+                    per_row(ex, &mut state, &row)?;
+                }
+            }
+            Ok(state)
+        })
+        .map(Some)
+    }
+
+    /// Rows of `plan` computed by parallel workers, one batch per worker in
+    /// scan order (their concatenation is the sequential result). None if
+    /// the plan shape is not supported, or (unless `bare_ok`) if the plan is
+    /// a bare table scan that is not worth threads.
+    fn par_row_parts(&mut self, plan: &Plan, bare_ok: bool) -> Result<Option<Vec<Vec<Row>>>> {
         let (src, exprs): (&Plan, Option<&Vec<BExpr>>) = match plan {
             Plan::Project { input, exprs } if exprs.iter().all(par_safe) => (input, Some(exprs)),
             Plan::Project { .. } => return Ok(None),
             p => (p, None),
         };
-        let Some((oid, preds)) = par_source(src) else { return Ok(None) };
-        if preds.is_empty() && exprs.is_none() {
+        let Some(ps) = par_source(src) else { return Ok(None) };
+        if !bare_ok && ps.preds.is_empty() && ps.join.is_none() && exprs.is_none() {
             return Ok(None); // a bare scan is a plain copy; not worth threads
         }
+        let mask = exprs.map(|x| cols_used(x.iter()));
         let exprs = Shared(exprs);
-        let parts = self.par_scan(oid, &preds, Vec::new, |ex, out: &mut Vec<Row>, r| {
+        self.par_scan(&ps, mask, Vec::new, |ex, out: &mut Vec<Row>, r| {
             match *exprs.get() {
                 None => out.push(r.to_vec()),
                 Some(xs) => {
@@ -2507,14 +2757,112 @@ impl<'a> Executor<'a> {
                 }
             }
             Ok(())
-        })?;
-        Ok(parts.map(|parts| {
+        })
+    }
+
+    /// Rows of `plan` computed by parallel workers, in the same order as a
+    /// sequential run. None if the plan shape is not supported.
+    fn par_rows(&mut self, plan: &Plan) -> Result<Option<Vec<Row>>> {
+        Ok(self.par_row_parts(plan, false)?.map(|parts| {
             let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
             for p in parts {
                 out.extend(p);
             }
             out
         }))
+    }
+
+    /// DISTINCT over batches of rows: duplicates are found by several
+    /// threads, each owning a range of hash values, and the first row of each
+    /// group (in batch order) is kept, as a sequential pass would.
+    fn par_distinct(&self, parts: Vec<Vec<Row>>, key_cols: &[usize]) -> Result<Vec<Row>> {
+        let w = parts.len();
+        let hashes: Vec<Vec<u64>> =
+            self.par_run(w, |_, p| Ok(parts[p].iter().map(|r| hash_values(key_cols.iter().map(|&i| &r[i]))).collect()))?;
+        let kept: Vec<Vec<(u32, u32)>> = self.par_run(w, |_, q| {
+            let mut index = HashIndex::default();
+            let mut kept: Vec<(u32, u32)> = Vec::new();
+            for (p, hs) in hashes.iter().enumerate() {
+                for (i, &h) in hs.iter().enumerate() {
+                    if hash_part(h, w) != q {
+                        continue;
+                    }
+                    let r = &parts[p][i];
+                    let dup = index.chain(h).any(|k| {
+                        let (kp, ki) = kept[k];
+                        keys_eq(key_cols.iter().map(|&c| &parts[kp as usize][ki as usize][c]), key_cols.iter().map(|&c| &r[c]))
+                    });
+                    if !dup {
+                        index.insert(h, kept.len());
+                        kept.push((p as u32, i as u32));
+                    }
+                }
+            }
+            Ok(kept)
+        })?;
+        let mut flags: Vec<Vec<bool>> = parts.iter().map(|p| vec![false; p.len()]).collect();
+        let mut n = 0;
+        for &(p, i) in kept.iter().flatten() {
+            flags[p as usize][i as usize] = true;
+            n += 1;
+        }
+        let mut out = Vec::with_capacity(n);
+        for (rows, fl) in parts.into_iter().zip(flags) {
+            out.extend(rows.into_iter().zip(fl).filter(|(_, k)| *k).map(|(r, _)| r));
+        }
+        Ok(out)
+    }
+
+    /// Stable sort of batches of rows: each batch is sorted by its own
+    /// thread, then the sorted runs are merged pairwise (earlier batch first
+    /// on ties), which gives the order of a stable sort of the concatenation.
+    fn par_sort(&self, mut parts: Vec<Vec<Row>>, keys: &[SortKey]) -> Result<Vec<Row>> {
+        let flags: Vec<(bool, bool)> = keys.iter().map(|k| (k.asc, k.nulls_first)).collect();
+        let sk = Shared(keys);
+        let runs: Vec<(Vec<Value>, Vec<u32>)> = self.par_run(parts.len(), |ex, p| {
+            let keys = *sk.get();
+            let mut kv = Vec::with_capacity(parts[p].len() * keys.len());
+            for r in &parts[p] {
+                ex.push_sort_keys(keys, r, None, &mut kv)?;
+            }
+            let perm = sort_perm(keys, &kv, parts[p].len());
+            Ok((kv, perm))
+        })?;
+        let nk = flags.len();
+        // single integer key everywhere: compare packed keys
+        let packed: Option<Vec<Vec<(u8, u64)>>> = if nk == 1 {
+            runs.iter().map(|(kv, _)| kv.iter().map(|v| packed_key(v, flags[0])).collect::<Option<Vec<_>>>()).collect()
+        } else {
+            None
+        };
+        let less = |a: (u32, u32), b: (u32, u32)| -> bool {
+            match &packed {
+                Some(pk) => pk[a.0 as usize][a.1 as usize] < pk[b.0 as usize][b.1 as usize],
+                None => {
+                    let (ka, kb) = (&runs[a.0 as usize].0, &runs[b.0 as usize].0);
+                    let (x, y) = (a.1 as usize * nk, b.1 as usize * nk);
+                    cmp_flags(&flags, &ka[x..x + nk], &kb[y..y + nk]) == Ordering::Less
+                }
+            }
+        };
+        let mut level: Vec<Vec<(u32, u32)>> =
+            runs.iter().enumerate().map(|(p, (_, perm))| perm.iter().map(|&i| (p as u32, i)).collect()).collect();
+        while level.len() > 1 {
+            let less = &less;
+            level = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let mut it = level.into_iter();
+                while let Some(a) = it.next() {
+                    match it.next() {
+                        Some(b) => handles.push(s.spawn(move || merge_runs(a, b, less))),
+                        None => handles.push(s.spawn(move || a)),
+                    }
+                }
+                handles.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+            });
+        }
+        let order = level.pop().unwrap_or_default();
+        Ok(order.into_iter().map(|(p, i)| std::mem::take(&mut parts[p as usize][i as usize])).collect())
     }
 
     /// Partial aggregation in workers, then a merge in scan order. The groups
@@ -2527,11 +2875,13 @@ impl<'a> Executor<'a> {
         {
             return Ok(None);
         }
-        let Some((oid, preds)) = par_source(input) else { return Ok(None) };
+        let Some(src) = par_source(input) else { return Ok(None) };
+        let mask = src.join.as_ref().map(|_| cols_used(groups.iter().chain(aggs.iter().flat_map(|a| a.args.iter().chain(a.filter.iter())))));
         let gcols = plain_cols(groups);
         let sh = Shared((groups, aggs, &gcols));
         let init = || PartAgg {
             states: if groups.is_empty() { vec![(vec![], aggs.iter().map(AggAcc::new).collect())] } else { Vec::new() },
+            hashes: if groups.is_empty() { vec![0] } else { Vec::new() },
             index: HashIndex::default(),
             first: if groups.is_empty() { vec![0] } else { Vec::new() },
             rows: 0,
@@ -2539,7 +2889,7 @@ impl<'a> Executor<'a> {
             args: Vec::new(),
         };
         let init = Shared(init);
-        let parts = self.par_scan(oid, &preds, || (init.get())(), |ex, p: &mut PartAgg, r| {
+        let parts = self.par_scan(&src, mask, || (init.get())(), |ex, p: &mut PartAgg, r| {
             let (groups, aggs, gcols) = *sh.get();
             let e = Env { row: r, parent: None };
             let gi = if groups.is_empty() {
@@ -2566,6 +2916,7 @@ impl<'a> Executor<'a> {
                     Err(i) => i,
                     Ok(h) => {
                         p.states.push((p.gbuf.clone(), aggs.iter().map(AggAcc::new).collect()));
+                        p.hashes.push(h);
                         p.first.push(p.rows);
                         p.index.insert(h, p.states.len() - 1);
                         p.states.len() - 1
@@ -2598,13 +2949,16 @@ impl<'a> Executor<'a> {
             Ok(())
         })?;
         let Some(parts) = parts else { return Ok(None) };
+        let nstates: usize = parts.iter().map(|p| p.states.len()).sum();
+        if !groups.is_empty() && parts.len() > 1 && nstates >= parallel_merge_min() {
+            return self.par_merge_groups(parts, aggs, lookups).map(Some);
+        }
         // merge in scan order
         let mut states: Vec<(Row, Vec<AggWithState>)> = Vec::new();
         let mut index = HashIndex::default();
         let (mut offset, mut last_new) = (0usize, None::<usize>);
         for part in parts {
-            for ((key, accs), first) in part.states.into_iter().zip(part.first) {
-                let h = hash_values(key.iter());
+            for (((key, accs), first), h) in part.states.into_iter().zip(part.first).zip(part.hashes) {
                 let found = if groups.is_empty() { states.first().map(|_| 0) } else { index.chain(h).find(|&i| keys_eq(states[i].0.iter(), key.iter())) };
                 match found {
                     Some(gi) => {
@@ -2637,5 +2991,97 @@ impl<'a> Executor<'a> {
             out.push(g);
         }
         Ok(Some(out))
+    }
+
+    /// Merge the workers' partial groups with one thread per range of hash
+    /// values, then order the groups by the row where each first appeared
+    /// (the order of the sequential merge). Errors are reported as the
+    /// sequential merge would meet them: merge errors in scan order first,
+    /// then errors of the final values in group order.
+    fn par_merge_groups(&self, parts: Vec<PartAgg>, aggs: &[AggSpec], lookups: &mut Vec<usize>) -> Result<Vec<Row>> {
+        let w = parts.len();
+        let mut offsets = Vec::with_capacity(w);
+        let mut total = 0usize;
+        for p in &parts {
+            offsets.push(total);
+            total += p.rows;
+        }
+        // Each thread merges the groups of one range of hash values, reading
+        // the workers' states in place: memory is only allocated and freed
+        // by the thread that owns it (freeing another thread's allocations
+        // from several threads at once contends on the allocator's locks).
+        let sa = Shared(aggs);
+        type Merged = std::result::Result<Vec<(usize, Row)>, ((u8, usize), PgError)>;
+        let merged: Vec<Merged> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..w)
+                .map(|q| {
+                    let (sa, parts, offsets) = (&sa, &parts, &offsets);
+                    s.spawn(move || -> Merged {
+                        let aggs = *sa.get();
+                        let mut states: Vec<(usize, Row, Vec<AggWithState>)> = Vec::new();
+                        let mut index = HashIndex::default();
+                        for (part, off) in parts.iter().zip(offsets) {
+                            for (i, &h) in part.hashes.iter().enumerate() {
+                                if hash_part(h, w) != q {
+                                    continue;
+                                }
+                                let (key, accs) = &part.states[i];
+                                let first = off + part.first[i];
+                                let found = index.chain(h).find(|&g| keys_eq(states[g].1.iter(), key.iter()));
+                                match found {
+                                    Some(g) => {
+                                        for ((acc, other), spec) in states[g].2.iter_mut().zip(accs).zip(aggs) {
+                                            acc.merge(spec, other.clone()).map_err(|e| ((0, first), e))?;
+                                        }
+                                    }
+                                    None => {
+                                        states.push((first, key.clone(), accs.clone()));
+                                        index.insert(h, states.len() - 1);
+                                    }
+                                }
+                            }
+                        }
+                        let mut out = Vec::with_capacity(states.len());
+                        for (first, mut g, accs) in states {
+                            for (acc, spec) in accs.into_iter().zip(aggs) {
+                                g.push(acc.finish(spec).map_err(|e| ((1, first), e))?);
+                            }
+                            out.push((first, g));
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        });
+        // free each worker's states on its own thread
+        std::thread::scope(|s| {
+            for p in parts {
+                s.spawn(move || drop(p));
+            }
+        });
+        let mut groups: Vec<(usize, Row)> = Vec::new();
+        let mut err: Option<((u8, usize), PgError)> = None;
+        for m in merged {
+            match m {
+                Ok(g) => groups.extend(g),
+                Err((pos, e)) => {
+                    if err.as_ref().is_none_or(|(p, _)| pos < *p) {
+                        err = Some((pos, e));
+                    }
+                }
+            }
+        }
+        if let Some((_, e)) = err {
+            return Err(e);
+        }
+        groups.sort_unstable_by_key(|(first, _)| *first);
+        lookups.extend(0..groups.len());
+        if let Some((last, _)) = groups.last() {
+            if total > last + 1 {
+                lookups.push(0);
+            }
+        }
+        Ok(groups.into_iter().map(|(_, r)| r).collect())
     }
 }
