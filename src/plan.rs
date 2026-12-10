@@ -51,6 +51,42 @@ pub struct SubPlan {
     /// conditions: run the subquery once without them and probe a hash set,
     /// like PostgreSQL's semi/anti join (or hashed SubPlan).
     pub hashed: Option<HashedExists>,
+    /// Hash set for an uncorrelated `IN (subquery)`, built on first use.
+    pub in_set: RefCell<Option<Rc<InSet>>>,
+}
+
+/// Search condition of an index range scan (single integer column).
+#[derive(Debug)]
+pub enum IndexRange {
+    /// `col IN (e1, e2, ...)`
+    List(Vec<BExpr>),
+    /// `lo <= col <= hi` (either side may be open; strictness is rechecked)
+    Bounds { lo: Option<BExpr>, hi: Option<BExpr> },
+}
+
+impl IndexRange {
+    pub fn exprs(&self) -> Vec<&BExpr> {
+        match self {
+            IndexRange::List(l) => l.iter().collect(),
+            IndexRange::Bounds { lo, hi } => lo.iter().chain(hi.iter()).collect(),
+        }
+    }
+    pub fn exprs_mut(&mut self) -> Vec<&mut BExpr> {
+        match self {
+            IndexRange::List(l) => l.iter_mut().collect(),
+            IndexRange::Bounds { lo, hi } => lo.iter_mut().chain(hi.iter_mut()).collect(),
+        }
+    }
+}
+
+/// Hashed form of an uncorrelated `IN (subquery)`: the subquery's values,
+/// built once on first use (PostgreSQL's hashed SubPlan).
+#[derive(Debug)]
+pub struct InSet {
+    pub set: std::collections::HashSet<crate::types::KeyPart>,
+    pub has_null: bool,
+    /// Value class shared by every non-null value, or None when mixed.
+    pub class: Option<u8>,
 }
 
 #[derive(Debug)]
@@ -283,7 +319,11 @@ pub enum Plan {
     /// A single empty row (SELECT without FROM).
     Result,
     SeqScan { oid: Oid, name: String, with_tid: bool },
-    IndexScan { oid: Oid, name: String, index_no: usize, index_name: String, key: Vec<BExpr>, with_tid: bool },
+    /// With `range` set, `key` is empty and the index is searched by an
+    /// integer range or IN list instead; the rows come back in tid order
+    /// (the order of a sequential scan) and the caller rechecks the
+    /// predicates, so the search only has to return a superset.
+    IndexScan { oid: Oid, name: String, index_no: usize, index_name: String, key: Vec<BExpr>, range: Option<IndexRange>, with_tid: bool },
     Values { rows: Vec<Vec<BExpr>> },
     CteScan { id: usize, name: String },
     Filter { input: Box<Plan>, pred: BExpr },
@@ -382,7 +422,10 @@ impl Plan {
 
     fn for_each_expr(&self, f: &mut dyn FnMut(&BExpr)) {
         match self {
-            Plan::IndexScan { key, .. } => key.iter().for_each(|e| f(e)),
+            Plan::IndexScan { key, range, .. } => {
+                key.iter().for_each(|e| f(e));
+                range.iter().flat_map(|r| r.exprs()).for_each(|e| f(e));
+            }
             Plan::Values { rows } => rows.iter().flatten().for_each(|e| f(e)),
             Plan::Filter { pred, .. } => f(pred),
             Plan::Project { exprs, .. } => exprs.iter().for_each(|e| f(e)),
@@ -402,7 +445,12 @@ impl Plan {
 
     fn for_each_expr_mut(&mut self, f: &mut dyn FnMut(&mut BExpr)) {
         match self {
-            Plan::IndexScan { key, .. } => key.iter_mut().for_each(|e| f(e)),
+            Plan::IndexScan { key, range, .. } => {
+                key.iter_mut().for_each(|e| f(e));
+                if let Some(r) = range {
+                    r.exprs_mut().into_iter().for_each(|e| f(e));
+                }
+            }
             Plan::Values { rows } => rows.iter_mut().flatten().for_each(|e| f(e)),
             Plan::Filter { pred, .. } => f(pred),
             Plan::Project { exprs, .. } => exprs.iter_mut().for_each(|e| f(e)),

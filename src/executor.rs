@@ -66,6 +66,14 @@ impl<'a> Executor<'a> {
     pub fn exec(&mut self, plan: &Plan, env: Option<&Env>) -> Result<Vec<Row>> {
         match plan {
             Plan::Result => Ok(vec![vec![]]),
+            Plan::IndexScan { oid, index_no, range: Some(range), with_tid, .. } => {
+                let mut out = Vec::new();
+                self.index_range_rows(*oid, *index_no, range, *with_tid, env, &mut |_, r| {
+                    out.push(r.to_vec());
+                    Ok(true)
+                })?;
+                Ok(out)
+            }
             Plan::IndexScan { oid, index_no, key, with_tid, .. } => {
                 let mut kv = Vec::new();
                 {
@@ -277,6 +285,7 @@ impl<'a> Executor<'a> {
         f: &mut dyn FnMut(&mut Executor<'a>, &[Value]) -> Result<bool>,
     ) -> Result<bool> {
         match plan {
+            Plan::IndexScan { oid, index_no, range: Some(range), with_tid, .. } => self.index_range_rows(*oid, *index_no, range, *with_tid, env, f),
             Plan::SeqScan { oid, with_tid, .. } => {
                 let st = self.st;
                 let snap = self.snap.clone();
@@ -816,6 +825,119 @@ impl<'a> Executor<'a> {
         Ok(out)
     }
 
+    /// Rows of an index range scan, in tid order. Falls back to a full scan
+    /// when a bound is not an integer or the range is not selective; the
+    /// predicates above are rechecked either way.
+    fn index_range_rows(
+        &mut self,
+        oid: Oid,
+        index_no: usize,
+        range: &IndexRange,
+        with_tid: bool,
+        env: Option<&Env>,
+        f: &mut dyn FnMut(&mut Executor<'a>, &[Value]) -> Result<bool>,
+    ) -> Result<bool> {
+        let kenv = Env { row: EMPTY, parent: env };
+        let int = |v: &Value| match v {
+            Value::Int(i) => Some(Some(*i)),
+            Value::Null => Some(None),
+            _ => None,
+        };
+        let mut tids = None;
+        let mut ints_ok = true;
+        match range {
+            IndexRange::List(list) => {
+                let mut vals = Vec::with_capacity(list.len());
+                for e in list {
+                    match int(&self.eval(e, &kenv)?) {
+                        Some(Some(i)) => vals.push(i),
+                        Some(None) => {}
+                        None => ints_ok = false,
+                    }
+                }
+                if ints_ok {
+                    tids = self.st.index_range_tids(oid, index_no, Some(&vals), None, None)?;
+                }
+            }
+            IndexRange::Bounds { lo, hi } => {
+                let mut b = [None, None];
+                let mut null = false;
+                for (i, e) in [lo, hi].into_iter().enumerate() {
+                    if let Some(e) = e {
+                        match int(&self.eval(e, &kenv)?) {
+                            Some(Some(v)) => b[i] = Some(v),
+                            Some(None) => null = true,
+                            None => ints_ok = false,
+                        }
+                    }
+                }
+                if null && ints_ok {
+                    // a comparison with NULL is never true
+                    tids = Some(Vec::new());
+                } else if ints_ok {
+                    tids = self.st.index_range_tids(oid, index_no, None, b[0], b[1])?;
+                }
+            }
+        }
+        let st = self.st;
+        let snap = self.snap.clone();
+        let mut buf = Vec::new();
+        let mut emit = |ex: &mut Executor<'a>, tid: crate::storage::heap::Tid, v: &[Value]| -> Result<bool> {
+            if with_tid {
+                buf.clear();
+                buf.extend_from_slice(v);
+                buf.push(Value::Int(tid as i64));
+                f(ex, &buf)
+            } else {
+                f(ex, v)
+            }
+        };
+        match tids {
+            Some(tids) => {
+                for (tid, v) in st.fetch_visible(oid, &tids, &snap)? {
+                    if !emit(self, tid, v)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            None => {
+                for (tid, v) in st.scan(oid, &snap)? {
+                    if !emit(self, tid, v)? {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Hash set of an uncorrelated `IN (subquery)`'s values, built once.
+    fn in_set(&mut self, sub: &SubPlan, rows: &[Row]) -> Rc<InSet> {
+        if let Some(s) = sub.in_set.borrow().as_ref() {
+            return s.clone();
+        }
+        let mut set = HashSet::with_capacity(rows.len());
+        let mut has_null = false;
+        let mut class = None;
+        let mut mixed = false;
+        for r in rows {
+            let v = &r[0];
+            if v.is_null() {
+                has_null = true;
+                continue;
+            }
+            let c = hash_class(v);
+            if *class.get_or_insert(c) != c {
+                mixed = true;
+                break;
+            }
+            set.insert(v.key_part());
+        }
+        let s = Rc::new(InSet { set, has_null, class: if mixed { None } else { class } });
+        *sub.in_set.borrow_mut() = Some(s.clone());
+        s
+    }
+
     fn sub_rows(&mut self, sub: &SubPlan, env: &Env) -> Result<Rc<Vec<Row>>> {
         if !sub.correlated {
             if let Some(c) = sub.cache.borrow().as_ref() {
@@ -951,6 +1073,20 @@ impl<'a> Executor<'a> {
                 }
                 if v.is_null() {
                     return Ok(Value::Null);
+                }
+                if !sub.correlated && rows.len() > 8 {
+                    let set = self.in_set(sub, &rows);
+                    // Hash only when every value is of the same kind as `v`,
+                    // so that hash equality is exactly SQL equality.
+                    if set.class.is_some() && set.class == Some(hash_class(&v)) {
+                        return Ok(if set.set.contains(&v.key_part()) {
+                            Value::Bool(!*negated)
+                        } else if set.has_null {
+                            Value::Null
+                        } else {
+                            Value::Bool(*negated)
+                        });
+                    }
                 }
                 let mut saw_null = false;
                 for r in rows.iter() {
@@ -1867,6 +2003,18 @@ fn key_eq(a: &Value, b: &Value) -> bool {
 
 fn keys_eq<'v>(a: impl Iterator<Item = &'v Value>, b: impl Iterator<Item = &'v Value>) -> bool {
     a.zip(b).all(|(x, y)| key_eq(x, y))
+}
+
+/// Kinds of values whose `key_part` equality matches SQL `=` within the kind
+/// (integers and numerics compare exactly with each other).
+fn hash_class(v: &Value) -> u8 {
+    match v {
+        Value::Int(_) | Value::Numeric(_) => 0,
+        Value::Float(_) => 1,
+        Value::Text(_) => 2,
+        Value::Bool(_) => 3,
+        Value::Null => 4,
+    }
 }
 
 fn row_key<'a>(vals: impl Iterator<Item = &'a Value>) -> HKey {

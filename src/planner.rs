@@ -910,7 +910,7 @@ impl<'a> Planner<'a> {
         let r = self.plan_query(q);
         let (_, correlated) = self.sub_frames.pop().unwrap();
         let pq = r?;
-        Ok((SubPlan { plan: pq.plan, correlated, cache: RefCell::new(None), hashed: None }, pq.cols))
+        Ok((SubPlan { plan: pq.plan, correlated, cache: RefCell::new(None), hashed: None, in_set: RefCell::new(None) }, pq.cols))
     }
 
     // ------------------------------------------------------------ queries
@@ -1503,7 +1503,17 @@ impl<'a> Planner<'a> {
                         for pi in used.into_iter().rev() {
                             preds.remove(pi);
                         }
-                        chosen = Some(Plan::IndexScan { oid, name: name.clone(), index_no: ii, index_name: idx.name.clone(), key, with_tid });
+                        chosen = Some(Plan::IndexScan { oid, name: name.clone(), index_no: ii, index_name: idx.name.clone(), key, range: None, with_tid });
+                    } else {
+                        chosen = index_range(&def, &preds, |ii, lo, hi| self.st.index_range_selective(oid, ii, lo, hi)).map(|(ii, range)| Plan::IndexScan {
+                            oid,
+                            name: name.clone(),
+                            index_no: ii,
+                            index_name: def.indexes[ii].name.clone(),
+                            key: Vec::new(),
+                            range: Some(range),
+                            with_tid,
+                        });
                     }
                 }
                 chosen.unwrap_or(Plan::SeqScan { oid, name, with_tid })
@@ -1863,6 +1873,90 @@ fn check_castable(from: DataType, to: DataType) -> Result<()> {
 }
 
 /// If the predicate is `col = expr-without-level0-columns`, return them.
+/// Pick an index range scan for `col IN (consts)` or `col <op> const`
+/// predicates on a single-column integer index. The predicates stay as a
+/// recheck filter, so the search only needs to cover the matching rows.
+/// An IN list wins over bounds (it is usually far more selective).
+/// Only constant bounds are used, so that `selective` can judge the range
+/// against the index's key span (otherwise the parallel seq scan is kept).
+fn index_range(
+    def: &crate::storage::catalog::TableDef,
+    preds: &[BExpr],
+    selective: impl Fn(usize, Option<i64>, Option<i64>) -> bool,
+) -> Option<(usize, IndexRange)> {
+    // an integer constant, or NULL (Some(None))
+    fn const_int(e: &BExpr) -> Option<Option<i64>> {
+        match e {
+            BExpr::Const(Value::Int(i)) => Some(Some(*i)),
+            BExpr::Const(Value::Null) => Some(None),
+            BExpr::Cast { expr, ty: DataType::Int2 | DataType::Int4 | DataType::Int8 } => match &**expr {
+                BExpr::Const(Value::Int(i)) => Some(Some(*i)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    let free = |e: &BExpr| const_int(e).is_some();
+    let int_col = |c: usize| matches!(def.columns.get(c).map(|c| c.ty), Some(DataType::Int2 | DataType::Int4 | DataType::Int8));
+    let index_on = |c: usize| def.indexes.iter().position(|i| i.columns.len() == 1 && i.columns[0] == c);
+    let col_of = |e: &BExpr| match e {
+        BExpr::Col { depth: 0, idx } if int_col(*idx) => index_on(*idx).map(|ii| (*idx, ii)),
+        _ => None,
+    };
+    for p in preds {
+        if let BExpr::InList { expr, list, negated: false } = p {
+            if let Some((_, ii)) = col_of(expr) {
+                if list.iter().all(free) {
+                    return Some((ii, IndexRange::List(list.iter().map(clone_simple).collect())));
+                }
+            }
+        }
+    }
+    // per indexed column: (index, lower bound, upper bound)
+    let mut cols: Vec<(usize, usize, Option<&BExpr>, Option<&BExpr>)> = Vec::new();
+    for p in preds {
+        let BExpr::Binary { op, left, right, .. } = p else { continue };
+        let (col, other, op) = match (col_of(left), col_of(right)) {
+            (Some(c), _) if free(right) => (c, &**right, *op),
+            (_, Some(c)) if free(left) => (
+                c,
+                &**left,
+                match op {
+                    BinaryOp::Lt => BinaryOp::Gt,
+                    BinaryOp::LtEq => BinaryOp::GtEq,
+                    BinaryOp::Gt => BinaryOp::Lt,
+                    BinaryOp::GtEq => BinaryOp::LtEq,
+                    o => *o,
+                },
+            ),
+            _ => continue,
+        };
+        let is_lo = match op {
+            BinaryOp::Gt | BinaryOp::GtEq => true,
+            BinaryOp::Lt | BinaryOp::LtEq => false,
+            _ => continue,
+        };
+        let pos = match cols.iter().position(|c| c.0 == col.0) {
+            Some(p) => p,
+            None => {
+                cols.push((col.0, col.1, None, None));
+                cols.len() - 1
+            }
+        };
+        let slot = if is_lo { &mut cols[pos].2 } else { &mut cols[pos].3 };
+        slot.get_or_insert(other);
+    }
+    // the narrowest range that is selective enough (NULL bounds match nothing)
+    let bound = |e: Option<&BExpr>| e.and_then(|e| const_int(e).flatten());
+    let best = cols.iter().filter(|c| selective(c.1, bound(c.2), bound(c.3))).min_by_key(|c| {
+        match (bound(c.2), bound(c.3)) {
+            (Some(l), Some(h)) => (h as i128 - l as i128).max(0),
+            _ => i128::MAX,
+        }
+    });
+    best.map(|&(_, ii, lo, hi)| (ii, IndexRange::Bounds { lo: lo.map(clone_simple), hi: hi.map(clone_simple) }))
+}
+
 fn eq_const(p: &BExpr) -> Option<(usize, &BExpr)> {
     if let BExpr::Binary { op: BinaryOp::Eq, left, right, .. } = p {
         let col_of = |e: &BExpr| match e {

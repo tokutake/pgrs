@@ -494,6 +494,65 @@ impl Storage {
         Ok(out)
     }
 
+    /// Whether searching a single integer index for `lo..=hi` beats a
+    /// sequential scan: the range must cover at most a tenth of the index's
+    /// key span (a uniform-distribution estimate, as no statistics exist).
+    pub fn index_range_selective(&self, oid: Oid, index_no: usize, lo: Option<i64>, hi: Option<i64>) -> bool {
+        let Ok(rel) = self.rel(oid) else { return false };
+        let Some(idx) = rel.heap.indexes.get(index_no) else { return false };
+        if idx.map.len() <= 1000 {
+            return true;
+        }
+        let (Some((Key(a), _)), Some((Key(b), _))) = (idx.map.first_key_value(), idx.map.last_key_value()) else {
+            return true;
+        };
+        let ([Value::Int(min)], [Value::Int(max)]) = (a.as_slice(), b.as_slice()) else { return false };
+        let (min, max) = (*min as i128, *max as i128);
+        let l = lo.map_or(min, |v| (v as i128).max(min));
+        let h = hi.map_or(max, |v| (v as i128).min(max));
+        (h - l) * 10 <= max - min
+    }
+
+    /// Tids (in tid order, without duplicates) of the tuples whose single
+    /// integer index key is in `list`, or within `lo..=hi`.
+    pub fn index_range_tids(&self, oid: Oid, index_no: usize, list: Option<&[i64]>, lo: Option<i64>, hi: Option<i64>) -> Result<Option<Vec<Tid>>> {
+        use std::ops::Bound;
+        let rel = self.rel(oid)?;
+        let idx = &rel.heap.indexes[index_no];
+        let mut tids: Vec<Tid> = Vec::new();
+        match list {
+            Some(list) => {
+                for &v in list {
+                    tids.extend_from_slice(idx.lookup(&Key(vec![Value::Int(v)])));
+                }
+            }
+            None => {
+                let b = |v: Option<i64>| v.map_or(Bound::Unbounded, |v| Bound::Included(Key(vec![Value::Int(v)])));
+                if let (Some(l), Some(h)) = (lo, hi) {
+                    if l > h {
+                        return Ok(Some(Vec::new()));
+                    }
+                }
+                for (_, t) in idx.map.range((b(lo), b(hi))) {
+                    tids.extend_from_slice(t.as_slice());
+                }
+            }
+        }
+        tids.sort_unstable();
+        tids.dedup();
+        Ok(Some(tids))
+    }
+
+    /// Visible tuples with the given tids (skipping any that are gone).
+    pub fn fetch_visible<'a>(&'a self, oid: Oid, tids: &'a [Tid], snap: &'a Snapshot) -> Result<impl Iterator<Item = (Tid, &'a [Value])> + 'a> {
+        let rel = self.rel(oid)?;
+        let clog = &self.clog;
+        Ok(tids.iter().filter_map(move |tid| {
+            let t = rel.heap.tuples.get(tid)?;
+            snap.visible(t, clog).then_some((*tid, t.values.as_slice()))
+        }))
+    }
+
     fn check_unique(&self, tx: &Transaction, oid: Oid, values: &[Value], skip: Option<Tid>) -> Result<()> {
         let rel = self.rel(oid)?;
         for (i, idx) in rel.def.indexes.iter().enumerate() {

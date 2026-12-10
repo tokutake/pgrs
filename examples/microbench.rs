@@ -8,7 +8,15 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let n: usize = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(100_000);
     let filter = args.get(2).cloned().unwrap_or_default();
-    let mut s = Session::new(Engine::in_memory());
+    // PGRS_BENCH_DIR=<dir> runs against a disk-backed engine (WAL + fsync).
+    let engine = match std::env::var("PGRS_BENCH_DIR") {
+        Ok(d) => {
+            let _ = std::fs::remove_dir_all(&d);
+            Engine::open(std::path::Path::new(&d)).expect("open data dir")
+        }
+        Err(_) => Engine::in_memory(),
+    };
+    let mut s = Session::new(engine);
     let ok = |s: &mut Session, sql: &str| {
         for r in s.execute(sql) {
             r.unwrap_or_else(|e| panic!("{sql}: {e}"));
@@ -26,6 +34,7 @@ fn main() {
         x % m
     };
     let mut i = 0;
+    let load = Instant::now();
     while i < n {
         let end = (i + 1000).min(n);
         let rows: Vec<String> = (i..end)
@@ -37,6 +46,7 @@ fn main() {
         ok(&mut s, &format!("insert into bench_t values {}", rows.join(",")));
         i = end;
     }
+    println!("{:12} {:8.2} ms", "load", load.elapsed().as_secs_f64() * 1000.0);
     for (name, sql) in [
         ("scan_count", "select count(*) from bench_t where val % 7 = 3"),
         ("scan_rows", "select id, val from bench_t where cat = 42"),
@@ -50,6 +60,9 @@ fn main() {
         ("distinct", "select count(*) from (select distinct val % 50000 from bench_t) s"),
         ("exists", "select count(*) from bench_dim d where exists (select 1 from bench_t t where t.cat = d.id and t.val > 999000)"),
         ("update", "update bench_t set amount = amount + 1 where id % 10 = 0"),
+        ("in_sub_big", "select count(*) from bench_t a where a.val in (select b.id from bench_t b where b.id < 20000)"),
+        ("in_list", "select count(*) from bench_t where id in (1,2,3,4,5,6,7,8,9,10)"),
+        ("pk_range", "select count(*) from bench_t where id between 1000 and 1100"),
     ] {
         if !filter.is_empty() && !name.contains(&filter) {
             continue;
@@ -65,6 +78,6 @@ fn main() {
             tot += e;
             best = best.min(e);
         }
-        println!("{name:12} {best:8.2} ms  mean {:8.2}", tot / reps as f64);
+        println!("{name:12} {best:9.3} ms  mean {:9.3}", tot / reps as f64);
     }
 }
