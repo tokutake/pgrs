@@ -271,6 +271,11 @@ impl<'a> Lexer<'a> {
                 self.pos = save;
             }
         }
+        let raw = &self.src[start..self.pos];
+        if !is_float && raw.len() <= 18 && raw.iter().all(|d| d.is_ascii_digit()) {
+            // plain digits that fit in an i64: no string to build
+            return Ok(Token::Integer(raw.iter().fold(0i64, |n, d| n * 10 + (d - b'0') as i64)));
+        }
         let text = self.text(start).replace('_', "");
         if !is_float {
             if let Ok(i) = text.parse::<i64>() {
