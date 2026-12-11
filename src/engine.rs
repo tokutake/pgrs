@@ -926,14 +926,17 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
     drop(ex);
     let mut count = 0;
     let mut inserted = Vec::new();
+    let keep = !ret_exprs.is_empty();
     for full in fulls {
-        match st.insert(tx, def.oid, full.clone()) {
+        // the row is only needed afterwards for RETURNING
+        let copy = if keep { Some(full.clone()) } else { None };
+        match st.insert(tx, def.oid, full) {
             Ok(_) => {}
             Err(e) if e.code == "23505" && ins.on_conflict_do_nothing => continue,
             Err(e) => return Err(e),
         }
         count += 1;
-        if !ret_exprs.is_empty() {
+        if let Some(full) = copy {
             inserted.push(full);
         }
     }

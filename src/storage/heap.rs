@@ -95,7 +95,7 @@ impl TidList {
             }
         }
     }
-    fn map_tids(&mut self, f: impl Fn(Tid) -> Tid) {
+    fn map_tids(&mut self, f: &impl Fn(Tid) -> Tid) {
         match self {
             TidList::One(t) => *t = f(*t),
             TidList::Many(v) => v.iter_mut().for_each(|t| *t = f(*t)),
@@ -103,17 +103,54 @@ impl TidList {
     }
 }
 
+/// In-memory B-tree index. Keys of a single-column index that are plain
+/// integers (the common case: integer primary keys and foreign keys) live
+/// in a map keyed by `i64`, which needs no allocation per key and compares
+/// with one machine instruction; every other key (NULL, other types,
+/// multi-column keys) lives in the general map. In a single-column index
+/// the integers sort before the other keys, matching `Key`'s order for an
+/// integer column (NULLs last).
 #[derive(Debug, Default, Clone)]
 pub struct BTreeIndex {
     pub columns: Vec<usize>,
-    pub map: BTreeMap<Key, TidList>,
+    ints: BTreeMap<i64, TidList>,
+    map: BTreeMap<Key, TidList>,
 }
 
 impl BTreeIndex {
+    pub fn new(columns: Vec<usize>) -> Self {
+        BTreeIndex { columns, ints: BTreeMap::new(), map: BTreeMap::new() }
+    }
     pub fn key_of(&self, values: &[Value]) -> Key {
         Key(self.columns.iter().map(|&c| values[c].clone()).collect())
     }
+    #[inline]
+    fn int_key_of(&self, values: &[Value]) -> Option<i64> {
+        match self.columns.as_slice() {
+            [c] => match values[*c] {
+                Value::Int(i) => Some(i),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    #[inline]
+    fn int_key(key: &Key) -> Option<i64> {
+        match key.0.as_slice() {
+            [Value::Int(i)] => Some(*i),
+            _ => None,
+        }
+    }
     pub fn insert(&mut self, values: &[Value], tid: Tid) {
+        if let Some(k) = self.int_key_of(values) {
+            match self.ints.entry(k) {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    e.insert(TidList::One(tid));
+                }
+                std::collections::btree_map::Entry::Occupied(mut e) => e.get_mut().push(tid),
+            }
+            return;
+        }
         match self.map.entry(self.key_of(values)) {
             std::collections::btree_map::Entry::Vacant(e) => {
                 e.insert(TidList::One(tid));
@@ -122,6 +159,14 @@ impl BTreeIndex {
         }
     }
     pub fn remove(&mut self, values: &[Value], tid: Tid) {
+        if let Some(k) = self.int_key_of(values) {
+            if let Some(v) = self.ints.get_mut(&k) {
+                if v.remove(tid) {
+                    self.ints.remove(&k);
+                }
+            }
+            return;
+        }
         let k = self.key_of(values);
         if let Some(v) = self.map.get_mut(&k) {
             if v.remove(tid) {
@@ -130,7 +175,71 @@ impl BTreeIndex {
         }
     }
     pub fn lookup(&self, key: &Key) -> &[Tid] {
+        if self.columns.len() == 1 {
+            if let Some(k) = Self::int_key(key) {
+                return self.lookup_int(k);
+            }
+        }
         self.map.get(key).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    /// Tids under the integer key `k` of a single-column index.
+    pub fn lookup_int(&self, k: i64) -> &[Tid] {
+        self.ints.get(&k).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+    /// Number of distinct keys.
+    pub fn len(&self) -> usize {
+        self.ints.len() + self.map.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Whether the index holds only integer keys and at least one.
+    pub fn int_bounds(&self) -> Option<(i64, i64)> {
+        if !self.map.is_empty() {
+            return None;
+        }
+        Some((*self.ints.first_key_value()?.0, *self.ints.last_key_value()?.0))
+    }
+    /// Whether a single-column index holds a NULL key.
+    pub fn has_null(&self) -> bool {
+        self.map.contains_key(&Key(vec![Value::Null]))
+    }
+    /// Tid lists of the integer keys within `lo..=hi`, in key order.
+    pub fn int_range(&self, lo: Option<i64>, hi: Option<i64>) -> std::collections::btree_map::Range<'_, i64, TidList> {
+        use std::ops::Bound;
+        let b = |v: Option<i64>| v.map_or(Bound::Unbounded, Bound::Included);
+        self.ints.range((b(lo), b(hi)))
+    }
+    /// Tid lists of the non-integer keys (NULLs, for an integer column), in key order.
+    pub fn other_keys(&self) -> impl DoubleEndedIterator<Item = &TidList> {
+        self.map.values()
+    }
+    fn lists_mut(&mut self) -> impl Iterator<Item = &mut TidList> {
+        self.ints.values_mut().chain(self.map.values_mut())
+    }
+    /// Keep only the tids for which `keep` holds, dropping emptied keys.
+    pub fn retain_tids(&mut self, keep: impl Fn(Tid) -> bool) {
+        let f = |v: &mut TidList| match v {
+            TidList::One(t) => keep(*t),
+            TidList::Many(ts) => {
+                ts.retain(|t| keep(*t));
+                match ts.len() {
+                    0 => false,
+                    1 => {
+                        *v = TidList::One(ts[0]);
+                        true
+                    }
+                    _ => true,
+                }
+            }
+        };
+        self.ints.retain(|_, v| f(v));
+        self.map.retain(|_, v| f(v));
+    }
+    pub fn map_tids(&mut self, f: impl Fn(Tid) -> Tid) {
+        for v in self.lists_mut() {
+            v.map_tids(&f);
+        }
     }
 }
 
@@ -263,20 +372,7 @@ impl Heap {
         }
         let gone = |t: Tid| is_dead.get(t as usize).copied().unwrap_or(false);
         for idx in &mut self.indexes {
-            idx.map.retain(|_, v| match v {
-                TidList::One(t) => !gone(*t),
-                TidList::Many(ts) => {
-                    ts.retain(|t| !gone(*t));
-                    match ts.len() {
-                        0 => false,
-                        1 => {
-                            *v = TidList::One(ts[0]);
-                            true
-                        }
-                        _ => true,
-                    }
-                }
-            });
+            idx.retain_tids(|t| !gone(t));
         }
     }
 
@@ -307,9 +403,7 @@ impl Heap {
         self.tuples = TupleMap { len: slots.len(), slots, start: 0 };
         self.next_tid = self.tuples.len() as Tid;
         for idx in &mut self.indexes {
-            for v in idx.map.values_mut() {
-                v.map_tids(|t| remap[t as usize]);
-            }
+            idx.map_tids(|t| remap[t as usize]);
         }
     }
 
@@ -320,10 +414,7 @@ impl Heap {
     }
 
     pub fn rebuild_index(&mut self, i: usize) {
-        let mut idx = BTreeIndex {
-            columns: self.indexes[i].columns.clone(),
-            map: BTreeMap::new(),
-        };
+        let mut idx = BTreeIndex::new(self.indexes[i].columns.clone());
         for (tid, t) in self.tuples.iter() {
             idx.insert(&t.values, tid);
         }
@@ -331,10 +422,7 @@ impl Heap {
     }
 
     pub fn add_index(&mut self, columns: Vec<usize>) {
-        self.indexes.push(BTreeIndex {
-            columns,
-            map: BTreeMap::new(),
-        });
+        self.indexes.push(BTreeIndex::new(columns));
         let n = self.indexes.len() - 1;
         self.rebuild_index(n);
     }

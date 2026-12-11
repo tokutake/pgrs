@@ -714,14 +714,11 @@ impl Storage {
     pub fn index_range_selective(&self, oid: Oid, index_no: usize, lo: Option<i64>, hi: Option<i64>) -> bool {
         let Ok(rel) = self.rel(oid) else { return false };
         let Some(idx) = rel.heap.indexes.get(index_no) else { return false };
-        if idx.map.len() <= 1000 {
+        if idx.len() <= 1000 {
             return true;
         }
-        let (Some((Key(a), _)), Some((Key(b), _))) = (idx.map.first_key_value(), idx.map.last_key_value()) else {
-            return true;
-        };
-        let ([Value::Int(min)], [Value::Int(max)]) = (a.as_slice(), b.as_slice()) else { return false };
-        let (min, max) = (*min as i128, *max as i128);
+        let Some((min, max)) = idx.int_bounds() else { return false };
+        let (min, max) = (min as i128, max as i128);
         let l = lo.map_or(min, |v| (v as i128).max(min));
         let h = hi.map_or(max, |v| (v as i128).min(max));
         (h - l) * 10 <= max - min
@@ -730,25 +727,30 @@ impl Storage {
     /// Tids (in tid order, without duplicates) of the tuples whose single
     /// integer index key is in `list`, or within `lo..=hi`.
     pub fn index_range_tids(&self, oid: Oid, index_no: usize, list: Option<&[i64]>, lo: Option<i64>, hi: Option<i64>) -> Result<Option<Vec<Tid>>> {
-        use std::ops::Bound;
         let rel = self.rel(oid)?;
         let idx = &rel.heap.indexes[index_no];
         let mut tids: Vec<Tid> = Vec::new();
         match list {
             Some(list) => {
                 for &v in list {
-                    tids.extend_from_slice(idx.lookup(&Key(vec![Value::Int(v)])));
+                    tids.extend_from_slice(idx.lookup_int(v));
                 }
             }
             None => {
-                let b = |v: Option<i64>| v.map_or(Bound::Unbounded, |v| Bound::Included(Key(vec![Value::Int(v)])));
                 if let (Some(l), Some(h)) = (lo, hi) {
                     if l > h {
                         return Ok(Some(Vec::new()));
                     }
                 }
-                for (_, t) in idx.map.range((b(lo), b(hi))) {
+                for (_, t) in idx.int_range(lo, hi) {
                     tids.extend_from_slice(t.as_slice());
+                }
+                if hi.is_none() {
+                    // an unbounded top used to take in the NULL keys as well
+                    // (the conditions are rechecked, so they never matched)
+                    for t in idx.other_keys() {
+                        tids.extend_from_slice(t.as_slice());
+                    }
                 }
             }
         }
@@ -765,7 +767,7 @@ impl Storage {
             return None;
         }
         let ii = rel.heap.indexes.iter().position(|i| i.columns.len() == 1 && i.columns[0] == col)?;
-        let has_null = rel.heap.indexes[ii].map.contains_key(&Key(vec![Value::Null]));
+        let has_null = rel.heap.indexes[ii].has_null();
         Some((ii, has_null, rel.heap.tuples.len()))
     }
 
@@ -783,7 +785,6 @@ impl Storage {
         desc: bool,
         snap: &'s Snapshot,
     ) -> Result<Box<dyn Iterator<Item = (Tid, &'s [Value])> + 's>> {
-        use std::ops::Bound;
         let rel = self.rel(oid)?;
         let idx = &rel.heap.indexes[index_no];
         if let (Some(l), Some(h)) = (lo, hi) {
@@ -791,17 +792,15 @@ impl Storage {
                 return Ok(Box::new(std::iter::empty()));
             }
         }
-        let b = |v: Option<i64>| v.map_or(Bound::Unbounded, |v| Bound::Included(Key(vec![Value::Int(v)])));
-        // with a lower bound only, stop before the NULL keys
-        let hi_b = match (lo, hi) {
-            (Some(_), None) => Bound::Excluded(Key(vec![Value::Null])),
-            _ => b(hi),
-        };
-        let range = idx.map.range((b(lo), hi_b));
-        let keys: Box<dyn Iterator<Item = (&Key, &heap::TidList)>> = if desc { Box::new(range.rev()) } else { Box::new(range) };
+        let ints = idx.int_range(lo, hi).map(|(_, t)| t);
+        // the NULL keys (after the integers) only without bounds
+        let with_nulls = lo.is_none() && hi.is_none();
+        let nulls = idx.other_keys().filter(move |_| with_nulls);
+        let keys: Box<dyn Iterator<Item = &heap::TidList>> =
+            if desc { Box::new(nulls.rev().chain(ints.rev())) } else { Box::new(ints.chain(nulls)) };
         let clog = &self.clog;
         let tuples = &rel.heap.tuples;
-        Ok(Box::new(keys.flat_map(move |(_, t)| {
+        Ok(Box::new(keys.flat_map(move |t| {
             let s = t.as_slice();
             let sorted = s.is_sorted();
             let owned: Vec<Tid> = if sorted {
@@ -1263,7 +1262,7 @@ impl Storage {
             let data = data.ok_or_else(|| PgError::new("XX001", format!("could not read heap \"{key}\": not found")))?;
             let mut heap = Heap::default();
             for idx in &def.indexes {
-                heap.indexes.push(heap::BTreeIndex { columns: idx.columns.clone(), map: BTreeMap::new() });
+                heap.indexes.push(heap::BTreeIndex::new(idx.columns.clone()));
             }
             for (tid, values) in Heap::decode_pages(&data, key)? {
                 heap.insert_tuple(tid, frozen(values));
