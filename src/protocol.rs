@@ -17,6 +17,79 @@ const SSL_REQUEST: i32 = 80877103;
 const GSSENC_REQUEST: i32 = 80877104;
 const CANCEL_REQUEST: i32 = 80877102;
 
+/// TLS settings for SSLRequest (needs the `tls` build feature).
+#[derive(Clone)]
+pub struct TlsAcceptor {
+    #[cfg(feature = "tls")]
+    config: Arc<rustls::ServerConfig>,
+}
+
+impl std::fmt::Debug for TlsAcceptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TlsAcceptor")
+    }
+}
+
+impl TlsAcceptor {
+    /// Load a PEM certificate chain and private key.
+    #[cfg(feature = "tls")]
+    pub fn from_pem_files(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
+        let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(cert).map_err(|e| format!("{cert}: {e}"))?))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{cert}: {e}"))?;
+        let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(key).map_err(|e| format!("{key}: {e}"))?))
+            .map_err(|e| format!("{key}: {e}"))?
+            .ok_or_else(|| format!("{key}: no private key found"))?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| e.to_string())?;
+        Ok(TlsAcceptor { config: Arc::new(config) })
+    }
+
+    #[cfg(not(feature = "tls"))]
+    pub fn from_pem_files(_cert: &str, _key: &str) -> Result<TlsAcceptor, String> {
+        Err("this build has no TLS support (build with --features tls)".into())
+    }
+}
+
+/// A client connection: plain TCP, or TLS after an accepted SSLRequest.
+enum Conn {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Arc<std::sync::Mutex<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>>),
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.lock().unwrap().read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.lock().unwrap().write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.lock().unwrap().flush(),
+        }
+    }
+}
+
 static NEXT_PID: AtomicU32 = AtomicU32::new(10000);
 
 /// Server settings.
@@ -29,11 +102,13 @@ pub struct ServeOptions {
     /// Require SCRAM-SHA-256 password authentication with this password
     /// (any user name). None: trust authentication.
     pub password: Option<String>,
+    /// Accept SSLRequest and encrypt the connection.
+    pub tls: Option<TlsAcceptor>,
 }
 
 impl Default for ServeOptions {
     fn default() -> Self {
-        ServeOptions { max_connections: 1000, password: None }
+        ServeOptions { max_connections: 1000, password: None, tls: None }
     }
 }
 
@@ -72,6 +147,7 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
         let over_limit = open.fetch_add(1, Ordering::SeqCst) >= opts.max_connections;
         let engine = engine.clone();
         let password = opts.password.clone();
+        let tls = opts.tls.clone();
         std::thread::spawn(move || {
             let _slot = slot;
             let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -83,6 +159,7 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
             let r = Connection::new(engine, stream).and_then(|mut c| {
                 c.over_limit = over_limit;
                 c.password = password;
+                c.tls = tls;
                 c.run()
             });
             if let Err(e) = r {
@@ -211,8 +288,10 @@ struct Portal {
 }
 
 struct Connection {
-    reader: BufReader<TcpStream>,
-    writer: BufWriter<TcpStream>,
+    reader: BufReader<Conn>,
+    writer: BufWriter<Conn>,
+    tls: Option<TlsAcceptor>,
+    raw: TcpStream,
     session: Session,
     prepared: HashMap<String, Prepared>,
     portals: HashMap<String, Portal>,
@@ -227,11 +306,14 @@ struct Connection {
 impl Connection {
     fn new(engine: Arc<Engine>, stream: TcpStream) -> std::io::Result<Self> {
         stream.set_nodelay(true)?;
-        let reader = BufReader::new(stream.try_clone()?);
-        let writer = BufWriter::with_capacity(DATA_ROW_CHUNK, stream);
+        let reader = BufReader::new(Conn::Plain(stream.try_clone()?));
+        let raw = stream.try_clone()?;
+        let writer = BufWriter::with_capacity(DATA_ROW_CHUNK, Conn::Plain(stream));
         Ok(Connection {
             reader,
             writer,
+            tls: None,
+            raw,
             session: Session::new(engine),
             prepared: HashMap::new(),
             portals: HashMap::new(),
@@ -252,6 +334,24 @@ impl Connection {
         let mut b = vec![0u8; n];
         self.reader.read_exact(&mut b)?;
         Ok(b)
+    }
+
+    /// Switch both directions to TLS (the client waits for our 'S' first,
+    /// so nothing is buffered yet).
+    #[cfg(feature = "tls")]
+    fn upgrade_tls(&mut self) -> std::io::Result<()> {
+        let acceptor = self.tls.clone().unwrap();
+        let conn = rustls::ServerConnection::new(acceptor.config.clone()).map_err(|e| proto_err(&e.to_string()))?;
+        let shared = Arc::new(std::sync::Mutex::new(rustls::StreamOwned::new(conn, self.raw.try_clone()?)));
+        self.reader = BufReader::new(Conn::Tls(shared.clone()));
+        self.writer = BufWriter::with_capacity(DATA_ROW_CHUNK, Conn::Tls(shared));
+        Ok(())
+    }
+
+    #[cfg(not(feature = "tls"))]
+    fn upgrade_tls(&mut self) -> std::io::Result<()> {
+        let _ = &self.raw;
+        Err(proto_err("TLS is not available in this build"))
     }
 
     /// Read one password-phase message ('p'); returns its body.
@@ -314,6 +414,11 @@ impl Connection {
             let mut r = Reader::new(&body);
             let code = r.i32()?;
             match code {
+                SSL_REQUEST if self.tls.is_some() => {
+                    self.writer.write_all(b"S")?;
+                    self.writer.flush()?;
+                    self.upgrade_tls()?;
+                }
                 SSL_REQUEST | GSSENC_REQUEST => {
                     self.writer.write_all(b"N")?;
                     self.writer.flush()?;

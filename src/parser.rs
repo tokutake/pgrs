@@ -1002,7 +1002,9 @@ impl Parser {
                         self.object_name()?;
                     }
                 }
-                let _ = self.eat_kw("nowait") || self.eat_kws(&["skip", "locked"]);
+                if self.at_kw("nowait") || self.at_kw("skip") {
+                    return Err(PgError::new("0A000", "NOWAIT / SKIP LOCKED is not supported"));
+                }
                 lock = true;
             } else if self.eat_kw("limit") {
                 if self.eat_kw("all") {
