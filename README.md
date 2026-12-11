@@ -24,7 +24,7 @@ psql -h 127.0.0.1 -p 5432 -U postgres         # 認証は trust 相当
 | `engine.rs` | セッション、トランザクションブロック、DDL/DML の実行 | `tcop/postgres.c`, `commands/` |
 | `storage/` | MVCC ヒープ、B-tree インデックス、WAL、チェックポイント、8KB スロット付きページ、レプリカの追従 | `access/heap`, `access/transam`, `storage/page`, `replication/` |
 | `storage/blob.rs`, `storage/s3.rs` | データの置き場所 (ローカルディレクトリ / S3 互換オブジェクトストレージ) | — |
-| `protocol.rs` | 簡易クエリと拡張クエリ (Parse/Bind/Describe/Execute/Sync) のプロトコル | `libpq/`, `tcop/` |
+| `protocol.rs` | 簡易クエリと拡張クエリ (Parse/Bind/Describe/Execute/Sync) のプロトコル。結果の行は 1 つのバッファに直接書き出す | `libpq/`, `tcop/` |
 
 ### トランザクションと永続化
 

@@ -383,6 +383,19 @@ impl Value {
         }
     }
 
+    /// Append the output representation for a column of type `ty` to `out`
+    /// (the same bytes as `to_text_typed`, without building a String for
+    /// the common kinds).
+    pub fn write_text_typed(&self, ty: DataType, out: &mut Vec<u8>) {
+        match self {
+            Value::Null => {}
+            Value::Bool(b) => out.push(if *b { b't' } else { b'f' }),
+            Value::Int(i) => write_i64(*i, out),
+            Value::Text(s) => out.extend_from_slice(s.as_bytes()),
+            _ => out.extend_from_slice(self.to_text_typed(ty).as_bytes()),
+        }
+    }
+
     /// Output representation for a value of a known column type.
     pub fn to_text_typed(&self, ty: DataType) -> String {
         match (self, ty) {
@@ -499,6 +512,25 @@ fn float_cmp(x: f64, y: f64) -> Ordering {
         (false, true) => Ordering::Less,
         _ => x.partial_cmp(&y).unwrap(),
     }
+}
+
+/// Append the decimal digits of `i` to `out` (same as `i.to_string()`).
+pub fn write_i64(i: i64, out: &mut Vec<u8>) {
+    let mut tmp = [0u8; 20];
+    let mut p = tmp.len();
+    let mut u = i.unsigned_abs();
+    loop {
+        p -= 1;
+        tmp[p] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if i < 0 {
+        out.push(b'-');
+    }
+    out.extend_from_slice(&tmp[p..]);
 }
 
 pub fn format_float(f: f64) -> String {
