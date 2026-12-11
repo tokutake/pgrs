@@ -50,6 +50,9 @@ pub struct Planner<'a> {
     /// Keep unknown-type output columns unresolved (set-operation leaves,
     /// INSERT ... SELECT); consumed by the next plan_select.
     pub keep_unknown: bool,
+    /// Every table this planner looked up: the statement locks them before
+    /// it runs (see `Storage::lock_tables`).
+    tables: std::cell::RefCell<Vec<crate::storage::catalog::Oid>>,
 }
 
 pub struct PlannedQuery {
@@ -103,13 +106,22 @@ impl<'a> Planner<'a> {
             _dummy: (),
             expr_kind: None,
             keep_unknown: false,
+            tables: Default::default(),
         }
     }
 
     pub fn table_def(&self, name: &str) -> Result<&'a TableDef> {
-        self.st
+        let def = self
+            .st
             .table(name)
-            .ok_or_else(|| PgError::new("42P01", format!("relation \"{name}\" does not exist")))
+            .ok_or_else(|| PgError::new("42P01", format!("relation \"{name}\" does not exist")))?;
+        self.tables.borrow_mut().push(def.oid);
+        Ok(def)
+    }
+
+    /// The tables looked up so far (with repeats).
+    pub fn used_tables(&self) -> Vec<crate::storage::catalog::Oid> {
+        self.tables.borrow().clone()
     }
 
     // ------------------------------------------------------------ scopes

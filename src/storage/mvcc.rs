@@ -3,6 +3,8 @@
 
 
 
+use std::sync::atomic::{AtomicPtr, AtomicU8, Ordering as AtomicOrdering};
+
 use super::heap::Tuple;
 
 pub type Xid = u64;
@@ -22,12 +24,54 @@ pub enum TxStatus {
 
 /// The commit log (pg_xact). Kept in memory only: after a restart every
 /// surviving tuple is frozen.
-#[derive(Debug, Default)]
+///
+/// Readers look statuses up without any lock (scans check visibility for
+/// every tuple while other sessions begin and commit transactions), so the
+/// log is a fixed directory of lazily allocated pages of atomic bytes.
+/// Xids that were never recorded (or were forgotten) read as aborted.
 pub struct Clog {
-    /// Status of xid `base + i`; xids below `base` (or not yet recorded) are
-    /// unknown, which reads as aborted.
-    base: Xid,
-    status: Vec<Option<TxStatus>>,
+    pages: Box<[AtomicPtr<ClogPage>]>,
+}
+
+const CLOG_PAGE_BITS: u32 = 16;
+const CLOG_PAGE: usize = 1 << CLOG_PAGE_BITS;
+/// 2^18 pages of 2^16 xids: room for about 17 billion transactions.
+const CLOG_DIR: usize = 1 << 18;
+
+type ClogPage = [AtomicU8; CLOG_PAGE];
+
+const ST_UNKNOWN: u8 = 0;
+const ST_IN_PROGRESS: u8 = 1;
+const ST_COMMITTED: u8 = 2;
+const ST_ABORTED: u8 = 3;
+
+impl Default for Clog {
+    fn default() -> Self {
+        Clog { pages: (0..CLOG_DIR).map(|_| AtomicPtr::new(std::ptr::null_mut())).collect() }
+    }
+}
+
+impl std::fmt::Debug for Clog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clog")
+    }
+}
+
+impl Drop for Clog {
+    fn drop(&mut self) {
+        for p in self.pages.iter_mut() {
+            let ptr = std::mem::replace(p.get_mut(), std::ptr::null_mut());
+            if !ptr.is_null() {
+                // SAFETY: the pointer came from Box::into_raw in `page_for`
+                drop(unsafe { Box::from_raw(ptr) });
+            }
+        }
+    }
+}
+
+fn new_page() -> Box<ClogPage> {
+    let v: Vec<AtomicU8> = (0..CLOG_PAGE).map(|_| AtomicU8::new(ST_UNKNOWN)).collect();
+    v.into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
 }
 
 impl Clog {
@@ -36,37 +80,73 @@ impl Clog {
         if xid == FROZEN_XID {
             return TxStatus::Committed;
         }
-        xid.checked_sub(self.base)
-            .and_then(|i| self.status.get(i as usize).copied().flatten())
-            .unwrap_or(TxStatus::Aborted)
+        let Some(slot) = self.pages.get((xid >> CLOG_PAGE_BITS) as usize) else {
+            return TxStatus::Aborted;
+        };
+        let ptr = slot.load(AtomicOrdering::Acquire);
+        if ptr.is_null() {
+            return TxStatus::Aborted;
+        }
+        // SAFETY: pages are only freed with exclusive access (&mut self)
+        let page = unsafe { &*ptr };
+        match page[(xid as usize) & (CLOG_PAGE - 1)].load(AtomicOrdering::Acquire) {
+            ST_IN_PROGRESS => TxStatus::InProgress,
+            ST_COMMITTED => TxStatus::Committed,
+            _ => TxStatus::Aborted,
+        }
     }
-    pub fn set(&mut self, xid: Xid, s: TxStatus) {
-        if self.status.is_empty() && self.base == 0 {
-            self.base = xid;
-        }
-        if xid < self.base {
-            // rebase so that the older xid fits
-            let shift = (self.base - xid) as usize;
-            let mut v = vec![None; shift];
-            v.append(&mut self.status);
-            self.status = v;
-            self.base = xid;
-        }
-        let i = (xid - self.base) as usize;
-        if i >= self.status.len() {
-            self.status.resize(i + 1, None);
-        }
-        self.status[i] = Some(s);
-    }
-    pub fn forget_all_finished(&mut self) {
-        for s in self.status.iter_mut() {
-            if *s != Some(TxStatus::InProgress) {
-                *s = None;
+
+    fn page_for(&self, xid: Xid) -> &ClogPage {
+        let slot = self.pages.get((xid >> CLOG_PAGE_BITS) as usize).expect("transaction id space exhausted");
+        let mut ptr = slot.load(AtomicOrdering::Acquire);
+        if ptr.is_null() {
+            let fresh = Box::into_raw(new_page());
+            match slot.compare_exchange(std::ptr::null_mut(), fresh, AtomicOrdering::AcqRel, AtomicOrdering::Acquire) {
+                Ok(_) => ptr = fresh,
+                Err(existing) => {
+                    // SAFETY: `fresh` was never shared
+                    drop(unsafe { Box::from_raw(fresh) });
+                    ptr = existing;
+                }
             }
         }
-        let first = self.status.iter().position(|s| s.is_some()).unwrap_or(self.status.len());
-        self.status.drain(..first);
-        self.base += first as Xid;
+        // SAFETY: see `get`
+        unsafe { &*ptr }
+    }
+
+    pub fn set(&self, xid: Xid, s: TxStatus) {
+        let v = match s {
+            TxStatus::InProgress => ST_IN_PROGRESS,
+            TxStatus::Committed => ST_COMMITTED,
+            TxStatus::Aborted => ST_ABORTED,
+        };
+        self.page_for(xid)[(xid as usize) & (CLOG_PAGE - 1)].store(v, AtomicOrdering::Release);
+    }
+
+    /// Forget every finished transaction (they then read as aborted); used
+    /// once no tuple refers to them any more.
+    pub fn forget_all_finished(&mut self) {
+        for p in self.pages.iter_mut() {
+            let ptr = *p.get_mut();
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: exclusive access
+            let page = unsafe { &mut *ptr };
+            let mut any = false;
+            for st in page.iter_mut() {
+                let v = st.get_mut();
+                if *v == ST_IN_PROGRESS {
+                    any = true;
+                } else {
+                    *v = ST_UNKNOWN;
+                }
+            }
+            if !any {
+                *p.get_mut() = std::ptr::null_mut();
+                drop(unsafe { Box::from_raw(ptr) });
+            }
+        }
     }
 }
 
@@ -153,7 +233,7 @@ mod tests {
 
     #[test]
     fn visibility_rules() {
-        let mut clog = Clog::default();
+        let clog = Clog::default();
         clog.set(3, TxStatus::Committed);
         clog.set(4, TxStatus::InProgress);
         clog.set(5, TxStatus::Aborted);
