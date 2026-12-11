@@ -58,6 +58,15 @@ impl Enc {
             DataType::Char(n) => (10, n.map(|n| n + 1).unwrap_or(0)),
             DataType::Unknown => (11, 0),
             DataType::Uuid => (12, 0),
+            DataType::Date => (13, 0),
+            DataType::Time => (14, 0),
+            DataType::Timestamp => (15, 0),
+            DataType::Timestamptz => (16, 0),
+            DataType::Interval => (17, 0),
+            DataType::Bytea => (18, 0),
+            DataType::Json => (19, 0),
+            DataType::Jsonb => (20, 0),
+            DataType::Array(e) => (21, e.code() + 1),
         };
         self.u8(tag);
         self.u32(len);
@@ -85,6 +94,26 @@ impl Enc {
             Value::Text(s) => {
                 self.u8(5);
                 self.str(s);
+            }
+            Value::Interval(iv) => {
+                self.u8(6);
+                self.u32(iv.months as u32);
+                self.u32(iv.days as u32);
+                self.i64(iv.micros);
+            }
+            Value::Bytes(b) => {
+                self.u8(7);
+                self.u32(b.len() as u32);
+                for x in b {
+                    self.u8(*x);
+                }
+            }
+            Value::Array(items) => {
+                self.u8(8);
+                self.u32(items.len() as u32);
+                for v in items {
+                    self.value(v);
+                }
             }
         }
     }
@@ -161,6 +190,15 @@ impl<'a> Dec<'a> {
             9 => DataType::Varchar(n),
             10 => DataType::Char(n),
             12 => DataType::Uuid,
+            13 => DataType::Date,
+            14 => DataType::Time,
+            15 => DataType::Timestamp,
+            16 => DataType::Timestamptz,
+            17 => DataType::Interval,
+            18 => DataType::Bytea,
+            19 => DataType::Json,
+            20 => DataType::Jsonb,
+            21 => DataType::Array(crate::types::ArrElem::from_code(n.ok_or_else(corrupt)?).ok_or_else(corrupt)?),
             11 => DataType::Unknown,
             _ => return Err(corrupt()),
         })
@@ -173,6 +211,28 @@ impl<'a> Dec<'a> {
             3 => Value::Float(self.f64()?),
             4 => Value::Numeric(crate::numeric::Numeric::parse(&self.str()?).map_err(|_| corrupt())?),
             5 => Value::Text(self.str()?),
+            6 => {
+                let months = self.u32()? as i32;
+                let days = self.u32()? as i32;
+                let micros = self.i64()?;
+                Value::Interval(crate::datetime::Interval { months, days, micros })
+            }
+            7 => {
+                let n = self.u32()? as usize;
+                let mut b = Vec::with_capacity(n);
+                for _ in 0..n {
+                    b.push(self.u8()?);
+                }
+                Value::Bytes(b)
+            }
+            8 => {
+                let n = self.u32()? as usize;
+                let mut v = Vec::with_capacity(n.min(1 << 20));
+                for _ in 0..n {
+                    v.push(self.value()?);
+                }
+                Value::Array(v)
+            }
             _ => return Err(corrupt()),
         })
     }

@@ -153,6 +153,7 @@ pub fn hash_value(v: &Value, ty: DataType) -> u32 {
         (Value::Text(s), DataType::Char(_)) => hash_bytes(s.trim_end_matches(' ').as_bytes()),
         (Value::Text(s), _) => hash_bytes(s.as_bytes()),
         (Value::Null, _) => 0,
+        (v, _) => hash_bytes(v.group_key().as_bytes()),
     }
 }
 

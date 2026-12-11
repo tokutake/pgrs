@@ -21,6 +21,7 @@ pub enum Token {
     Semicolon,
     Dot,
     DoubleColon,
+    Colon,
     Eof,
 }
 
@@ -209,6 +210,10 @@ impl<'a> Lexer<'a> {
             b':' if self.peek_at(1) == Some(b':') => {
                 self.pos += 2;
                 Ok(Token::DoubleColon)
+            }
+            b':' => {
+                self.pos += 1;
+                Ok(Token::Colon)
             }
             c if OP_CHARS.contains(&c) => {
                 while let Some(c) = self.peek() {

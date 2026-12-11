@@ -210,6 +210,16 @@ pub enum TableRef {
         query: Box<Query>,
         alias: String,
         column_aliases: Vec<String>,
+        lateral: bool,
+    },
+    /// A set-returning function in FROM, e.g. `generate_series(1, 3) AS g(x)`.
+    Function {
+        name: String,
+        args: Vec<Expr>,
+        alias: Option<String>,
+        column_aliases: Vec<String>,
+        lateral: bool,
+        loc: Loc,
     },
     Join {
         left: Box<TableRef>,
@@ -323,6 +333,36 @@ pub enum Expr {
         star: bool,
         loc: Loc,
     },
+    /// A window function call: `func(...) OVER (...)`.
+    Window {
+        func: Box<Expr>,
+        over: WindowSpec,
+        loc: Loc,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WindowSpec {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderByItem>,
+    pub frame: Option<WindowFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    /// ROWS (true) or RANGE/GROUPS (false)
+    pub rows: bool,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(i64),
+    CurrentRow,
+    Following(i64),
+    UnboundedFollowing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -378,7 +418,7 @@ impl Expr {
     pub fn start_loc(&self) -> Loc {
         match self {
             Expr::Literal(_, l) | Expr::ScalarSubquery(_, l) => *l,
-            Expr::Column { loc, .. } | Expr::Unary { loc, .. } | Expr::Function { loc, .. } | Expr::Exists { loc, .. } => *loc,
+            Expr::Column { loc, .. } | Expr::Unary { loc, .. } | Expr::Function { loc, .. } | Expr::Exists { loc, .. } | Expr::Window { loc, .. } => *loc,
             Expr::Binary { left, loc, .. } => left.start_loc().min(*loc),
             Expr::Cast { expr, loc, .. } => expr.start_loc().min(*loc),
             Expr::InSubquery { expr, loc, .. } => expr.start_loc().min(*loc),
@@ -431,6 +471,7 @@ impl Expr {
                 }
             }
             Expr::Exists { .. } => (Some("exists".into()), 2),
+            Expr::Window { func, .. } => func.figure_colname(),
             Expr::ScalarSubquery(q, _) => {
                 let mut body = &q.body;
                 loop {
@@ -469,6 +510,15 @@ pub fn cast_type_name(ty: DataType) -> &'static str {
         DataType::Varchar(_) => "varchar",
         DataType::Char(_) => "bpchar",
         DataType::Uuid => "uuid",
+        DataType::Date => "date",
+        DataType::Time => "time",
+        DataType::Timestamp => "timestamp",
+        DataType::Timestamptz => "timestamptz",
+        DataType::Interval => "interval",
+        DataType::Bytea => "bytea",
+        DataType::Json => "json",
+        DataType::Jsonb => "jsonb",
+        DataType::Array(_) => "anyarray",
         DataType::Unknown => "unknown",
     }
 }

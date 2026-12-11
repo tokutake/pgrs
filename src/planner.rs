@@ -30,9 +30,16 @@ struct AggState {
     in_agg_arg: bool,
 }
 
+struct WinState {
+    calls: Vec<WinCall>,
+    asts: Vec<Expr>,
+    types: Vec<DataType>,
+}
+
 struct Level {
     scope: Scope,
     agg: Option<AggState>,
+    win: Option<WinState>,
 }
 
 pub struct Planner<'a> {
@@ -77,6 +84,12 @@ fn contains_agg(e: &Expr) -> bool {
         Expr::InList { expr, list, .. } => contains_agg(expr) || list.iter().any(contains_agg),
         Expr::InSubquery { expr, .. } => contains_agg(expr),
         Expr::Exists { .. } | Expr::ScalarSubquery(..) => false,
+        Expr::Window { func, over, .. } => {
+            let Expr::Function { args, .. } = func.as_ref() else { return false };
+            args.iter().any(contains_agg)
+                || over.partition_by.iter().any(contains_agg)
+                || over.order_by.iter().any(|o| contains_agg(&o.expr))
+        }
         Expr::Like { expr, pattern, .. } => contains_agg(expr) || contains_agg(pattern),
         Expr::Case { operand, whens, else_expr } => {
             operand.as_deref().is_some_and(contains_agg)
@@ -115,7 +128,7 @@ impl<'a> Planner<'a> {
     // ------------------------------------------------------------ scopes
 
     pub fn push_scope(&mut self, scope: Scope) {
-        self.levels.push(Level { scope, agg: None });
+        self.levels.push(Level { scope, agg: None, win: None });
     }
 
     pub fn pop_scope(&mut self) {
@@ -300,6 +313,9 @@ impl<'a> Planner<'a> {
                     Value::Float(_) => DataType::Float8,
                     Value::Numeric(..) => NUMERIC,
                     Value::Text(_) => DataType::Unknown,
+                    Value::Interval(_) => DataType::Interval,
+                    Value::Bytes(_) => DataType::Bytea,
+                    Value::Array(_) => DataType::Unknown,
                 };
                 Ok((BExpr::Const(v.clone()), ty))
             }
@@ -475,7 +491,107 @@ impl<'a> Planner<'a> {
                 Ok((BExpr::AnyAll { op, all, expr: Box::new(b), sub: Box::new(sub) }, DataType::Bool))
             }
             Expr::Function { name, args, distinct, star, .. } => self.bind_function(e, name, args, *distinct, *star),
+            Expr::Window { func, over, .. } => self.bind_window(e, func, over),
         }
+    }
+
+    fn bind_window(&mut self, whole: &Expr, func: &Expr, over: &WindowSpec) -> Result<(BExpr, DataType)> {
+        let li = self.levels.len() - 1;
+        if self.levels[li].win.is_none() {
+            return Err(PgError::new("42P20", format!("window functions are not allowed in {}", self.expr_kind.unwrap_or("this context"))));
+        }
+        if let Some(k) = self.levels[li].win.as_ref().unwrap().asts.iter().position(|a| a == whole) {
+            let t = self.levels[li].win.as_ref().unwrap().types[k];
+            return Ok((BExpr::Col { depth: 0, idx: WIN_BASE + k }, t));
+        }
+        let Expr::Function { name, args, distinct, star, .. } = func else {
+            return Err(PgError::syntax("OVER requires a function call"));
+        };
+        let (name, filter) = match name.strip_prefix("__filter__") {
+            Some(n) => (n.to_string(), args.last()),
+            None => (name.clone(), None),
+        };
+        let args: &[Expr] = if filter.is_some() { &args[..args.len() - 1] } else { args };
+        let mut bargs = Vec::new();
+        for a in args {
+            bargs.push(self.bind_expr(a)?);
+        }
+        let mut partition = Vec::new();
+        for p in &over.partition_by {
+            let (b, t) = self.bind_expr(p)?;
+            partition.push(if t == DataType::Unknown { self.cast_unknown(b, DataType::Text)? } else { b });
+        }
+        let mut order = Vec::new();
+        for o in &over.order_by {
+            let (b, t) = self.bind_expr(&o.expr)?;
+            let b = if t == DataType::Unknown { self.cast_unknown(b, DataType::Text)? } else { b };
+            order.push(SortKey { expr: b, asc: o.asc, nulls_first: o.nulls_first.unwrap_or(!o.asc) });
+        }
+        let nargs = bargs.len();
+        let bad = || {
+            let names: Vec<String> = bargs.iter().map(|(_, t)| t.name()).collect();
+            PgError::new("42883", format!("function {name}({}) does not exist", names.join(", ")))
+                .with_hint("No function matches the given name and argument types. You might need to add explicit type casts.")
+        };
+        let int4 = DataType::Int4;
+        let (kind, ty): (WinKind, DataType) = match (name.as_str(), nargs) {
+            ("row_number", 0) => (WinKind::RowNumber, DataType::Int8),
+            ("rank", 0) => (WinKind::Rank, DataType::Int8),
+            ("dense_rank", 0) => (WinKind::DenseRank, DataType::Int8),
+            ("percent_rank", 0) => (WinKind::PercentRank, DataType::Float8),
+            ("cume_dist", 0) => (WinKind::CumeDist, DataType::Float8),
+            ("ntile", 1) => (WinKind::Ntile, int4),
+            ("lag" | "lead", 1..=3) => (if name == "lag" { WinKind::Lag } else { WinKind::Lead }, bargs[0].1),
+            ("first_value", 1) => (WinKind::FirstValue, bargs[0].1),
+            ("last_value", 1) => (WinKind::LastValue, bargs[0].1),
+            ("nth_value", 2) => (WinKind::NthValue, bargs[0].1),
+            _ => (WinKind::Agg, DataType::Unknown),
+        };
+        if kind != WinKind::Agg && (*distinct || *star || filter.is_some()) {
+            return Err(PgError::new("0A000", format!("DISTINCT/FILTER/* is not implemented for window function {name}")));
+        }
+        let mut call = WinCall { kind, args: Vec::new(), agg: None, ty, partition, order, frame: over.frame.clone() };
+        let mut out_ty = ty;
+        if kind == WinKind::Agg {
+            if !is_agg_name(&name) {
+                return Err(bad());
+            }
+            let fb = match filter {
+                Some(c) => {
+                    let (b, t) = self.bind_expr(c)?;
+                    Some(self.coerce(b, t, DataType::Bool, "FILTER")?)
+                }
+                None => None,
+            };
+            let (func, aty, bargs2) = self.resolve_agg(&name, *star, bargs)?;
+            out_ty = aty;
+            call.agg = Some(AggSpec { func, args: bargs2.into_iter().map(|(b, _)| b).collect(), distinct: *distinct, ty: aty, filter: fb });
+            call.ty = aty;
+        } else {
+            let mut bs = Vec::new();
+            for (i, (b, t)) in bargs.into_iter().enumerate() {
+                let want = match (kind, i) {
+                    (WinKind::Ntile, _) | (WinKind::Lag | WinKind::Lead, 1) | (WinKind::NthValue, 1) => Some(int4),
+                    (WinKind::Lag | WinKind::Lead, 2) => Some(ty),
+                    _ => None,
+                };
+                let b = match want {
+                    Some(w) if w != t => self.coerce(b, t, w, "window function")?,
+                    _ => b,
+                };
+                bs.push(b);
+            }
+            call.args = bs;
+            if out_ty == DataType::Unknown {
+                out_ty = DataType::Text;
+                call.ty = out_ty;
+            }
+        }
+        let w = self.levels[li].win.as_mut().unwrap();
+        w.calls.push(call);
+        w.asts.push(whole.clone());
+        w.types.push(out_ty);
+        Ok((BExpr::Col { depth: 0, idx: WIN_BASE + w.calls.len() - 1 }, out_ty))
     }
 
     /// Coerce an unknown-typed expression. String literals are converted
@@ -842,17 +958,30 @@ impl<'a> Planner<'a> {
             Ok::<_, PgError>((bargs, f))
         })();
         self.levels[li].agg.as_mut().unwrap().in_agg_arg = false;
-        let (mut bargs, filter_b) = r?;
+        let (bargs, filter_b) = r?;
+        let (func, ty, bargs) = self.resolve_agg(name, star, bargs)?;
+        let agg = self.levels[li].agg.as_mut().unwrap();
+        agg.aggs.push(AggSpec { func, args: bargs.into_iter().map(|(b, _)| b).collect(), distinct, ty, filter: filter_b });
+        agg.agg_types.push(ty);
+        agg.agg_ast.push(whole.clone());
+        let idx = agg.groups.len() + agg.aggs.len() - 1;
+        Ok((BExpr::Col { depth: 0, idx }, ty))
+    }
+
+    /// Pick the aggregate implementation and result type, coercing arguments.
+    fn resolve_agg(&mut self, name: &str, star: bool, bargs: Vec<(BExpr, DataType)>) -> Result<(AggFunc, DataType, Vec<(BExpr, DataType)>)> {
+        let nargs = bargs.len();
+        let mut bargs = bargs;
         let at = bargs.first().map(|(_, t)| *t);
         let bad = || {
-            let names: Vec<String> = bargs_types(args.len(), at);
+            let names: Vec<String> = bargs_types(nargs, at);
             PgError::new("42883", format!("function {name}({}) does not exist", names.join(", ")))
         };
         if matches!(name, "sum" | "avg") && !star && at == Some(DataType::Unknown) {
             return Err(PgError::new("42725", format!("function {name}(unknown) is not unique"))
                 .with_hint("Could not choose a best candidate function. You might need to add explicit type casts."));
         }
-        let (func, ty) = match (name, star, bargs.len()) {
+        let (func, ty) = match (name, star, nargs) {
             ("count", true, 0) => (AggFunc::CountStar, DataType::Int8),
             ("count", false, 1) => (AggFunc::Count, DataType::Int8),
             ("sum", false, 1) => {
@@ -897,12 +1026,7 @@ impl<'a> Planner<'a> {
             let (b, _) = bargs.remove(0);
             bargs.insert(0, (self.cast_unknown(b, NUMERIC)?, NUMERIC));
         }
-        let agg = self.levels[li].agg.as_mut().unwrap();
-        agg.aggs.push(AggSpec { func, args: bargs.into_iter().map(|(b, _)| b).collect(), distinct, ty, filter: filter_b });
-        agg.agg_types.push(ty);
-        agg.agg_ast.push(whole.clone());
-        let idx = agg.groups.len() + agg.aggs.len() - 1;
-        Ok((BExpr::Col { depth: 0, idx }, ty))
+        Ok((func, ty, bargs))
     }
 
     fn bind_subquery(&mut self, q: &Query) -> Result<(SubPlan, Vec<ColInfo>)> {
@@ -1205,6 +1329,97 @@ impl<'a> Planner<'a> {
 
     // ------------------------------------------------------------ FROM clause
 
+    /// A set-returning function used as a table.
+    fn function_scan(&mut self, name: &str, bargs: Vec<(BExpr, DataType)>, alias: Option<&str>, column_aliases: &[String]) -> Result<(Plan, Scope)> {
+        let n = bargs.len();
+        let bad = |bargs: &[(BExpr, DataType)]| {
+            let names: Vec<String> = bargs.iter().map(|(_, t)| t.name()).collect();
+            PgError::new("42883", format!("function {name}({}) does not exist", names.join(", ")))
+                .with_hint("No function matches the given name and argument types. You might need to add explicit type casts.")
+        };
+        let (args, cols): (Vec<BExpr>, Vec<(String, DataType)>) = match (name, n) {
+            ("generate_series", 2 | 3) => {
+                let mut ty = DataType::Unknown;
+                for (_, t) in &bargs {
+                    ty = match (ty, *t) {
+                        (x, DataType::Unknown) => x,
+                        (DataType::Unknown, t) => t,
+                        (a, b) => DataType::common(a, b).ok_or_else(|| bad(&bargs))?,
+                    };
+                }
+                if ty == DataType::Unknown {
+                    ty = DataType::Int4;
+                }
+                // the step of a date/timestamp series is an interval
+                let step_ty = if matches!(ty, DataType::Date | DataType::Timestamp | DataType::Timestamptz) { DataType::Interval } else { ty };
+                let mut out = Vec::new();
+                for (i, (b, t)) in bargs.into_iter().enumerate() {
+                    let want = if i == 2 { step_ty } else if ty == DataType::Date { DataType::Timestamp } else { ty };
+                    let want = if matches!(want, DataType::Float4 | DataType::Float8) { return Err(bad(&[(BExpr::Const(Value::Null), want)])) } else { want };
+                    out.push(if t == want { b } else if t == DataType::Unknown { self.cast_unknown(b, want)? } else { self.coerce(b, t, want, "generate_series")? });
+                }
+                let rty = if ty == DataType::Date { DataType::Timestamp } else { ty };
+                (out, vec![("generate_series".to_string(), rty)])
+            }
+            ("generate_subscripts", 2) => {
+                let mut it = bargs.into_iter();
+                let (a, at) = it.next().unwrap();
+                let (b, bt) = it.next().unwrap();
+                if !matches!(at, DataType::Array(_)) {
+                    return Err(PgError::new("42883", "function generate_subscripts(unknown, integer) does not exist"));
+                }
+                let b = self.coerce(b, bt, DataType::Int4, "generate_subscripts")?;
+                (vec![a, b], vec![("generate_subscripts".to_string(), DataType::Int4)])
+            }
+            ("unnest", 1) => {
+                let (b, t) = bargs.into_iter().next().unwrap();
+                match t {
+                    DataType::Array(e) => (vec![b], vec![("unnest".to_string(), e.data_type())]),
+                    _ => return Err(PgError::new("42883", format!("function unnest({}) does not exist", t.name()))
+                        .with_hint("No function matches the given name and argument types. You might need to add explicit type casts.")),
+                }
+            }
+            ("regexp_split_to_table" | "string_to_table", 2 | 3) => {
+                let mut out = Vec::new();
+                for (b, t) in bargs {
+                    out.push(self.coerce(b, t, DataType::Text, name)?);
+                }
+                (out, vec![(name.to_string(), DataType::Text)])
+            }
+            ("json_array_elements" | "jsonb_array_elements" | "json_array_elements_text" | "jsonb_array_elements_text", 1) => {
+                let (b, t) = bargs.into_iter().next().unwrap();
+                let want = if name.starts_with("jsonb") { DataType::Jsonb } else { DataType::Json };
+                let b = self.coerce(b, t, want, name)?;
+                let rt = if name.ends_with("_text") { DataType::Text } else { want };
+                (vec![b], vec![(name.to_string(), rt)])
+            }
+            ("json_each" | "jsonb_each" | "json_each_text" | "jsonb_each_text", 1) => {
+                let (b, t) = bargs.into_iter().next().unwrap();
+                let want = if name.starts_with("jsonb") { DataType::Jsonb } else { DataType::Json };
+                let b = self.coerce(b, t, want, name)?;
+                let vt = if name.ends_with("_text") { DataType::Text } else { want };
+                (vec![b], vec![("key".to_string(), DataType::Text), ("value".to_string(), vt)])
+            }
+            _ => return Err(bad(&bargs)),
+        };
+        let tname = alias.map(|a| a.to_string()).unwrap_or_else(|| name.to_string());
+        let single = cols.len() == 1;
+        let colinfo: Vec<ColInfo> = cols
+            .iter()
+            .enumerate()
+            .map(|(i, (cn, ty))| {
+                let nm = match column_aliases.get(i) {
+                    Some(a) => a.clone(),
+                    None if single && alias.is_some() => tname.clone(),
+                    None => cn.clone(),
+                };
+                ColInfo::new(Some(tname.clone()), nm, *ty)
+            })
+            .collect();
+        let ty = cols[0].1;
+        Ok((Plan::FunctionScan { name: name.to_string(), args, ty }, Scope::new(colinfo)))
+    }
+
     fn plan_table_ref(&mut self, t: &TableRef) -> Result<(Plan, Scope)> {
         match t {
             TableRef::Table { name, alias, loc } => {
@@ -1234,7 +1449,22 @@ impl<'a> Planner<'a> {
                     .collect();
                 Ok((Plan::SeqScan { oid: def.oid, name: if alias.is_some() { format!("{} {}", name, tname) } else { name.clone() }, with_tid: false }, Scope::new(cols)))
             }
-            TableRef::Subquery { query, alias, column_aliases } => {
+            TableRef::Function { name, args, alias, column_aliases, loc, .. } => {
+                // arguments see the enclosing levels (and, for LATERAL, the
+                // earlier FROM items) one level further out
+                self.push_scope(Scope::default());
+                let r = (|| {
+                    let mut v = Vec::new();
+                    for a in args {
+                        v.push(self.bind_expr(a)?);
+                    }
+                    Ok::<_, PgError>(v)
+                })();
+                self.pop_scope();
+                let bargs = r.map_err(|e| if e.position.is_none() { e.at_loc(*loc) } else { e })?;
+                self.function_scan(name, bargs, alias.as_deref(), column_aliases).map_err(|e| e.at_loc(*loc))
+            }
+            TableRef::Subquery { query, alias, column_aliases, .. } => {
                 // Subqueries in FROM cannot see sibling FROM items, but can see outer levels.
                 let pq = self.plan_query(query)?;
                 if column_aliases.len() > pq.cols.len() {
@@ -1256,7 +1486,18 @@ impl<'a> Planner<'a> {
             }
             TableRef::Join { left, right, kind, constraint } => {
                 let (lp, ls) = self.plan_table_ref(left)?;
-                let (rp, rs) = self.plan_table_ref(right)?;
+                let rlateral = is_lateral_item(right);
+                let (rp, rs) = if rlateral {
+                    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+                        return Err(PgError::new("42601", "invalid reference to FROM-clause entry: The combining JOIN type must be INNER or LEFT for a LATERAL reference."));
+                    }
+                    self.push_scope(ls.clone());
+                    let r = self.plan_table_ref(right);
+                    self.pop_scope();
+                    r?
+                } else {
+                    self.plan_table_ref(right)?
+                };
                 let lw = ls.cols.len();
                 let rw = rs.cols.len();
                 let mut cols = ls.cols.clone();
@@ -1303,7 +1544,12 @@ impl<'a> Planner<'a> {
                     let b = self.coerce(b, t, DataType::Bool, "JOIN/ON").map_err(|er| er.at_loc(e.start_loc()))?;
                     cond = Some(b);
                 }
-                let mut plan = make_join(lp, rp, *kind, cond, lw, rw);
+                let mut plan = if rlateral {
+                    let k = if *kind == JoinKind::Left { JoinKind::Left } else { JoinKind::Inner };
+                    Plan::LateralJoin { left: Box::new(lp), right: Box::new(rp), kind: k, cond, lwidth: lw, rwidth: rw }
+                } else {
+                    make_join(lp, rp, *kind, cond, lw, rw)
+                };
                 if merged.is_empty() {
                     scope.star = (0..lw + rw).collect();
                 } else {
@@ -1358,9 +1604,23 @@ impl<'a> Planner<'a> {
             }
             return Ok((plan, scope));
         }
-        let mut items = Vec::new();
+        let mut items: Vec<(Plan, Scope)> = Vec::new();
+        let mut lateral_flags: Vec<bool> = Vec::new();
         for t in from {
-            let (mut p, s) = self.plan_table_ref(t)?;
+            let lateral = !items.is_empty() && is_lateral_item(t);
+            let (mut p, s) = if lateral {
+                let mut sc = Scope::default();
+                for (_, s) in &items {
+                    sc.cols.extend(s.cols.iter().cloned());
+                }
+                self.push_scope(sc);
+                let r = self.plan_table_ref(t);
+                self.pop_scope();
+                r?
+            } else {
+                self.plan_table_ref(t)?
+            };
+            lateral_flags.push(lateral);
             if with_tid {
                 if let Plan::SeqScan { with_tid, .. } = &mut p {
                     *with_tid = true;
@@ -1426,15 +1686,15 @@ impl<'a> Planner<'a> {
             }
         }
         // apply pushed-down filters (and index scans)
-        let mut planned: Vec<(Plan, usize)> = Vec::new();
-        for ((p, s), preds) in items.into_iter().zip(per_item) {
+        let mut planned: Vec<(Plan, usize, bool)> = Vec::new();
+        for (((p, s), preds), lat) in items.into_iter().zip(per_item).zip(lateral_flags) {
             let w = s.cols.len();
-            planned.push((self.apply_filters(p, preds), w));
+            planned.push((self.apply_filters(p, preds), w, lat));
         }
         // left-deep join
         let mut iter = planned.into_iter();
-        let (mut plan, mut width) = iter.next().unwrap();
-        for (rp, rw) in iter {
+        let (mut plan, mut width, _) = iter.next().unwrap();
+        for (rp, rw, lat) in iter {
             // conjuncts that are now fully available
             let avail = width + rw;
             let mut join_conds = Vec::new();
@@ -1454,7 +1714,11 @@ impl<'a> Planner<'a> {
             }
             rest = keep;
             let kind = if join_conds.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
-            plan = make_join(plan, rp, kind, and_all(join_conds), width, rw);
+            plan = if lat {
+                Plan::LateralJoin { left: Box::new(plan), right: Box::new(rp), kind: JoinKind::Inner, cond: and_all(join_conds), lwidth: width, rwidth: rw }
+            } else {
+                make_join(plan, rp, kind, and_all(join_conds), width, rw)
+            };
             width = avail;
         }
         if let Some(pred) = and_all(rest) {
@@ -1625,6 +1889,11 @@ impl<'a> Planner<'a> {
             });
         }
 
+        let has_window = sel.projection.iter().any(|p| matches!(p, SelectItem::Expr { expr, .. } if contains_window(expr)))
+            || order_by.iter().any(|o| contains_window(&o.expr));
+        if has_window {
+            self.levels[li].win = Some(WinState { calls: Vec::new(), asts: Vec::new(), types: Vec::new() });
+        }
         // select list
         let mut exprs = Vec::new();
         let mut cols = Vec::new();
@@ -1678,6 +1947,7 @@ impl<'a> Planner<'a> {
         let nvisible = exprs.len();
 
         // HAVING
+        let win_saved = self.levels[li].win.take();
         let having = match &sel.having {
             Some(h) => {
                 let (b, t) = self.bind_expr(h)?;
@@ -1685,6 +1955,7 @@ impl<'a> Planner<'a> {
             }
             None => None,
         };
+        self.levels[li].win = win_saved;
 
         // ORDER BY: output refs or extra hidden columns
         let mut sort_keys = Vec::new();
@@ -1759,12 +2030,22 @@ impl<'a> Planner<'a> {
             }
         }
 
+        let mut input_width = self.levels[li].scope.cols.len();
         if let Some(agg) = self.levels[li].agg.take() {
+            input_width = agg.groups.len() + agg.aggs.len();
             let hash = if agg.groups.is_empty() { None } else { Some((agg.group_types.clone(), est_groups)) };
             plan = Plan::Aggregate { input: Box::new(plan), groups: agg.groups, aggs: agg.aggs, hash };
         }
         if let Some(h) = having {
             plan = Plan::Filter { input: Box::new(plan), pred: h };
+        }
+        if let Some(w) = self.levels[li].win.take() {
+            if !w.calls.is_empty() {
+                for e in exprs.iter_mut() {
+                    e.map_cols(0, &mut |i| if i >= WIN_BASE { input_width + (i - WIN_BASE) } else { i });
+                }
+                plan = Plan::Window { input: Box::new(plan), calls: w.calls };
+            }
         }
         let total = exprs.len();
         plan = Plan::Project { input: Box::new(plan), exprs };
@@ -1834,6 +2115,11 @@ impl WithCast for BExpr {
     fn with_type_cast(self, ty: DataType) -> BExpr {
         BExpr::Cast { expr: Box::new(self), ty }
     }
+}
+
+/// FROM items that may refer to earlier FROM items.
+fn is_lateral_item(t: &TableRef) -> bool {
+    matches!(t, TableRef::Function { .. } | TableRef::Subquery { lateral: true, .. })
 }
 
 fn bargs_types(n: usize, first: Option<DataType>) -> Vec<String> {
@@ -2262,6 +2548,27 @@ fn cast_plan(plan: Plan, cols: &[ColInfo], types: &[DataType]) -> Plan {
 }
 
 /// Location used for errors raised while binding this expression.
+/// Does the expression contain a window function call?
+fn contains_window(e: &Expr) -> bool {
+    match e {
+        Expr::Window { .. } => true,
+        Expr::Function { args, .. } => args.iter().any(contains_window),
+        Expr::Literal(..) | Expr::Column { .. } | Expr::Param(_) => false,
+        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::IsBool { expr, .. } | Expr::Cast { expr, .. } => contains_window(expr),
+        Expr::Binary { left, right, .. } | Expr::IsDistinctFrom { left, right, .. } => contains_window(left) || contains_window(right),
+        Expr::Between { expr, low, high, .. } => contains_window(expr) || contains_window(low) || contains_window(high),
+        Expr::InList { expr, list, .. } => contains_window(expr) || list.iter().any(contains_window),
+        Expr::InSubquery { expr, .. } => contains_window(expr),
+        Expr::Exists { .. } | Expr::ScalarSubquery(..) => false,
+        Expr::Like { expr, pattern, .. } => contains_window(expr) || contains_window(pattern),
+        Expr::Case { operand, whens, else_expr } => {
+            operand.as_deref().is_some_and(contains_window)
+                || whens.iter().any(|(a, b)| contains_window(a) || contains_window(b))
+                || else_expr.as_deref().is_some_and(contains_window)
+        }
+    }
+}
+
 fn expr_loc(e: &Expr) -> Loc {
     match e {
         Expr::Literal(_, l) | Expr::ScalarSubquery(_, l) => *l,
@@ -2271,6 +2578,7 @@ fn expr_loc(e: &Expr) -> Loc {
         | Expr::InSubquery { loc, .. }
         | Expr::Exists { loc, .. }
         | Expr::Cast { loc, .. }
+        | Expr::Window { loc, .. }
         | Expr::Function { loc, .. } => *loc,
         _ => Loc::none(),
     }

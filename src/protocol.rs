@@ -413,15 +413,15 @@ impl Connection {
             }
             self.cur_sql[..b].chars().count() + 1
         });
-        self.send_notice_or_error_pos(b'E', e.severity, &e.code, &e.message, e.detail.as_deref(), e.hint.as_deref(), pos)
+        self.send_notice_or_error_pos(b'E', e.severity, &e.code, &e.message, e.detail.as_deref(), e.hint.as_deref(), pos, e.context.as_deref())
     }
 
     fn send_notice_or_error(&mut self, tag: u8, severity: &str, code: &str, msg: &str, detail: Option<&str>, hint: Option<&str>) -> std::io::Result<()> {
-        self.send_notice_or_error_pos(tag, severity, code, msg, detail, hint, None)
+        self.send_notice_or_error_pos(tag, severity, code, msg, detail, hint, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn send_notice_or_error_pos(&mut self, tag: u8, severity: &str, code: &str, msg: &str, detail: Option<&str>, hint: Option<&str>, pos: Option<usize>) -> std::io::Result<()> {
+    fn send_notice_or_error_pos(&mut self, tag: u8, severity: &str, code: &str, msg: &str, detail: Option<&str>, hint: Option<&str>, pos: Option<usize>, context: Option<&str>) -> std::io::Result<()> {
         let mut m = Msg::new(tag);
         m.u8(b'S').cstr(severity);
         m.u8(b'V').cstr(severity);
@@ -435,6 +435,9 @@ impl Connection {
         }
         if let Some(p) = pos {
             m.u8(b'P').cstr(&p.to_string());
+        }
+        if let Some(c) = context {
+            m.u8(b'W').cstr(c);
         }
         m.u8(0);
         self.send(&m)

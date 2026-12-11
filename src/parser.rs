@@ -407,9 +407,15 @@ impl Parser {
             }
             self.expect(&Token::RParen)?;
         }
-        // array types not supported; accept and reject clearly
-        if self.peek() == &Token::LBracket {
-            return Err(PgError::new("0A000", "array types are not supported yet"));
+        if name == "timestamp" || name == "time" {
+            if self.eat_kws(&["with", "time", "zone"]) {
+                name = format!("{name}tz");
+            } else if self.eat_kws(&["without", "time", "zone"]) {
+                // plain
+            }
+            if name == "timetz" {
+                name = "time".into();
+            }
         }
         let serial = name == "serial" || name == "bigserial" || name == "smallserial";
         let mut ty = if name == "smallserial" {
@@ -428,6 +434,30 @@ impl Parser {
                 }
                 ty = DataType::Numeric(Some((p as u16, s as u16)));
             }
+        }
+        // array suffix: int[], int[3][], int ARRAY
+        let mut is_array = false;
+        while self.peek() == &Token::LBracket {
+            self.next();
+            if let Token::Integer(_) = self.peek() {
+                self.next();
+            }
+            self.expect(&Token::RBracket)?;
+            is_array = true;
+        }
+        if self.at_kw("array") && matches!(self.peek_n(1), Token::LBracket) {
+            self.next();
+            self.next();
+            if let Token::Integer(_) = self.peek() {
+                self.next();
+            }
+            self.expect(&Token::RBracket)?;
+            is_array = true;
+        }
+        if is_array {
+            let e = crate::types::ArrElem::from_data_type(ty)
+                .ok_or_else(|| PgError::new("0A000", format!("arrays of {} are not supported", ty.name())))?;
+            ty = DataType::Array(e);
         }
         Ok((ty, serial))
     }
@@ -1037,6 +1067,7 @@ impl Parser {
     }
 
     fn parse_table_primary(&mut self) -> Result<TableRef> {
+        let lateral = self.eat_kw("lateral");
         if self.eat(&Token::LParen) {
             if self.at_kw("select") || self.at_kw("values") || self.at_kw("with") {
                 let q = self.parse_query()?;
@@ -1052,6 +1083,7 @@ impl Parser {
                     query: Box::new(q),
                     alias,
                     column_aliases,
+                    lateral,
                 });
             }
             let t = self.parse_table_ref()?;
@@ -1061,10 +1093,51 @@ impl Parser {
         self.eat_kw("only");
         let loc = self.here();
         let name = self.object_name()?;
+        if self.peek() == &Token::LParen {
+            // set-returning function in FROM
+            self.next();
+            let mut args = Vec::new();
+            if !self.eat(&Token::RParen) {
+                loop {
+                    args.push(self.parse_expr()?);
+                    if !self.eat(&Token::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Token::RParen)?;
+            }
+            let alias = self.parse_opt_alias()?;
+            let column_aliases = if alias.is_some() && self.peek() == &Token::LParen {
+                self.paren_ident_list()?
+            } else {
+                vec![]
+            };
+            return Ok(TableRef::Function { name: name.to_lowercase(), args, alias, column_aliases, lateral, loc });
+        }
         let alias = self.parse_opt_alias()?;
-        if alias.is_some() && self.peek() == &Token::LParen {
-            // column alias list on a table: not supported yet
-            return Err(PgError::new("0A000", "column aliases on tables are not supported yet"));
+        let column_aliases = if alias.is_some() && self.peek() == &Token::LParen {
+            self.paren_ident_list()?
+        } else {
+            vec![]
+        };
+        if !column_aliases.is_empty() {
+            // `t AS x(a, b)`: wrap in a subquery that renames the columns
+            let q = Query {
+                ctes: vec![],
+                recursive: false,
+                body: SetExpr::Select(Box::new(Select {
+                    distinct: Distinct::None,
+                    projection: vec![SelectItem::Wildcard],
+                    from: vec![TableRef::Table { name, alias: None, loc }],
+                    selection: None,
+                    group_by: vec![],
+                    having: None,
+                })),
+                order_by: vec![],
+                limit: None,
+                offset: None,
+            };
+            return Ok(TableRef::Subquery { query: Box::new(q), alias: alias.unwrap(), column_aliases, lateral: false });
         }
         Ok(TableRef::Table { name, alias, loc })
     }
@@ -1118,6 +1191,7 @@ impl Parser {
                 "and" => (PREC_AND, InfixKind::And),
                 "is" | "isnull" | "notnull" => (PREC_IS, InfixKind::Is),
                 "between" | "in" | "like" | "ilike" | "similar" => (PREC_IN, InfixKind::Keyword),
+                "at" if self.peek_n(1).is_keyword("time") && self.peek_n(2).is_keyword("zone") => (PREC_OTHER, InfixKind::AtTimeZone),
                 "not"
                     if matches!(self.peek_n(1), Token::Ident(s) if ["between","in","like","ilike"].contains(&s.as_str())) =>
                 {
@@ -1134,6 +1208,7 @@ impl Parser {
                 _ => (PREC_OTHER, InfixKind::Binary),
             },
             Token::DoubleColon => (PREC_CAST, InfixKind::Cast),
+            Token::LBracket => (PREC_CAST, InfixKind::Subscript),
             _ => return None,
         })
     }
@@ -1150,6 +1225,43 @@ impl Parser {
                     right: Box::new(right),
                     loc,
                 })
+            }
+            InfixKind::AtTimeZone => {
+                let loc = self.here();
+                self.next();
+                self.next();
+                self.next();
+                let z = self.parse_expr_prec(PREC_OTHER + 1)?;
+                Ok(Expr::Function { name: "__at_time_zone__".into(), args: vec![left, z], distinct: false, star: false, loc })
+            }
+            InfixKind::Subscript => {
+                let loc = self.here();
+                self.next();
+                let lo = if self.peek() == &Token::Colon { None } else { Some(self.parse_expr()?) };
+                if self.eat(&Token::Colon) {
+                    let hi = if self.peek() == &Token::RBracket { None } else { Some(self.parse_expr()?) };
+                    self.expect(&Token::RBracket)?;
+                    let big = Expr::Literal(Value::Int(i32::MAX as i64), loc);
+                    return Ok(Expr::Function {
+                        name: "__array_slice__".into(),
+                        args: vec![left, lo.unwrap_or(Expr::Literal(Value::Int(1), loc)), hi.unwrap_or(big)],
+                        distinct: false,
+                        star: false,
+                        loc,
+                    });
+                }
+                self.expect(&Token::RBracket)?;
+                let idx = lo.ok_or_else(|| self.unexpected())?;
+                // consecutive subscripts a[1][2] collapse into one call
+                if let Expr::Function { name, mut args, distinct, star, loc: l } = left {
+                    if name == "__array_subscript__" {
+                        args.push(idx);
+                        return Ok(Expr::Function { name, args, distinct, star, loc: l });
+                    }
+                    let left = Expr::Function { name, args, distinct, star, loc: l };
+                    return Ok(Expr::Function { name: "__array_subscript__".into(), args: vec![left, idx], distinct: false, star: false, loc });
+                }
+                Ok(Expr::Function { name: "__array_subscript__".into(), args: vec![left, idx], distinct: false, star: false, loc })
             }
             InfixKind::Cast => {
                 let loc = self.here();
@@ -1250,6 +1362,23 @@ impl Parser {
                 if ["=", "<>", "!=", "<", ">", "<=", ">="].contains(&op.as_str())
                     && (self.at_kw("any") || self.at_kw("all") || self.at_kw("some"))
                     && self.peek_n(1) == &Token::LParen
+                    && !(self.peek_n(2).is_keyword("select") || self.peek_n(2).is_keyword("with") || self.peek_n(2).is_keyword("values"))
+                {
+                    let all = self.next().is_keyword("all");
+                    self.expect(&Token::LParen)?;
+                    let arr = self.parse_expr()?;
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::Function {
+                        name: if all { "__all_array__".into() } else { "__any_array__".into() },
+                        args: vec![left, arr, Expr::Literal(Value::Text(op.clone()), loc)],
+                        distinct: false,
+                        star: false,
+                        loc,
+                    });
+                }
+                if ["=", "<>", "!=", "<", ">", "<=", ">="].contains(&op.as_str())
+                    && (self.at_kw("any") || self.at_kw("all") || self.at_kw("some"))
+                    && self.peek_n(1) == &Token::LParen
                 {
                     let all = self.next().is_keyword("all");
                     let qloc = self.here();
@@ -1288,11 +1417,13 @@ impl Parser {
                         })
                     }
                     other => {
-                        return Err(PgError::new(
-                            "42883",
-                            format!("operator does not exist: {other}"),
-                        )
-                        .at_loc(loc))
+                        return Ok(Expr::Function {
+                            name: format!("__op__{other}"),
+                            args: vec![left, right],
+                            distinct: false,
+                            star: false,
+                            loc,
+                        })
                     }
                 };
                 Ok(Expr::Binary { op: bop, left: Box::new(left), right: Box::new(right), loc })
@@ -1316,6 +1447,7 @@ impl Parser {
                 loc,
             }),
             Token::Param(n) => Ok(Expr::Param(n)),
+            Token::LBracket => self.parse_array_items(loc),
             Token::LParen => {
                 if self.at_kw("select") || self.at_kw("with") || self.at_kw("values") {
                     let q = self.parse_query()?;
@@ -1324,7 +1456,12 @@ impl Parser {
                 }
                 let e = self.parse_expr()?;
                 if self.peek() == &Token::Comma {
-                    return Err(PgError::new("0A000", "row constructors are not supported yet").at_loc(loc));
+                    let mut args = vec![e];
+                    while self.eat(&Token::Comma) {
+                        args.push(self.parse_expr()?);
+                    }
+                    self.expect(&Token::RParen)?;
+                    return Ok(Expr::Function { name: "__row__".into(), args, distinct: false, star: false, loc });
                 }
                 self.expect(&Token::RParen)?;
                 Ok(e)
@@ -1352,9 +1489,10 @@ impl Parser {
                 // typed literals: int 'x', text 'x', etc.
                 "int" | "integer" | "int4" | "int8" | "int2" | "bigint" | "smallint" | "text" | "boolean"
                 | "bool" | "real" | "float8" | "float4" | "numeric" | "decimal" | "varchar" | "double" | "char"
-                | "character" | "uuid"
+                | "character" | "uuid" | "date" | "time" | "timestamp" | "timestamptz" | "interval" | "bytea" | "json" | "jsonb"
                     if matches!(self.peek(), Token::String(_))
-                        || (kw == "double" && self.at_kw("precision")) =>
+                        || (kw == "double" && self.at_kw("precision"))
+                        || ((kw == "timestamp" || kw == "time") && (self.at_kw("with") || self.at_kw("without")) && self.peek_n(1).is_keyword("time")) =>
                 {
                     self.pos -= 1;
                     let (ty, _) = self.parse_type()?;
@@ -1391,7 +1529,43 @@ impl Parser {
                 }
                 "substring" if self.peek() == &Token::LParen => self.parse_substring(loc),
                 "extract" if self.peek() == &Token::LParen => {
-                    Err(PgError::new("0A000", "date/time types are not supported yet").at_loc(loc))
+                    self.next();
+                    let field = match self.next() {
+                        Token::Ident(f) | Token::QuotedIdent(f) | Token::String(f) => f,
+                        _ => {
+                            self.pos -= 1;
+                            return Err(self.unexpected());
+                        }
+                    };
+                    self.expect_kw("from")?;
+                    let e = self.parse_expr()?;
+                    self.expect(&Token::RParen)?;
+                    Ok(Expr::Function {
+                        name: "extract".into(),
+                        args: vec![Expr::Literal(Value::Text(field.to_lowercase()), loc), e],
+                        distinct: false,
+                        star: false,
+                        loc,
+                    })
+                }
+                "array" if self.peek() == &Token::LBracket => {
+                    self.next();
+                    let e = self.parse_array_items(loc)?;
+                    Ok(e)
+                }
+                "row" if self.peek() == &Token::LParen => {
+                    self.next();
+                    let mut args = Vec::new();
+                    if !self.eat(&Token::RParen) {
+                        loop {
+                            args.push(self.parse_expr()?);
+                            if !self.eat(&Token::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Token::RParen)?;
+                    }
+                    Ok(Expr::Function { name: "__row__".into(), args, distinct: false, star: false, loc })
                 }
                 _ if RESERVED.contains(&kw.as_str()) && self.peek() != &Token::LParen => {
                     self.pos -= 1;
@@ -1404,6 +1578,21 @@ impl Parser {
                 Err(self.unexpected())
             }
         }
+    }
+
+    /// After `ARRAY[` (or a nested `[`): items up to `]`.
+    fn parse_array_items(&mut self, loc: Loc) -> Result<Expr> {
+        let mut args = Vec::new();
+        if !self.eat(&Token::RBracket) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RBracket)?;
+        }
+        Ok(Expr::Function { name: "__array_ctor__".into(), args, distinct: false, star: false, loc })
     }
 
     fn parse_trim(&mut self, loc: Loc) -> Result<Expr> {
@@ -1518,9 +1707,92 @@ impl Parser {
             return Ok(Expr::Function { name: format!("__filter__{name}"), args, distinct, star, loc });
         }
         if self.at_kw("over") {
-            return Err(PgError::new("0A000", "OVER clause is not supported yet").at_loc(self.here()));
+            let loc = match &f {
+                Expr::Function { loc, .. } => *loc,
+                _ => Loc::none(),
+            };
+            self.next();
+            let over = self.parse_window_spec()?;
+            return Ok(Expr::Window { func: Box::new(f), over, loc });
         }
         Ok(f)
+    }
+
+    fn parse_window_spec(&mut self) -> Result<WindowSpec> {
+        self.expect(&Token::LParen)?;
+        let mut spec = WindowSpec::default();
+        if self.eat_kws(&["partition", "by"]) {
+            loop {
+                spec.partition_by.push(self.parse_expr()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        if self.eat_kws(&["order", "by"]) {
+            loop {
+                let expr = self.parse_expr()?;
+                let asc = if self.eat_kw("desc") {
+                    false
+                } else {
+                    self.eat_kw("asc");
+                    true
+                };
+                let nulls_first = if self.eat_kws(&["nulls", "first"]) {
+                    Some(true)
+                } else if self.eat_kws(&["nulls", "last"]) {
+                    Some(false)
+                } else {
+                    None
+                };
+                spec.order_by.push(OrderByItem { expr, asc, nulls_first });
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
+        if self.at_kw("rows") || self.at_kw("range") || self.at_kw("groups") {
+            let rows = self.at_kw("rows");
+            self.next();
+            let (start, end) = if self.eat_kw("between") {
+                let a = self.parse_frame_bound()?;
+                self.expect_kw("and")?;
+                let b = self.parse_frame_bound()?;
+                (a, b)
+            } else {
+                (self.parse_frame_bound()?, FrameBound::CurrentRow)
+            };
+            spec.frame = Some(WindowFrame { rows, start, end });
+            if self.eat_kw("exclude") {
+                return Err(PgError::new("0A000", "frame exclusion is not supported yet"));
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok(spec)
+    }
+
+    fn parse_frame_bound(&mut self) -> Result<FrameBound> {
+        if self.eat_kw("unbounded") {
+            if self.eat_kw("preceding") {
+                return Ok(FrameBound::UnboundedPreceding);
+            }
+            self.expect_kw("following")?;
+            return Ok(FrameBound::UnboundedFollowing);
+        }
+        if self.eat_kw("current") {
+            self.expect_kw("row")?;
+            return Ok(FrameBound::CurrentRow);
+        }
+        let n = match self.next() {
+            Token::Integer(i) => i,
+            _ => return Err(self.unexpected()),
+        };
+        if self.eat_kw("preceding") {
+            Ok(FrameBound::Preceding(n))
+        } else {
+            self.expect_kw("following")?;
+            Ok(FrameBound::Following(n))
+        }
     }
 
     fn at_kws_order_by(&self) -> bool {
@@ -1561,6 +1833,8 @@ enum InfixKind {
     Keyword,
     Binary,
     Cast,
+    AtTimeZone,
+    Subscript,
 }
 
 // Operator precedence, following gram.y (low -> high).
