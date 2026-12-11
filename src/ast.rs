@@ -45,6 +45,7 @@ pub enum Statement {
     Begin,
     /// BEGIN / START TRANSACTION with an ISOLATION LEVEL
     BeginIso { start: bool, level: String },
+    Copy(Box<CopyStmt>),
     Savepoint(String),
     ReleaseSavepoint(String),
     RollbackTo(String),
@@ -58,6 +59,20 @@ pub enum Statement {
     Show { name: String },
     Explain(Box<Statement>),
     Empty,
+}
+
+/// COPY table/(query) FROM STDIN | TO STDOUT
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopyStmt {
+    pub table: String,
+    pub columns: Option<Vec<String>>,
+    pub query: Option<Box<Query>>,
+    pub from: bool,
+    pub csv: bool,
+    pub header: bool,
+    pub delimiter: char,
+    pub null: String,
+    pub quote: char,
 }
 
 #[derive(Debug, Clone, PartialEq)]

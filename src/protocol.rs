@@ -503,6 +503,20 @@ impl Connection {
                         continue;
                     }
                     if let Some(cols) = &res.columns {
+                        match cols.first().map(|c| c.0.as_str()) {
+                            Some("__copy_out__") => {
+                                self.copy_out(&res)?;
+                                continue;
+                            }
+                            Some("__copy_in__") => {
+                                if let Err(e) = self.copy_in(cols.len() - 1)? {
+                                    self.send_error(&e)?;
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
                         self.row_description(cols, &[])?;
                         self.data_rows(&res, &[])?;
                     }
@@ -515,6 +529,70 @@ impl Connection {
             }
         }
         Ok(())
+    }
+
+    /// COPY ... TO STDOUT: CopyOutResponse, CopyData per line, CopyDone.
+    fn copy_out(&mut self, res: &QueryResult) -> std::io::Result<()> {
+        let ncols = res.columns.as_ref().map(|c| c.len() - 1).unwrap_or(0);
+        let mut m = Msg::new(b'H');
+        m.u8(0).i16(ncols as i16);
+        for _ in 0..ncols {
+            m.i16(0);
+        }
+        self.send(&m)?;
+        for row in &res.rows {
+            let mut d = Msg::new(b'd');
+            d.body.extend_from_slice(row[0].to_text().as_bytes());
+            self.send(&d)?;
+        }
+        self.send(&Msg::new(b'c'))?;
+        self.command_complete(&res.tag)
+    }
+
+    /// COPY ... FROM STDIN: ask for data, collect it, run the insert.
+    fn copy_in(&mut self, ncols: usize) -> std::io::Result<Result<(), PgError>> {
+        let mut m = Msg::new(b'G');
+        m.u8(0).i16(ncols as i16);
+        for _ in 0..ncols {
+            m.i16(0);
+        }
+        self.send(&m)?;
+        self.writer.flush()?;
+        let mut data = Vec::new();
+        loop {
+            let mut tag = [0u8; 1];
+            self.reader.read_exact(&mut tag)?;
+            let mut lenb = [0u8; 4];
+            self.reader.read_exact(&mut lenb)?;
+            let len = i32::from_be_bytes(lenb);
+            if len < 4 {
+                return Err(proto_err("invalid message length"));
+            }
+            let body = self.read_exact_vec(len as usize - 4)?;
+            match tag[0] {
+                b'd' => data.extend_from_slice(&body),
+                b'c' => break,
+                b'f' => {
+                    self.session.abort_copy();
+                    let msg = Reader::new(&body).cstr().unwrap_or_default();
+                    return Ok(Err(PgError::new("57014", format!("COPY from stdin failed: {msg}"))));
+                }
+                b'H' | b'S' => {}
+                b'X' => {
+                    self.session.abort_copy();
+                    return Err(proto_err("connection closed during COPY"));
+                }
+                _ => return Err(proto_err("unexpected message during COPY")),
+            }
+        }
+        match self.session.finish_copy(&data) {
+            Ok(res) => {
+                self.send_notices()?;
+                self.command_complete(&res.tag)?;
+                Ok(Ok(()))
+            }
+            Err(e) => Ok(Err(e)),
+        }
     }
 
     fn parse_msg(&mut self, body: &[u8]) -> std::io::Result<Result<(), PgError>> {

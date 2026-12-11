@@ -194,6 +194,8 @@ pub struct Session {
     currvals: std::collections::HashMap<String, i64>,
     /// Open savepoints of the current transaction block.
     savepoints: Vec<(String, (usize, usize))>,
+    /// COPY ... FROM STDIN waiting for its data.
+    pending_copy: Option<Box<crate::ast::CopyStmt>>,
 }
 
 /// Describe result: parameter types and output columns.
@@ -235,7 +237,7 @@ fn default_settings() -> BTreeMap<String, String> {
 
 impl Session {
     pub fn new(engine: Arc<Engine>) -> Session {
-        let mut s = Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default(), savepoints: Vec::new() };
+        let mut s = Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default(), savepoints: Vec::new(), pending_copy: None };
         s.sync_role_settings();
         s
     }
@@ -316,6 +318,119 @@ impl Session {
             }
         }
         out
+    }
+
+    /// Columns of the COPY ... FROM STDIN waiting for data, if any.
+    pub fn copy_in_columns(&self) -> Option<usize> {
+        let c = self.pending_copy.as_ref()?;
+        Some(match &c.columns {
+            Some(cols) => cols.len(),
+            None => self.engine.read().table(&c.table).map(|d| d.columns.len()).unwrap_or(0),
+        })
+    }
+
+    /// The client aborted the COPY (CopyFail) or the connection ended.
+    pub fn abort_copy(&mut self) {
+        self.pending_copy = None;
+        if self.in_block {
+            self.failed = true;
+        }
+    }
+
+    /// Run COPY ... FROM STDIN with the data the client sent.
+    pub fn finish_copy(&mut self, data: &[u8]) -> Result<QueryResult> {
+        let c = self.pending_copy.take().ok_or_else(|| PgError::internal("no COPY in progress"))?;
+        let r = (|| {
+            let text = String::from_utf8(data.to_vec()).map_err(|_| PgError::new("22021", "invalid byte sequence for encoding \"UTF8\""))?;
+            let ncols = match &c.columns {
+                Some(cols) => cols.len(),
+                None => self.engine.read().table(&c.table).map(|d| d.columns.len()).unwrap_or(0),
+            };
+            let rows = parse_copy_data(&text, &c, ncols)?;
+            let n = rows.len();
+            if n > 0 {
+                use crate::ast::{Expr, Insert, InsertSource};
+                let loc = crate::ast::Loc::none();
+                let values = rows
+                    .into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .map(|f| match f {
+                                None => Expr::Literal(Value::Null, loc),
+                                Some(s) => Expr::Cast { expr: Box::new(Expr::Literal(Value::Text(s), loc)), ty: DataType::Unknown, loc },
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let ins = Statement::Insert(Insert {
+                    table: c.table.clone(),
+                    table_loc: loc,
+                    columns: c.columns.clone(),
+                    column_locs: vec![],
+                    source: InsertSource::Values(values),
+                    on_conflict_do_nothing: false,
+                    returning: vec![],
+                });
+                self.run_statement(&ins, &[])?;
+            }
+            Ok(QueryResult::command(format!("COPY {n}")))
+        })();
+        if r.is_err() && self.in_block {
+            self.failed = true;
+        }
+        r
+    }
+
+    fn run_copy(&mut self, c: &crate::ast::CopyStmt) -> Result<QueryResult> {
+        if c.from {
+            let def = self
+                .engine
+                .read()
+                .table(&c.table)
+                .cloned()
+                .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", c.table)))?;
+            if let Some(cols) = &c.columns {
+                for col in cols {
+                    if def.column_index(col).is_none() {
+                        return Err(PgError::new("42703", format!("column \"{col}\" of relation \"{}\" does not exist", c.table)));
+                    }
+                }
+            }
+            let n = c.columns.as_ref().map(|v| v.len()).unwrap_or(def.columns.len());
+            self.pending_copy = Some(Box::new(c.clone()));
+            let mut cols = vec![("__copy_in__".to_string(), DataType::Text)];
+            cols.extend((0..n).map(|_| (String::new(), DataType::Text)));
+            return Ok(QueryResult { columns: Some(cols), rows: vec![], tag: String::new() });
+        }
+        let sel = match &c.query {
+            Some(q) => Statement::Select(q.clone()),
+            None => {
+                let cols = match &c.columns {
+                    Some(v) => v.iter().map(|x| format!("\"{}\"", x.replace('"', "\"\""))).collect::<Vec<_>>().join(", "),
+                    None => "*".to_string(),
+                };
+                Session::parse(&format!("select {cols} from \"{}\"", c.table.replace('"', "\"\"")))?
+            }
+        };
+        let res = self.run_statement(&sel, &[])?;
+        let cols = res.columns.clone().unwrap_or_default();
+        let mut out = Vec::new();
+        if c.header {
+            let names: Vec<Option<String>> = cols.iter().map(|(n, _)| Some(n.clone())).collect();
+            out.push(Value::Text(format_copy_line(&names, c, true)));
+        }
+        for row in &res.rows {
+            let fields: Vec<Option<String>> = row
+                .iter()
+                .zip(&cols)
+                .map(|(v, (_, ty))| if matches!(v, Value::Null) { None } else { Some(v.to_text_typed(*ty)) })
+                .collect();
+            out.push(Value::Text(format_copy_line(&fields, c, false)));
+        }
+        let mut header = vec![("__copy_out__".to_string(), DataType::Text)];
+        header.extend(cols.iter().map(|(n, _)| (n.clone(), DataType::Text)));
+        let n = res.rows.len();
+        Ok(QueryResult { columns: Some(header), rows: out.into_iter().map(|v| vec![v]).collect(), tag: format!("COPY {n}") })
     }
 
     /// Per-block state that ends with COMMIT / ROLLBACK.
@@ -423,6 +538,13 @@ impl Session {
             ));
         }
         match stmt {
+            Statement::Copy(c) => {
+                let r = self.run_copy(c);
+                if r.is_err() && self.in_block {
+                    self.failed = true;
+                }
+                return r;
+            }
             Statement::Empty => return Ok(QueryResult::command("")),
             Statement::Set { name, value } => {
                 let v = value.trim_matches('\'').to_string();
@@ -701,6 +823,191 @@ fn lock_selected_rows(st: &mut Storage, tx: &mut Transaction, q: &crate::ast::Qu
     Ok(())
 }
 
+fn format_copy_line(fields: &[Option<String>], c: &crate::ast::CopyStmt, header: bool) -> String {
+    let mut line = String::new();
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            line.push(c.delimiter);
+        }
+        match f {
+            None => line.push_str(&c.null),
+            Some(s) if c.csv => {
+                let need = s.is_empty() && c.null.is_empty() && !header
+                    || s.contains(c.delimiter)
+                    || s.contains(c.quote)
+                    || s.contains('\n')
+                    || s.contains('\r')
+                    || (!c.null.is_empty() && *s == c.null);
+                if need {
+                    line.push(c.quote);
+                    for ch in s.chars() {
+                        if ch == c.quote {
+                            line.push(c.quote);
+                        }
+                        line.push(ch);
+                    }
+                    line.push(c.quote);
+                } else {
+                    line.push_str(s);
+                }
+            }
+            Some(s) => {
+                for ch in s.chars() {
+                    match ch {
+                        '\\' => line.push_str("\\\\"),
+                        '\n' => line.push_str("\\n"),
+                        '\r' => line.push_str("\\r"),
+                        '\t' => line.push_str("\\t"),
+                        c2 => line.push(c2),
+                    }
+                }
+            }
+        }
+    }
+    line.push('\n');
+    line
+}
+
+/// Split COPY data into rows of fields (None = NULL).
+fn parse_copy_data(text: &str, c: &crate::ast::CopyStmt, ncols: usize) -> Result<Vec<Vec<Option<String>>>> {
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    if c.csv {
+        // character state machine: quoted fields may span lines
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        let mut row: Vec<Option<String>> = Vec::new();
+        let mut field = String::new();
+        let mut quoted = false;
+        let mut any = false;
+        let mut finish_field = |row: &mut Vec<Option<String>>, field: &mut String, quoted: &mut bool| {
+            let f = std::mem::take(field);
+            row.push(if !*quoted && f == c.null { None } else { Some(f) });
+            *quoted = false;
+        };
+        while i < chars.len() {
+            let ch = chars[i];
+            any = true;
+            if ch == c.quote {
+                quoted = true;
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == c.quote {
+                        if i + 1 < chars.len() && chars[i + 1] == c.quote {
+                            field.push(c.quote);
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    field.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            if ch == c.delimiter {
+                finish_field(&mut row, &mut field, &mut quoted);
+            } else if ch == '\n' || ch == '\r' {
+                if ch == '\r' && chars.get(i + 1) == Some(&'\n') {
+                    i += 1;
+                }
+                finish_field(&mut row, &mut field, &mut quoted);
+                if !(row.len() == 1 && row[0].as_deref() == Some("\\.")) {
+                    rows.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                    any = false;
+                    break;
+                }
+                any = false;
+            } else {
+                field.push(ch);
+            }
+            i += 1;
+        }
+        if any {
+            finish_field(&mut row, &mut field, &mut quoted);
+            rows.push(row);
+        }
+        if c.header && !rows.is_empty() {
+            rows.remove(0);
+        }
+    } else {
+        let mut first = true;
+        for line in text.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line == "\\." {
+                break;
+            }
+            if first {
+                first = false;
+                if c.header {
+                    continue;
+                }
+            }
+            if line.is_empty() && ncols != 1 {
+                continue;
+            }
+            let mut row = Vec::new();
+            let mut field = String::new();
+            let mut raw = String::new();
+            let mut it = line.chars().peekable();
+            loop {
+                match it.next() {
+                    Some(ch) if ch == c.delimiter => {
+                        row.push(if raw == c.null { None } else { Some(std::mem::take(&mut field)) });
+                        field.clear();
+                        raw.clear();
+                    }
+                    Some('\\') => {
+                        raw.push('\\');
+                        match it.next() {
+                            Some(e) => {
+                                raw.push(e);
+                                field.push(match e {
+                                    'n' => '\n',
+                                    't' => '\t',
+                                    'r' => '\r',
+                                    'b' => '\u{8}',
+                                    'f' => '\u{c}',
+                                    'v' => '\u{b}',
+                                    o => o,
+                                });
+                            }
+                            None => field.push('\\'),
+                        }
+                    }
+                    Some(ch) => {
+                        raw.push(ch);
+                        field.push(ch);
+                    }
+                    None => {
+                        row.push(if raw == c.null { None } else { Some(field) });
+                        break;
+                    }
+                }
+            }
+            rows.push(row);
+        }
+        // a trailing newline leaves one empty line
+        if ncols == 1 {
+            while rows.last().is_some_and(|r| r.len() == 1 && r[0].as_deref() == Some("")) && text.ends_with('\n') {
+                rows.pop();
+                break;
+            }
+        }
+    }
+    for r in &rows {
+        if r.len() < ncols {
+            return Err(PgError::new("22P04", "missing data for column"));
+        }
+        if r.len() > ncols {
+            return Err(PgError::new("22P04", "extra data after last expected column"));
+        }
+    }
+    Ok(rows)
+}
+
 fn exec_select(st: &Storage, tx: &mut Transaction, q: &crate::ast::Query, params: &[Value]) -> Result<QueryResult> {
     let pq = {
         let mut p = Planner::new(st);
@@ -821,7 +1128,7 @@ fn exec_statement(
                 tag: "EXPLAIN".into(),
             })
         }
-        Statement::Begin | Statement::StartTransaction | Statement::BeginIso { .. } | Statement::Savepoint(_) | Statement::ReleaseSavepoint(_) | Statement::RollbackTo(_) | Statement::SetTransaction { .. } | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
+        Statement::Copy(_) | Statement::Begin | Statement::StartTransaction | Statement::BeginIso { .. } | Statement::Savepoint(_) | Statement::ReleaseSavepoint(_) | Statement::RollbackTo(_) | Statement::SetTransaction { .. } | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
             Err(PgError::internal("unexpected utility statement"))
         }
     }

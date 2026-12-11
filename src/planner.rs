@@ -1829,6 +1829,9 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_select(&mut self, sel: &Select, order_by: &[OrderByItem]) -> Result<PlannedQuery> {
+        if let Some(sel2) = rewrite_srf(sel)? {
+            return self.plan_select(&sel2, order_by);
+        }
         let keep = std::mem::take(&mut self.keep_unknown);
         let (input, scope) = self.plan_from_where(&sel.from, sel.selection.as_ref(), false)?;
         let agg_mode = !sel.group_by.is_empty()
@@ -2721,4 +2724,49 @@ fn apply_cte_columns(cte: &Cte, mut pq: PlannedQuery) -> Result<PlannedQuery> {
 fn references_table(q: &Query, name: &str) -> bool {
     let needle = format!("Table {{ name: {:?},", name);
     format!("{q:?}").contains(&needle)
+}
+
+/// Set-returning functions in the select list become LATERAL FROM items
+/// (`select generate_series(1,3)` = `select generate_series from generate_series(1,3)`).
+/// Only one such call per query, at the top level of a select item.
+fn rewrite_srf(sel: &Select) -> Result<Option<Select>> {
+    const SRF: [&str; 8] = [
+        "generate_series",
+        "generate_subscripts",
+        "unnest",
+        "regexp_split_to_table",
+        "string_to_table",
+        "json_array_elements",
+        "jsonb_array_elements",
+        "json_array_elements_text",
+    ];
+    let is_srf = |e: &Expr| matches!(e, Expr::Function { name, .. } if SRF.contains(&name.as_str()) || name == "jsonb_array_elements_text");
+    let n = sel.projection.iter().filter(|p| matches!(p, SelectItem::Expr { expr, .. } if is_srf(expr))).count();
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > 1 {
+        return Err(PgError::new("0A000", "more than one set-returning function in the select list is not supported"));
+    }
+    let mut out = sel.clone();
+    for item in out.projection.iter_mut() {
+        if let SelectItem::Expr { expr, alias } = item {
+            if is_srf(expr) {
+                let Expr::Function { name, args, loc, .. } = expr.clone() else { unreachable!() };
+                out.from.push(TableRef::Function {
+                    name: name.clone(),
+                    args,
+                    alias: Some("__srf".into()),
+                    column_aliases: vec![name.clone()],
+                    lateral: true,
+                    loc,
+                });
+                if alias.is_none() {
+                    *alias = Some(name.clone());
+                }
+                *expr = Expr::Column { table: Some("__srf".into()), name, loc };
+            }
+        }
+    }
+    Ok(Some(out))
 }

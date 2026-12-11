@@ -242,6 +242,7 @@ impl Parser {
                 }
                 Ok(Statement::Rollback)
             }
+            "copy" => self.parse_copy(),
             "savepoint" => {
                 self.next();
                 Ok(Statement::Savepoint(self.ident()?))
@@ -297,6 +298,108 @@ impl Parser {
             }
             _ => Err(self.unexpected()),
         }
+    }
+
+    fn parse_copy(&mut self) -> Result<Statement> {
+        self.expect_kw("copy")?;
+        let (table, columns, query) = if self.eat(&Token::LParen) {
+            let q = self.parse_query()?;
+            self.expect(&Token::RParen)?;
+            (String::new(), None, Some(Box::new(q)))
+        } else {
+            let t = self.object_name()?;
+            let cols = if self.peek() == &Token::LParen { Some(self.paren_ident_list()?) } else { None };
+            (t, cols, None)
+        };
+        let from = if self.eat_kw("from") {
+            true
+        } else if self.eat_kw("to") {
+            false
+        } else {
+            return Err(self.unexpected());
+        };
+        if from && query.is_some() {
+            return Err(self.unexpected());
+        }
+        if !(self.eat_kw("stdin") && from || self.eat_kw("stdout") && !from) {
+            if matches!(self.peek(), Token::String(_)) || self.at_kw("program") {
+                return Err(PgError::new("0A000", "COPY from/to a server file or program is not supported; use STDIN / STDOUT"));
+            }
+            return Err(self.unexpected());
+        }
+        let mut c = CopyStmt { table, columns, query, from, csv: false, header: false, delimiter: '\t', null: "\\N".into(), quote: '"' };
+        let mut delim_set = false;
+        let mut null_set = false;
+        let str_arg = |p: &mut Self| -> Result<String> {
+            p.eat_kw("as");
+            match p.next() {
+                Token::String(s) => Ok(s),
+                _ => Err(p.unexpected()),
+            }
+        };
+        let paren = self.peek() == &Token::LParen || (self.at_kw("with") && matches!(self.peek_n(1), Token::LParen));
+        if paren {
+            self.eat_kw("with");
+            self.expect(&Token::LParen)?;
+        }
+        loop {
+            if !paren {
+                self.eat_kw("with");
+            }
+            if self.peek() == &Token::Eof || self.peek() == &Token::Semicolon || self.peek() == &Token::RParen {
+                break;
+            }
+            let opt = self.ident()?;
+            match opt.as_str() {
+                "format" => {
+                    let f = self.ident()?;
+                    match f.as_str() {
+                        "csv" => c.csv = true,
+                        "text" => {}
+                        _ => return Err(PgError::new("0A000", format!("COPY format \"{f}\" is not supported"))),
+                    }
+                }
+                "csv" => c.csv = true,
+                "header" => {
+                    c.header = true;
+                    if let Token::Ident(v) = self.peek().clone() {
+                        if matches!(v.as_str(), "true" | "false" | "on" | "off") {
+                            self.next();
+                            c.header = v == "true" || v == "on";
+                        }
+                    }
+                }
+                "delimiter" => {
+                    let s = str_arg(self)?;
+                    c.delimiter = s.chars().next().ok_or_else(|| self.unexpected())?;
+                    delim_set = true;
+                }
+                "null" => {
+                    c.null = str_arg(self)?;
+                    null_set = true;
+                }
+                "quote" => {
+                    c.quote = str_arg(self)?.chars().next().unwrap_or('"');
+                }
+                "escape" | "encoding" => {
+                    str_arg(self)?;
+                }
+                _ => return Err(PgError::new("42601", format!("option \"{opt}\" not recognized"))),
+            }
+            if paren && !self.eat(&Token::Comma) {
+                break;
+            }
+        }
+        if paren {
+            self.expect(&Token::RParen)?;
+        }
+        if c.csv && !delim_set {
+            c.delimiter = ',';
+        }
+        if c.csv && !null_set {
+            c.null = String::new();
+        }
+        Ok(Statement::Copy(Box::new(c)))
     }
 
     /// Transaction modes after BEGIN / SET TRANSACTION; returns the isolation level if given.
