@@ -353,3 +353,59 @@ fn parallel_update_with_in_subquery() {
     update_both(&["update t set note = 'x' where v in (select v from t where id % 3 = 0) returning id, note"], true);
     update_both(&["update t set b = g in (select id % 7 from t where id < 1000)"], true);
 }
+
+const TOP_N_QUERIES: &[&str] = &[
+    "select * from t order by v desc limit 10",
+    "select * from t order by v limit 10",
+    // many ties: equal keys must keep scan order
+    "select id, g from t order by g limit 200",
+    "select id, g from t order by g desc limit 200 offset 37",
+    "select id, a from t order by a nulls first limit 40",
+    "select id, a from t order by a desc nulls last limit 40",
+    "select id, a from t order by a limit 40",
+    "select id, note, b from t order by b, note desc, id limit 25",
+    "select id, v * 2 + 1 as w from t order by w desc limit 7",
+    "select id from t order by v % 13, g desc limit 30",
+    "select id, note from t where g = 42 order by note limit 15",
+    "select id, v from t where v > 100000 order by v limit 5",
+    "select id, v from t order by v limit 100000",
+    "select t.id, d.label from t join d on t.g = d.id order by d.label, t.v desc limit 33",
+    "select id from t order by 10 / (id - 39000) limit 5",
+    "select id, 10 / (id - 39000) from t order by v limit 5",
+];
+
+#[test]
+fn parallel_top_n_matches_sequential() {
+    let mut s = session();
+    table(&mut s);
+    exec(&mut s, "create table d (id int, label text)");
+    let dims: Vec<String> = (0..101).map(|i| format!("({i}, 'lbl{}')", i % 17)).collect();
+    exec(&mut s, &format!("insert into d values {}", dims.join(",")));
+    let check = |s: &mut Session, tag: &str| {
+        for q in TOP_N_QUERIES {
+            set_parallel_workers(Some(1));
+            let seq = flat_or_err(s, q);
+            set_parallel_workers(Some(4));
+            let before = parallel_scans();
+            let par = flat_or_err(s, q);
+            assert!(parallel_scans() > before, "not parallel: {q}");
+            set_parallel_workers(None);
+            assert_eq!(seq, par, "{tag}: {q}");
+        }
+    };
+    check(&mut s, "initial");
+    exec(&mut s, "update t set v = v + 1, a = a * 2 where id % 4 = 0");
+    exec(&mut s, "delete from t where id % 10 = 7");
+    check(&mut s, "after update");
+    exec(&mut s, "begin");
+    exec(&mut s, "update t set g = g + 1000 where id % 3 = 1");
+    exec(&mut s, "delete from t where id % 11 = 2");
+    let q = "select id, g from t order by g desc limit 50";
+    set_parallel_workers(Some(1));
+    let seq = flat_or_err(&mut s, q);
+    set_parallel_workers(Some(4));
+    let par = flat_or_err(&mut s, q);
+    set_parallel_workers(None);
+    assert_eq!(seq, par, "in transaction");
+    exec(&mut s, "rollback");
+}

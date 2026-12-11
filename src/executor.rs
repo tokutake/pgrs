@@ -821,6 +821,11 @@ impl<'a> Executor<'a> {
     /// ORDER BY ... LIMIT: keep only the first `k` rows in sort order (stable,
     /// so the result equals a full stable sort followed by LIMIT/OFFSET).
     fn top_n(&mut self, input: &Plan, keys: &[SortKey], k: usize, off: usize, env: Option<&Env>) -> Result<Vec<Row>> {
+        if env.is_none() && keys.iter().all(|k| par_safe(&k.expr)) {
+            if let Some(rows) = self.par_top_n(input, keys, k, off)? {
+                return Ok(rows);
+            }
+        }
         let mut buf: Vec<(Vec<Value>, Row)> = Vec::new();
         // key of the current k-th row once `buf` has been cut down to k rows
         let mut bound: Option<Vec<Value>> = None;
@@ -3644,6 +3649,119 @@ impl<'a> Executor<'a> {
             }
             Ok(())
         })
+    }
+
+    /// ORDER BY ... LIMIT split among parallel workers: each worker keeps the
+    /// first `k` rows of its slot range in (stable) sort order without
+    /// copying rows that cannot make it, then the per-range survivors are
+    /// concatenated in scan order and stably sorted again. The global first
+    /// `k` rows of a stable sort are among the per-range first `k`, and ties
+    /// keep scan order, so the result equals the sequential `top_n`. None if
+    /// the plan is not safe for workers or the table is small.
+    fn par_top_n(&mut self, input: &Plan, keys: &[SortKey], k: usize, off: usize) -> Result<Option<Vec<Row>>> {
+        {
+            let mut xs: Vec<&BExpr> = keys.iter().map(|k| &k.expr).collect();
+            let src = match input {
+                Plan::Project { input, exprs } => {
+                    xs.extend(exprs.iter());
+                    &**input
+                }
+                p => p,
+            };
+            if let Some(oid) = par_chain(src, &mut xs) {
+                self.prebuild_in_sets(oid, &xs);
+            }
+        }
+        let (src, exprs): (&Plan, Option<&Vec<BExpr>>) = match input {
+            Plan::Project { input, exprs } if exprs.iter().all(par_safe) => (input, Some(exprs)),
+            Plan::Project { .. } => return Ok(None),
+            p => (p, None),
+        };
+        let Some(ps) = par_source(src) else { return Ok(None) };
+        let mask = exprs.map(|x| cols_used(x.iter()));
+        // When the projection only copies columns / constants (it cannot
+        // fail) and every key is one of its outputs, keys come straight from
+        // the scanned row and the projected row is built only for survivors.
+        let direct: Option<Vec<&BExpr>> = match exprs {
+            Some(xs) if xs.iter().all(|x| matches!(x, BExpr::Col { depth: 0, .. } | BExpr::Const(_))) => keys
+                .iter()
+                .map(|key| match &key.expr {
+                    BExpr::Col { depth: 0, idx } => xs.get(*idx),
+                    c @ BExpr::Const(_) => Some(c),
+                    _ => None,
+                })
+                .collect(),
+            _ => None,
+        };
+        struct Part {
+            buf: Vec<(Vec<Value>, Row)>,
+            bound: Option<Vec<Value>>,
+            kv: Vec<Value>,
+            proj: Row,
+        }
+        let nk = keys.len();
+        let ctx = Shared((exprs, direct, keys));
+        let parts = self.par_scan(
+            &ps,
+            mask,
+            || Part { buf: Vec::new(), bound: None, kv: Vec::with_capacity(nk), proj: Vec::new() },
+            |ex, p: &mut Part, r| {
+                let (exprs, direct, keys) = ctx.get();
+                let keys: &[SortKey] = keys;
+                p.kv.clear();
+                let e = Env { row: r, parent: None };
+                let row: &[Value] = match (exprs, direct) {
+                    (Some(_), Some(dk)) => {
+                        for x in dk {
+                            p.kv.push(operand(x, &e).cloned().unwrap_or(Value::Null));
+                        }
+                        r
+                    }
+                    (Some(xs), None) => {
+                        p.proj.clear();
+                        for x in xs.iter() {
+                            let v = match operand(x, &e) {
+                                Some(v) => v.clone(),
+                                None => ex.eval(x, &e)?,
+                            };
+                            p.proj.push(v);
+                        }
+                        ex.push_sort_keys(keys, &p.proj, None, &mut p.kv)?;
+                        &p.proj
+                    }
+                    (None, _) => {
+                        ex.push_sort_keys(keys, r, None, &mut p.kv)?;
+                        r
+                    }
+                };
+                if let Some(b) = &p.bound {
+                    if cmp_keys(keys, &p.kv, b) != Ordering::Less {
+                        return Ok(());
+                    }
+                }
+                let out = match (exprs, direct) {
+                    (Some(xs), Some(_)) => xs.iter().map(|x| operand(x, &e).cloned().unwrap_or(Value::Null)).collect(),
+                    _ => row.to_vec(),
+                };
+                p.buf.push((p.kv.clone(), out));
+                if p.buf.len() >= k.saturating_mul(2).max(64) {
+                    p.buf.sort_by(|(a, _), (b, _)| cmp_keys(keys, a, b));
+                    p.buf.truncate(k);
+                    p.bound = p.buf.last().map(|(kv, _)| kv.clone());
+                }
+                Ok(())
+            },
+        )?;
+        let Some(parts) = parts else { return Ok(None) };
+        let mut all: Vec<(Vec<Value>, Row)> = Vec::new();
+        for mut p in parts {
+            p.buf.sort_by(|(a, _), (b, _)| cmp_keys(keys, a, b));
+            p.buf.truncate(k);
+            all.append(&mut p.buf);
+        }
+        all.sort_by(|(a, _), (b, _)| cmp_keys(keys, a, b));
+        all.truncate(k);
+        Ok(Some(all.into_iter().skip(off).map(|(_, r)| r).collect()))
     }
 
     /// The target rows of an UPDATE, computed by parallel workers: for each
