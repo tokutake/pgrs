@@ -290,6 +290,18 @@ pub fn call(name: &str, a: &[Value], ty: DataType) -> Option<Result<Value>> {
     // internal helpers that deal with NULL themselves
     match name {
         "__array_ctor__" => return Some(Ok(Value::Array(a.to_vec()))),
+        "__bytea_cat__" => {
+            return Some(Ok(match (&a[0], &a[1]) {
+                (Value::Bytes(x), Value::Bytes(y)) => Value::Bytes([x.as_slice(), y.as_slice()].concat()),
+                _ => Value::Null,
+            }))
+        }
+        "__bytea_len__" => {
+            return Some(Ok(match &a[0] {
+                Value::Bytes(x) => Value::Int(x.len() as i64),
+                _ => Value::Null,
+            }))
+        }
         "__array_cat__" => {
             return Some(Ok(match (&a[0], &a[1]) {
                 (Value::Null, x) | (x, Value::Null) if !matches!(x, Value::Array(_)) => Value::Array(vec![Value::Null]),

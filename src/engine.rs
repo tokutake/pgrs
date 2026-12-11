@@ -1158,7 +1158,9 @@ fn assignment_check(col: &Column, src: DataType) -> Result<()> {
         || src == col.ty
         || (src.is_numeric() && col.ty.is_numeric())
         || col.ty.is_string()
-        || (src.is_string() && col.ty.is_string());
+        || (src.is_string() && col.ty.is_string())
+        || (matches!(src, DataType::Date | DataType::Timestamp | DataType::Timestamptz)
+            && matches!(col.ty, DataType::Date | DataType::Timestamp | DataType::Timestamptz));
     if ok {
         Ok(())
     } else {
@@ -1252,7 +1254,7 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
                             let col = &def.columns[targets[k]];
                             let (b, t) = p.bind_expr(e)?;
                             assignment_check(col, t).map_err(|er| er.at_loc(e.start_loc()))?;
-                            let b = if t == DataType::Unknown { p.cast_unknown(b, col.ty)? } else { b };
+                            let b = if t == DataType::Unknown { p.cast_unknown(b, col.ty)? } else { p.assign_coerce(b, t, col.ty)? };
                             br.push(Some(b));
                         }
                         out.push(br);
@@ -1283,7 +1285,16 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
                 for (k, c) in pq.cols.iter().enumerate() {
                     assignment_check(&def.columns[targets[k]], c.ty).map_err(|e| e.at_loc(query_target_loc(q, k)))?;
                 }
-                Src::Query(pq.plan)
+                let mut plan = pq.plan;
+                if pq.cols.iter().enumerate().any(|(k, c)| c.ty != def.columns[targets[k]].ty && c.ty.is_datetime()) {
+                    let mut exprs = Vec::new();
+                    for (k, c) in pq.cols.iter().enumerate() {
+                        let col = BExpr::Col { depth: 0, idx: k };
+                        exprs.push(p.assign_coerce(col, c.ty, def.columns[targets[k]].ty)?);
+                    }
+                    plan = Plan::Project { input: Box::new(plan), exprs };
+                }
+                Src::Query(plan)
             }
         };
         let (re, rc) = if returning.is_empty() {
@@ -1407,7 +1418,7 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
                 } else {
                     let (b, t) = p.bind_expr(e)?;
                     assignment_check(&def.columns[i], t).map_err(|er| er.at_loc(e.start_loc()))?;
-                    if t == DataType::Unknown { p.cast_unknown(b, def.columns[i].ty)? } else { b }
+                    if t == DataType::Unknown { p.cast_unknown(b, def.columns[i].ty)? } else { p.assign_coerce(b, t, def.columns[i].ty)? }
                 };
                 assigns.push((i, b));
             }

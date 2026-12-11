@@ -400,6 +400,10 @@ impl<'a> Planner<'a> {
                 // first argument is a literal field name
                 let field = match &args[0] {
                     Expr::Literal(Value::Text(t), _) => t.to_lowercase(),
+                    Expr::Cast { expr, .. } if matches!(expr.as_ref(), Expr::Literal(Value::Text(_), _)) => match expr.as_ref() {
+                        Expr::Literal(Value::Text(t), _) => t.to_lowercase(),
+                        _ => unreachable!(),
+                    },
                     _ => return Err(bad()),
                 };
                 let (x, xt) = b.remove(1);

@@ -2164,6 +2164,16 @@ impl<'a> Planner<'a> {
     /// Coerce output column `k` of an unknown type (a string literal or
     /// NULL in the select list) to `ty`, folding literals like PostgreSQL
     /// does so that bad input is reported at the literal.
+    /// Assignment cast of a bound expression to a column's type (date and
+    /// time values are plain integers at run time, so conversions are explicit).
+    pub fn assign_coerce(&mut self, b: BExpr, from: DataType, to: DataType) -> Result<BExpr> {
+        if from != to && from.is_datetime() && (to.is_datetime() || to.is_string()) {
+            self.cast_expr(b, from, to)
+        } else {
+            Ok(b)
+        }
+    }
+
     pub fn coerce_output(&mut self, plan: &mut Plan, k: usize, ty: DataType) -> Result<bool> {
         match plan {
             Plan::Project { exprs, .. } => {
