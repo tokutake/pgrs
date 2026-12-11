@@ -13,14 +13,19 @@
 //!   [len u32][crc32 of body u32][body: lsn u64, payload]
 //!
 //! Sinks:
-//!  * `File`: one append-only file in a local data directory (fdatasync).
+//!  * `File`: one file in a local data directory (fdatasync). The file is
+//!    zero-filled ahead of the records in `PREALLOC` steps, so a commit's
+//!    fdatasync writes only data blocks and not the file size (the journal
+//!    commit for the size change roughly doubled the time of each commit).
+//!    Readers stop at the first frame that is not valid, which includes the
+//!    zeroed tail.
 //!  * `Objects`: one create-only object `wal/<first lsn>` per batch. If the
 //!    key already exists, another server wrote that part of the history:
 //!    this server has been superseded as primary ("fenced") and must not
 //!    write again.
 
 use std::fs::File;
-use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -29,6 +34,9 @@ use super::codec::{crc32, Enc};
 use crate::error::{PgError, Result};
 
 pub const WAL_PREFIX: &str = "wal/";
+
+/// Step (bytes) in which the local WAL file is zero-filled ahead.
+pub const PREALLOC: u64 = 1 << 20;
 
 pub fn wal_key(first_lsn: u64) -> String {
     format!("{WAL_PREFIX}{first_lsn:020}")
@@ -59,6 +67,8 @@ struct FlushState {
     failed: Vec<(u64, u64, PgError)>,
     next_lsn: u64,
     file_len: u64,
+    /// Length of the local file, records plus the zeroed tail.
+    alloc_len: u64,
     segments: Vec<Segment>,
 }
 
@@ -122,8 +132,28 @@ pub fn parse_frames(data: &[u8]) -> (Vec<(u64, &[u8])>, usize) {
     (out, pos)
 }
 
+/// Zero-fill the local WAL file so that it covers `end` bytes, and make the
+/// new length durable before records are written into it.
+fn preallocate(f: &File, io: &mut FlushState, end: u64) -> std::io::Result<()> {
+    if end <= io.alloc_len {
+        return Ok(());
+    }
+    let target = end.div_ceil(PREALLOC) * PREALLOC;
+    // the part past the last record may hold a torn write: clear it too
+    let from = io.file_len;
+    let zeros = vec![0u8; (target - from) as usize];
+    f.write_all_at(&zeros, from)?;
+    f.sync_all()?;
+    io.alloc_len = target;
+    Ok(())
+}
+
 impl WalFlusher {
     pub fn new(sink: WalSink, next_lsn: u64, file_len: u64, segments: Vec<Segment>) -> WalFlusher {
+        let alloc_len = match &sink {
+            WalSink::File(f) => f.metadata().map(|m| m.len()).unwrap_or(file_len).max(file_len),
+            WalSink::Objects(_) => 0,
+        };
         WalFlusher {
             sink,
             pending: Mutex::new(Vec::new()),
@@ -131,7 +161,7 @@ impl WalFlusher {
             fenced: AtomicBool::new(false),
             last_lsn: AtomicU64::new(next_lsn - 1),
             segment_count: AtomicUsize::new(segments.len()),
-            io: Mutex::new(FlushState { resolved: 0, failed: Vec::new(), next_lsn, file_len, segments }),
+            io: Mutex::new(FlushState { resolved: 0, failed: Vec::new(), next_lsn, file_len, alloc_len, segments }),
         }
     }
 
@@ -187,11 +217,15 @@ impl WalFlusher {
         let last_lsn = first_lsn + batch.len() as u64 - 1;
         match &self.sink {
             WalSink::File(f) => {
-                let r = (&*f).write_all(&buf).and_then(|_| f.sync_data());
+                let end = io.file_len + buf.len() as u64;
+                let r = preallocate(f, io, end)
+                    .and_then(|_| f.write_all_at(&buf, io.file_len))
+                    .and_then(|_| f.sync_data());
                 if let Err(e) = r {
                     // cut off whatever part of the batch made it, so later
                     // batches start at a record boundary
-                    let _ = f.set_len(io.file_len);
+                    let _ = f.set_len(io.file_len).and_then(|_| f.sync_all());
+                    io.alloc_len = io.file_len;
                     return Err(e.into());
                 }
                 io.file_len += buf.len() as u64;
@@ -236,6 +270,7 @@ impl WalFlusher {
         match &self.sink {
             WalSink::File(f) => {
                 if io.next_lsn - 1 <= redo_lsn {
+                    io.alloc_len = 0;
                     f.set_len(0)?;
                     f.sync_all()?;
                     io.file_len = 0;
