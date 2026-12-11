@@ -244,7 +244,7 @@ impl Storage {
             attempt += 1;
             let (mut s, wal, replayed, had_control) = Storage::load(store.clone(), false)?;
             let sink = match store.local_dir() {
-                Some(dir) => WalSink::File(OpenOptions::new().create(true).append(true).open(dir.join(WAL_FILE))?),
+                Some(dir) => WalSink::File(OpenOptions::new().create(true).read(true).write(true).open(dir.join(WAL_FILE))?),
                 None => WalSink::Objects(store.clone()),
             };
             s.wal_size = wal.file_len;

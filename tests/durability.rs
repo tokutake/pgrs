@@ -167,3 +167,72 @@ fn in_memory_vacuum_reclaims_slots() {
     assert_eq!(err(&mut s, "insert into t values (2, 0)").code, "23505");
     assert_eq!(flat(&mut s, "select v from t where id = 2"), vec!["12000"]);
 }
+
+/// The local WAL file is zero-filled ahead of the records. Commits that
+/// cross the end of the zeroed part, restarts, a torn record inside the
+/// zeroed tail and a checkpoint (which empties the file) all keep every
+/// committed row and nothing else.
+#[test]
+fn preallocated_wal_tail() {
+    use pgrs::storage::wal::{parse_frames, PREALLOC};
+    let dir = tempdir("prealloc");
+    let wal = dir.join("pg_wal");
+    let valid_end = || {
+        let data = std::fs::read(&wal).unwrap();
+        let (_, end) = parse_frames(&data);
+        (end as u64, data.len() as u64)
+    };
+    let mut expect = 0i64;
+    {
+        let engine = Engine::open(&dir).unwrap();
+        let mut s = Session::new(engine.clone());
+        exec(&mut s, "create table t (x int, pad text)");
+        // about 3 * PREALLOC of records, one commit each
+        let pad = "p".repeat(2000);
+        let mut i = 0;
+        while valid_end().0 < 3 * PREALLOC {
+            exec(&mut s, &format!("insert into t values ({i}, '{pad}')"));
+            expect += i;
+            i += 1;
+        }
+        let (end, len) = valid_end();
+        assert!(len >= end && len % PREALLOC == 0, "end {end} len {len}");
+        assert!(len > end, "the tail past the records is zeroed ahead");
+        std::mem::forget(s);
+    }
+    {
+        let engine = Engine::open(&dir).unwrap();
+        let mut s = Session::new(engine.clone());
+        assert_eq!(val(&mut s, "select sum(x) from t"), expect.to_string());
+        exec(&mut s, "insert into t values (1000000, 'a')");
+        expect += 1000000;
+        std::mem::forget(s);
+    }
+    // a torn record right after the last one, inside the zeroed tail
+    let (end, len) = valid_end();
+    assert!(len > end);
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new().write(true).open(&wal).unwrap();
+        f.write_all_at(&[200, 0, 0, 0, 1, 2, 3, 4, 9, 9], end).unwrap();
+    }
+    {
+        let engine = Engine::open(&dir).unwrap();
+        let mut s = Session::new(engine.clone());
+        assert_eq!(val(&mut s, "select sum(x) from t"), expect.to_string());
+        exec(&mut s, "insert into t values (5, 'b')");
+        expect += 5;
+        assert_eq!(valid_end().1 % PREALLOC, 0);
+        drop(s);
+        engine.checkpoint().unwrap();
+        let mut s = Session::new(engine.clone());
+        exec(&mut s, "insert into t values (7, 'c')");
+        expect += 7;
+        std::mem::forget(s);
+    }
+    let engine = Engine::open(&dir).unwrap();
+    let mut s = Session::new(engine);
+    assert_eq!(val(&mut s, "select sum(x) from t"), expect.to_string());
+    assert_eq!(val(&mut s, "select count(*) from t where pad in ('a', 'b', 'c')"), "3");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
