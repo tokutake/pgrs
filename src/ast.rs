@@ -43,6 +43,13 @@ pub enum Statement {
     AlterTable { table: String, action: AlterAction },
     Truncate { tables: Vec<String> },
     Begin,
+    /// BEGIN / START TRANSACTION with an ISOLATION LEVEL
+    BeginIso { start: bool, level: String },
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackTo(String),
+    /// SET TRANSACTION ISOLATION LEVEL ...
+    SetTransaction { level: String },
     /// START TRANSACTION (same as BEGIN, different command tag)
     StartTransaction,
     Commit,
@@ -124,6 +131,8 @@ pub struct Update {
     pub assignment_locs: Vec<Loc>,
     pub selection: Option<Expr>,
     pub returning: Vec<SelectItem>,
+    /// UPDATE ... FROM list
+    pub from: Vec<TableRef>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +142,8 @@ pub struct Delete {
     pub alias: Option<String>,
     pub selection: Option<Expr>,
     pub returning: Vec<SelectItem>,
+    /// DELETE ... USING list
+    pub using: Vec<TableRef>,
 }
 
 /// A full query: set operations + ORDER BY / LIMIT / OFFSET.
@@ -144,6 +155,8 @@ pub struct Query {
     pub order_by: Vec<OrderByItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    /// FOR UPDATE / FOR SHARE ...
+    pub lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

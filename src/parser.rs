@@ -219,8 +219,12 @@ impl Parser {
                 } else {
                     let _ = self.eat_kw("transaction") || self.eat_kw("work");
                 }
-                self.skip_to_end();
-                Ok(if start { Statement::StartTransaction } else { Statement::Begin })
+                let level = self.parse_tx_modes()?;
+                Ok(match level {
+                    Some(level) => Statement::BeginIso { start, level },
+                    None if start => Statement::StartTransaction,
+                    None => Statement::Begin,
+                })
             }
             "commit" | "end" => {
                 self.next();
@@ -232,10 +236,36 @@ impl Parser {
                 self.next();
                 self.eat_kw("transaction");
                 self.eat_kw("work");
+                if self.eat_kw("to") {
+                    self.eat_kw("savepoint");
+                    return Ok(Statement::RollbackTo(self.ident()?));
+                }
                 Ok(Statement::Rollback)
+            }
+            "savepoint" => {
+                self.next();
+                Ok(Statement::Savepoint(self.ident()?))
+            }
+            "release" => {
+                self.next();
+                self.eat_kw("savepoint");
+                Ok(Statement::ReleaseSavepoint(self.ident()?))
             }
             "set" => {
                 self.next();
+                if self.at_kw("transaction") {
+                    self.next();
+                    return match self.parse_tx_modes()? {
+                        Some(level) => Ok(Statement::SetTransaction { level }),
+                        None => Ok(Statement::Empty),
+                    };
+                }
+                if self.eat_kws(&["session", "characteristics", "as", "transaction"]) {
+                    return Ok(match self.parse_tx_modes()? {
+                        Some(level) => Statement::Set { name: "default_transaction_isolation".into(), value: level },
+                        None => Statement::Empty,
+                    });
+                }
                 self.eat_kw("session");
                 self.eat_kw("local");
                 let name = self.object_name()?;
@@ -267,6 +297,35 @@ impl Parser {
             }
             _ => Err(self.unexpected()),
         }
+    }
+
+    /// Transaction modes after BEGIN / SET TRANSACTION; returns the isolation level if given.
+    fn parse_tx_modes(&mut self) -> Result<Option<String>> {
+        let mut level = None;
+        loop {
+            if self.eat_kws(&["isolation", "level"]) {
+                let l = if self.eat_kws(&["read", "committed"]) {
+                    "read committed"
+                } else if self.eat_kws(&["read", "uncommitted"]) {
+                    "read uncommitted"
+                } else if self.eat_kws(&["repeatable", "read"]) {
+                    "repeatable read"
+                } else if self.eat_kw("serializable") {
+                    "serializable"
+                } else {
+                    return Err(self.unexpected());
+                };
+                level = Some(l.to_string());
+            } else if self.eat_kws(&["read", "only"]) || self.eat_kws(&["read", "write"]) || self.eat_kws(&["not", "deferrable"]) || self.eat_kw("deferrable") {
+            } else {
+                break;
+            }
+            self.eat(&Token::Comma);
+        }
+        if self.peek() != &Token::Eof && self.peek() != &Token::Semicolon {
+            return Err(self.unexpected());
+        }
+        Ok(level)
     }
 
     fn skip_to_end(&mut self) {
@@ -707,6 +766,15 @@ impl Parser {
                 break;
             }
         }
+        let mut from = Vec::new();
+        if self.eat_kw("from") {
+            loop {
+                from.push(self.parse_table_ref()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
         let selection = if self.eat_kw("where") {
             Some(self.parse_expr()?)
         } else {
@@ -721,6 +789,7 @@ impl Parser {
             assignment_locs,
             selection,
             returning,
+            from,
         }))
     }
 
@@ -731,6 +800,15 @@ impl Parser {
         let table_loc = self.here();
         let table = self.object_name()?;
         let alias = self.parse_opt_alias()?;
+        let mut using = Vec::new();
+        if self.eat_kw("using") {
+            loop {
+                using.push(self.parse_table_ref()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+        }
         let selection = if self.eat_kw("where") {
             Some(self.parse_expr()?)
         } else {
@@ -743,6 +821,7 @@ impl Parser {
             alias,
             selection,
             returning,
+            using,
         }))
     }
 
@@ -798,8 +877,26 @@ impl Parser {
         }
         let mut limit = None;
         let mut offset = None;
+        let mut lock = false;
         loop {
-            if self.eat_kw("limit") {
+            if self.at_kw("for") {
+                self.next();
+                if self.eat_kws(&["no", "key"]) {
+                    self.expect_kw("update")?;
+                } else if self.eat_kw("key") {
+                    self.expect_kw("share")?;
+                } else if !(self.eat_kw("update") || self.eat_kw("share")) {
+                    return Err(self.unexpected());
+                }
+                if self.eat_kw("of") {
+                    self.object_name()?;
+                    while self.eat(&Token::Comma) {
+                        self.object_name()?;
+                    }
+                }
+                let _ = self.eat_kw("nowait") || self.eat_kws(&["skip", "locked"]);
+                lock = true;
+            } else if self.eat_kw("limit") {
                 if self.eat_kw("all") {
                     limit = None;
                 } else {
@@ -828,6 +925,7 @@ impl Parser {
             order_by,
             limit,
             offset,
+            lock,
         })
     }
 
@@ -1136,6 +1234,7 @@ impl Parser {
                 order_by: vec![],
                 limit: None,
                 offset: None,
+                lock: false,
             };
             return Ok(TableRef::Subquery { query: Box::new(q), alias: alias.unwrap(), column_aliases, lateral: false });
         }

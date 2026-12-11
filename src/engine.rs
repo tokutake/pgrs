@@ -192,6 +192,8 @@ pub struct Session {
     pub notices: Vec<(String, String)>,
     /// Last value returned by nextval() per sequence in this session.
     currvals: std::collections::HashMap<String, i64>,
+    /// Open savepoints of the current transaction block.
+    savepoints: Vec<(String, (usize, usize))>,
 }
 
 /// Describe result: parameter types and output columns.
@@ -233,7 +235,7 @@ fn default_settings() -> BTreeMap<String, String> {
 
 impl Session {
     pub fn new(engine: Arc<Engine>) -> Session {
-        let mut s = Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default() };
+        let mut s = Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default(), savepoints: Vec::new() };
         s.sync_role_settings();
         s
     }
@@ -281,7 +283,7 @@ impl Session {
         // Several statements in one query string run in one implicit transaction.
         let implicit = !self.in_block
             && stmts.len() > 1
-            && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback));
+            && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::StartTransaction | Statement::BeginIso { .. } | Statement::Commit | Statement::Rollback));
         if implicit {
             let tx = self.engine.lock().begin();
             self.tx = Some(tx);
@@ -301,6 +303,7 @@ impl Session {
         if implicit {
             self.in_block = false;
             self.failed = false;
+            self.end_block_state();
             if let Some(tx) = self.tx.take() {
                 let mut st = self.engine.lock();
                 if ok {
@@ -315,18 +318,82 @@ impl Session {
         out
     }
 
+    /// Per-block state that ends with COMMIT / ROLLBACK.
+    fn end_block_state(&mut self) {
+        self.savepoints.clear();
+        let d = self.settings.get("default_transaction_isolation").cloned().unwrap_or_else(|| "read committed".into());
+        self.settings.insert("transaction_isolation".into(), d);
+    }
+
     /// Execute one parsed statement with parameters.
     pub fn run_statement(&mut self, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
         self.notices.clear();
         match stmt {
-            Statement::Begin | Statement::StartTransaction => {
+            Statement::Begin | Statement::StartTransaction | Statement::BeginIso { .. } => {
+                let (start, level) = match stmt {
+                    Statement::BeginIso { start, level } => (*start, Some(level.as_str())),
+                    Statement::StartTransaction => (true, None),
+                    _ => (false, None),
+                };
                 if self.in_block {
                     self.notices.push(("WARNING".into(), "there is already a transaction in progress".into()));
                 } else {
-                    self.tx = Some(self.engine.lock().begin());
+                    let mut tx = self.engine.lock().begin();
+                    let lv = level.map(|l| l.to_string()).unwrap_or_else(|| self.settings.get("default_transaction_isolation").cloned().unwrap_or_default());
+                    tx.repeatable = lv == "repeatable read" || lv == "serializable";
+                    self.settings.insert("transaction_isolation".into(), if lv.is_empty() { "read committed".into() } else { lv });
+                    self.tx = Some(tx);
                     self.in_block = true;
+                    self.savepoints.clear();
                 }
-                return Ok(QueryResult::command(if matches!(stmt, Statement::Begin) { "BEGIN" } else { "START TRANSACTION" }));
+                return Ok(QueryResult::command(if start { "START TRANSACTION" } else { "BEGIN" }));
+            }
+            Statement::Savepoint(name) => {
+                if !self.in_block {
+                    return Err(PgError::new("25P01", "SAVEPOINT can only be used in transaction blocks"));
+                }
+                if self.failed {
+                    return Err(PgError::new("25P02", "current transaction is aborted, commands ignored until end of transaction block"));
+                }
+                let mark = self.engine.lock().savepoint_mark(self.tx.as_ref().unwrap());
+                self.savepoints.push((name.clone(), mark));
+                return Ok(QueryResult::command("SAVEPOINT"));
+            }
+            Statement::ReleaseSavepoint(name) | Statement::RollbackTo(name) => {
+                if !self.in_block {
+                    let what = if matches!(stmt, Statement::RollbackTo(_)) { "ROLLBACK TO SAVEPOINT" } else { "RELEASE SAVEPOINT" };
+                    return Err(PgError::new("25P01", format!("{what} can only be used in transaction blocks")));
+                }
+                let Some(pos) = self.savepoints.iter().rposition(|(n, _)| n == name) else {
+                    return Err(PgError::new("3B001", format!("savepoint \"{name}\" does not exist")));
+                };
+                if matches!(stmt, Statement::RollbackTo(_)) {
+                    let mark = self.savepoints[pos].1;
+                    self.savepoints.truncate(pos + 1);
+                    let mut tx = self.tx.take().unwrap();
+                    self.engine.lock().rollback_to_mark(&mut tx, mark);
+                    self.tx = Some(tx);
+                    self.failed = false;
+                    return Ok(QueryResult::command("ROLLBACK"));
+                }
+                self.savepoints.truncate(pos);
+                return Ok(QueryResult::command("RELEASE"));
+            }
+            Statement::SetTransaction { level } => {
+                if !self.in_block {
+                    self.notices.push(("WARNING".into(), "SET TRANSACTION can only be used in transaction blocks".into()));
+                    return Ok(QueryResult::command("SET"));
+                }
+                if self.failed {
+                    return Err(PgError::new("25P02", "current transaction is aborted, commands ignored until end of transaction block"));
+                }
+                let tx = self.tx.as_mut().unwrap();
+                if tx.iso_snap.is_some() || tx.wrote || tx.cid > 0 {
+                    return Err(PgError::new("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query"));
+                }
+                tx.repeatable = level == "repeatable read" || level == "serializable";
+                self.settings.insert("transaction_isolation".into(), level.clone());
+                return Ok(QueryResult::command("SET"));
             }
             Statement::Commit | Statement::Rollback => {
                 let is_commit = matches!(stmt, Statement::Commit);
@@ -337,6 +404,7 @@ impl Session {
                 let failed = self.failed;
                 self.in_block = false;
                 self.failed = false;
+                self.end_block_state();
                 let tx = self.tx.take().unwrap();
                 let mut st = self.engine.lock();
                 if is_commit && !failed {
@@ -361,8 +429,15 @@ impl Session {
                 let name = name.to_lowercase();
                 if name == "transaction_isolation" || name == "default_transaction_isolation" {
                     let lv = v.to_lowercase();
-                    if lv != "read committed" && lv != "readcommitted" {
-                        self.notices.push(("NOTICE".into(), format!("isolation level \"{v}\" is not supported yet; using read committed")));
+                    if !matches!(lv.as_str(), "read committed" | "read uncommitted" | "repeatable read" | "serializable" | "default") {
+                        return Err(PgError::new("22023", format!("invalid value for parameter \"{name}\": \"{v}\"")));
+                    }
+                    let lv = if lv == "default" || lv == "read uncommitted" { "read committed".to_string() } else { lv };
+                    if name == "default_transaction_isolation" {
+                        self.settings.insert(name, lv);
+                    } else if let Some(tx) = self.tx.as_mut().filter(|_| self.in_block) {
+                        tx.repeatable = lv == "repeatable read" || lv == "serializable";
+                        self.settings.insert(name, lv);
                     }
                     return Ok(QueryResult::command("SET"));
                 }
@@ -396,7 +471,9 @@ impl Session {
         let autocommit = !self.in_block;
         if autocommit {
             if let Statement::Select(q) = stmt {
-                if let Some(r) = self.read_only_select(q, params) {
+                if q.lock {
+                    // row locks need a real transaction
+                } else if let Some(r) = self.read_only_select(q, params) {
                     return r;
                 }
             }
@@ -460,6 +537,9 @@ impl Session {
         loop {
             let mut st = self.engine.lock();
             st.start_statement(tx);
+            if tx.repeatable && tx.iso_snap.is_none() {
+                st.fix_isolation_snapshot(tx);
+            }
             let mut notices = Vec::new();
             let r = exec_statement(&mut st, tx, stmt, params, &mut notices);
             match r {
@@ -595,6 +675,32 @@ fn notice(n: &mut Vec<(String, String)>, msg: String) {
 }
 
 /// Execute one statement inside a transaction while holding the storage lock.
+/// SELECT ... FOR UPDATE: lock the rows the (single-table) query reads.
+fn lock_selected_rows(st: &mut Storage, tx: &mut Transaction, q: &crate::ast::Query, params: &[Value]) -> Result<()> {
+    use crate::ast::{SetExpr, TableRef};
+    let unsupported = || PgError::new("0A000", "FOR UPDATE is only supported for queries on a single table");
+    let SetExpr::Select(sel) = &q.body else { return Err(unsupported()) };
+    let [TableRef::Table { name, alias, .. }] = sel.from.as_slice() else { return Err(unsupported()) };
+    if !sel.group_by.is_empty() || sel.having.is_some() || !matches!(sel.distinct, crate::ast::Distinct::None) {
+        return Err(PgError::new("0A000", "FOR UPDATE is not allowed with GROUP BY, HAVING or DISTINCT"));
+    }
+    let def = st.table(name).cloned().ok_or_else(|| PgError::new("42P01", format!("relation \"{name}\" does not exist")))?;
+    let plan = {
+        let mut p = Planner::new(st);
+        p.param_types = vec![DataType::Unknown; params.len()];
+        p.plan_modify_scan(name, alias.as_deref(), &[], sel.selection.as_ref())?.0
+    };
+    let mut ex = Executor::new(st, tx, params);
+    let rows = ex.exec(&plan, None)?;
+    drop(ex);
+    let ncols = def.columns.len();
+    for row in &rows {
+        let tid = row[ncols].as_i64().unwrap() as u64;
+        st.lock_row(tx, def.oid, tid)?;
+    }
+    Ok(())
+}
+
 fn exec_select(st: &Storage, tx: &mut Transaction, q: &crate::ast::Query, params: &[Value]) -> Result<QueryResult> {
     let pq = {
         let mut p = Planner::new(st);
@@ -620,7 +726,12 @@ fn exec_statement(
         }
     }
     match stmt {
-        Statement::Select(q) => exec_select(st, tx, q, params),
+        Statement::Select(q) => {
+            if q.lock {
+                lock_selected_rows(st, tx, q, params)?;
+            }
+            exec_select(st, tx, q, params)
+        }
         Statement::Insert(ins) => exec_insert(st, tx, ins, params),
         Statement::Update(up) => exec_update(st, tx, up, params),
         Statement::Delete(del) => exec_delete(st, tx, del, params),
@@ -679,11 +790,11 @@ fn exec_statement(
             let plan = match inner.as_ref() {
                 Statement::Select(q) => p.plan_query(q)?.plan,
                 Statement::Update(u) => {
-                    let (plan, _) = p.plan_modify_scan(&u.table, u.alias.as_deref(), u.selection.as_ref())?;
+                    let (plan, _) = p.plan_modify_scan(&u.table, u.alias.as_deref(), &u.from, u.selection.as_ref())?;
                     Plan::Project { input: Box::new(plan), exprs: vec![] }
                 }
                 Statement::Delete(d) => {
-                    let (plan, _) = p.plan_modify_scan(&d.table, d.alias.as_deref(), d.selection.as_ref())?;
+                    let (plan, _) = p.plan_modify_scan(&d.table, d.alias.as_deref(), &d.using, d.selection.as_ref())?;
                     plan
                 }
                 _ => return Err(PgError::new("0A000", "EXPLAIN is only supported for SELECT, UPDATE and DELETE")),
@@ -710,7 +821,7 @@ fn exec_statement(
                 tag: "EXPLAIN".into(),
             })
         }
-        Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
+        Statement::Begin | Statement::StartTransaction | Statement::BeginIso { .. } | Statement::Savepoint(_) | Statement::ReleaseSavepoint(_) | Statement::RollbackTo(_) | Statement::SetTransaction { .. } | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
             Err(PgError::internal("unexpected utility statement"))
         }
     }
@@ -969,7 +1080,7 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
     let (plan, assigns, ret_exprs, ret_cols) = {
         let mut p = Planner::new(st);
         p.param_types = vec![DataType::Unknown; params.len()];
-        let (plan, scope) = p.plan_modify_scan(&up.table, up.alias.as_deref(), up.selection.as_ref())?;
+        let (plan, scope) = p.plan_modify_scan(&up.table, up.alias.as_deref(), &up.from, up.selection.as_ref())?;
         p.push_scope(scope);
         let r = (|| {
             let mut assigns = Vec::new();
@@ -1022,6 +1133,11 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
     };
     let snap = ex.snap.clone();
     drop(ex);
+    if !up.from.is_empty() {
+        // a target row joined to several FROM rows is updated once
+        let mut seen = std::collections::HashSet::new();
+        updates.retain(|(tid, _)| seen.insert(*tid));
+    }
     let count = updates.len();
     if ret_exprs.is_empty() {
         for (tid, newv) in updates.drain(..) {
@@ -1057,7 +1173,7 @@ fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[V
     let (plan, ret_exprs, ret_cols) = {
         let mut p = Planner::new(st);
         p.param_types = vec![DataType::Unknown; params.len()];
-        let (plan, scope) = p.plan_modify_scan(&del.table, del.alias.as_deref(), del.selection.as_ref())?;
+        let (plan, scope) = p.plan_modify_scan(&del.table, del.alias.as_deref(), &del.using, del.selection.as_ref())?;
         p.push_scope(scope);
         let r = if returning.is_empty() { Ok((vec![], vec![])) } else { bind_returning(&mut p, &returning) };
         p.pop_scope();
@@ -1069,6 +1185,12 @@ fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[V
     let snap = ex.snap.clone();
     drop(ex);
     let ncols = def.columns.len();
+    let rows = if del.using.is_empty() {
+        rows
+    } else {
+        let mut seen = std::collections::HashSet::new();
+        rows.into_iter().filter(|r| seen.insert(r[ncols].as_i64().unwrap())).collect()
+    };
     for row in &rows {
         let tid = row[ncols].as_i64().unwrap() as u64;
         st.delete(tx, def.oid, tid)?;

@@ -167,6 +167,9 @@ impl Transaction {
             touched_sequences: HashSet::new(),
             wrote: false,
             currvals: HashMap::new(),
+            repeatable: false,
+            iso_snap: None,
+            locked: Vec::new(),
         }
     }
 }
@@ -183,7 +186,15 @@ pub struct Transaction {
     pub wrote: bool,
     /// Session-level currval() state, carried in by the session.
     pub currvals: HashMap<String, i64>,
+    /// REPEATABLE READ / SERIALIZABLE: one snapshot for the whole transaction.
+    pub repeatable: bool,
+    pub iso_snap: Option<(Xid, Vec<Xid>)>,
+    /// Rows locked by SELECT ... FOR UPDATE.
+    pub locked: Vec<(Oid, Tid)>,
 }
+
+/// `cmax` of a tuple that is only row-locked (not deleted) by its `xmax`.
+pub const LOCK_CMAX: Cid = Cid::MAX;
 
 pub struct Relation {
     pub def: TableDef,
@@ -467,10 +478,26 @@ impl Storage {
             touched_sequences: HashSet::new(),
             wrote: false,
             currvals: HashMap::new(),
+            repeatable: false,
+            iso_snap: None,
+            locked: Vec::new(),
         }
     }
 
+    /// Fix the transaction-wide snapshot of a REPEATABLE READ transaction.
+    pub fn fix_isolation_snapshot(&self, tx: &mut Transaction) {
+        let s = self.snapshot_now(tx);
+        tx.iso_snap = Some((s.xmax, s.active));
+    }
+
     pub fn snapshot(&self, tx: &Transaction) -> Snapshot {
+        if let Some((xmax, active)) = &tx.iso_snap {
+            return Snapshot { xid: tx.xid, cid: tx.cid, xmax: *xmax, active: active.clone() };
+        }
+        self.snapshot_now(tx)
+    }
+
+    fn snapshot_now(&self, tx: &Transaction) -> Snapshot {
         Snapshot {
             xid: tx.xid,
             cid: tx.cid,
@@ -582,6 +609,15 @@ impl Storage {
 
     /// Second half of a commit: make the transaction visible.
     pub fn commit_finish(&mut self, tx: Transaction) {
+        // row locks end with the transaction
+        for (oid, tid) in &tx.locked {
+            if let Some(t) = self.relations.get_mut(oid).and_then(|r| r.heap.tuples.get_mut(tid)) {
+                if t.xmax == tx.xid && t.cmax == LOCK_CMAX {
+                    t.xmax = INVALID_XID;
+                    t.cmax = 0;
+                }
+            }
+        }
         self.clog.set(tx.xid, TxStatus::Committed);
         self.active.remove(&tx.xid);
         self.waiting.remove(&tx.xid);
@@ -911,14 +947,14 @@ impl Storage {
         };
         match status {
             Some((x, TxStatus::InProgress)) => return Err(PgError::wait_for(x)),
-            Some((_, TxStatus::Committed)) => return Err(PgError::retry()),
+            Some((_, TxStatus::Committed)) => return Err(conflict_error(tx)),
             _ => {}
         }
         let cid = tx.cid;
         let xid = tx.xid;
         let rel = self.rel_mut(oid)?;
         let t = rel.heap.tuples.get_mut(&tid).unwrap();
-        if t.xmax == xid {
+        if t.xmax == xid && t.cmax != LOCK_CMAX {
             // already deleted by this transaction in an earlier command
             return Ok(());
         }
@@ -931,6 +967,49 @@ impl Storage {
         tx.wrote = true;
         self.dead_tuples += 1;
         Ok(())
+    }
+
+    /// SELECT ... FOR UPDATE: lock a row until the end of the transaction.
+    /// Other writers (and lockers) of the row wait for this transaction.
+    pub fn lock_row(&mut self, tx: &mut Transaction, oid: Oid, tid: Tid) -> Result<()> {
+        let status = {
+            let rel = self.rel(oid)?;
+            let t = rel.heap.tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
+            if t.xmax == INVALID_XID || t.xmax == tx.xid {
+                None
+            } else {
+                Some((t.xmax, self.clog.get(t.xmax)))
+            }
+        };
+        match status {
+            Some((x, TxStatus::InProgress)) => return Err(PgError::wait_for(x)),
+            Some((_, TxStatus::Committed)) => return Err(conflict_error(tx)),
+            _ => {}
+        }
+        let xid = tx.xid;
+        let rel = self.rel_mut(oid)?;
+        let t = rel.heap.tuples.get_mut(&tid).unwrap();
+        if t.xmax == xid {
+            return Ok(());
+        }
+        tx.undo.push(UndoOp::SetXmax { oid, tid, old_xmax: t.xmax, old_cmax: t.cmax });
+        t.xmax = xid;
+        t.cmax = LOCK_CMAX;
+        tx.locked.push((oid, tid));
+        Ok(())
+    }
+
+    /// Roll the transaction back to a savepoint mark.
+    pub fn savepoint_mark(&self, tx: &Transaction) -> (usize, usize) {
+        (tx.undo.len(), tx.redo.len())
+    }
+
+    pub fn rollback_to_mark(&mut self, tx: &mut Transaction, mark: (usize, usize)) {
+        while tx.undo.len() > mark.0 {
+            let op = tx.undo.pop().unwrap();
+            self.apply_undo(op);
+        }
+        tx.redo.truncate(mark.1);
     }
 
     /// heap_update: delete the old version and insert the new one.
@@ -1602,4 +1681,12 @@ pub fn row_description(def: &TableDef, values: &[Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn conflict_error(tx: &Transaction) -> PgError {
+    if tx.repeatable {
+        PgError::new("40001", "could not serialize access due to concurrent update")
+    } else {
+        PgError::retry()
+    }
 }

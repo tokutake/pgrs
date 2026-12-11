@@ -1654,9 +1654,13 @@ impl<'a> Planner<'a> {
                 self.plan_table_ref(t)?
             };
             lateral_flags.push(lateral);
-            if with_tid {
+            let mut s = s;
+            if with_tid && items.is_empty() {
                 if let Plan::SeqScan { with_tid, .. } = &mut p {
                     *with_tid = true;
+                    // the row id follows the table's columns (hidden from `*`)
+                    let t = s.cols.first().and_then(|c| c.table.clone());
+                    s.cols.push(ColInfo::new(t, "ctid".to_string(), DataType::Int8));
                 }
             }
             items.push((p, s));
@@ -2133,9 +2137,10 @@ impl<'a> Planner<'a> {
 
     /// Plan a scan of one table (with optional WHERE) producing rows with a
     /// trailing tid column. Used by UPDATE and DELETE.
-    pub fn plan_modify_scan(&mut self, table: &str, alias: Option<&str>, selection: Option<&Expr>) -> Result<(Plan, Scope)> {
-        let tref = TableRef::Table { name: table.to_string(), alias: alias.map(|s| s.to_string()), loc: Loc::none() };
-        let (plan, scope) = self.plan_from_where(std::slice::from_ref(&tref), selection, true)?;
+    pub fn plan_modify_scan(&mut self, table: &str, alias: Option<&str>, extra: &[TableRef], selection: Option<&Expr>) -> Result<(Plan, Scope)> {
+        let mut from = vec![TableRef::Table { name: table.to_string(), alias: alias.map(|s| s.to_string()), loc: Loc::none() }];
+        from.extend(extra.iter().cloned());
+        let (plan, scope) = self.plan_from_where(&from, selection, true)?;
         Ok((plan, scope))
     }
 }
