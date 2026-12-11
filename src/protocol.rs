@@ -89,6 +89,37 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
     Ok(())
 }
 
+/// Bytes of DataRow messages gathered before they are passed to the writer.
+const DATA_ROW_CHUNK: usize = 64 * 1024;
+
+/// Append one DataRow ('D') message for `row` to `out`.
+fn encode_data_row(out: &mut Vec<u8>, row: &[Value], types: &[DataType], binary: &[bool]) {
+    let start = out.len();
+    out.push(b'D');
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&(row.len() as i16).to_be_bytes());
+    for (i, v) in row.iter().enumerate() {
+        if v.is_null() {
+            out.extend_from_slice(&(-1i32).to_be_bytes());
+            continue;
+        }
+        let ty = types.get(i).copied().unwrap_or(DataType::Text);
+        if binary.get(i).copied().unwrap_or(false) {
+            let bytes = encode_binary(v, ty);
+            out.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+            out.extend_from_slice(&bytes);
+            continue;
+        }
+        let at = out.len();
+        out.extend_from_slice(&[0; 4]);
+        v.write_text_typed(ty, out);
+        let n = (out.len() - at - 4) as i32;
+        out[at..at + 4].copy_from_slice(&n.to_be_bytes());
+    }
+    let len = (out.len() - start - 1) as i32;
+    out[start + 1..start + 5].copy_from_slice(&len.to_be_bytes());
+}
+
 /// Outgoing message builder.
 struct Msg {
     tag: u8,
@@ -114,10 +145,6 @@ impl Msg {
     fn cstr(&mut self, s: &str) -> &mut Self {
         self.body.extend_from_slice(s.as_bytes());
         self.body.push(0);
-        self
-    }
-    fn bytes(&mut self, b: &[u8]) -> &mut Self {
-        self.body.extend_from_slice(b);
         self
     }
 }
@@ -194,7 +221,7 @@ impl Connection {
     fn new(engine: Arc<Engine>, stream: TcpStream) -> std::io::Result<Self> {
         stream.set_nodelay(true)?;
         let reader = BufReader::new(stream.try_clone()?);
-        let writer = BufWriter::new(stream);
+        let writer = BufWriter::with_capacity(DATA_ROW_CHUNK, stream);
         Ok(Connection {
             reader,
             writer,
@@ -438,21 +465,19 @@ impl Connection {
 
     fn data_rows(&mut self, res: &QueryResult, formats: &[i16]) -> std::io::Result<()> {
         let types: Vec<DataType> = res.columns.as_ref().map(|c| c.iter().map(|x| x.1).collect()).unwrap_or_default();
+        // DataRow messages are encoded straight into one buffer (no message
+        // or text value is allocated per row), which is handed to the socket
+        // writer in large pieces.
+        let binary: Vec<bool> = (0..types.len().max(res.rows.first().map_or(0, |r| r.len()))).map(|i| format_for(formats, i) == 1).collect();
+        let mut buf: Vec<u8> = Vec::with_capacity(DATA_ROW_CHUNK + 1024);
         for row in &res.rows {
-            let mut m = Msg::new(b'D');
-            m.i16(row.len() as i16);
-            for (i, v) in row.iter().enumerate() {
-                if v.is_null() {
-                    m.i32(-1);
-                    continue;
-                }
-                let ty = types.get(i).copied().unwrap_or(DataType::Text);
-                let bytes = if format_for(formats, i) == 1 { encode_binary(v, ty) } else { v.to_text_typed(ty).into_bytes() };
-                m.i32(bytes.len() as i32).bytes(&bytes);
+            encode_data_row(&mut buf, row, &types, &binary);
+            if buf.len() >= DATA_ROW_CHUNK {
+                self.writer.write_all(&buf)?;
+                buf.clear();
             }
-            self.send(&m)?;
         }
-        Ok(())
+        self.writer.write_all(&buf)
     }
 
     fn command_complete(&mut self, tag: &str) -> std::io::Result<()> {
@@ -806,6 +831,64 @@ mod tests {
         for s in ["0", "1", "12345.678", "-0.0001", "10000", "123456789.5", "0.5"] {
             let enc = encode_numeric(s);
             assert_eq!(decode_numeric(&enc).unwrap(), s, "roundtrip {s}");
+        }
+    }
+
+    /// The DataRow bytes as they were built before rows were encoded into a
+    /// shared buffer (one message and one String per value).
+    fn reference_data_row(row: &[Value], types: &[DataType], formats: &[i16]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(row.len() as i16).to_be_bytes());
+        for (i, v) in row.iter().enumerate() {
+            if v.is_null() {
+                body.extend_from_slice(&(-1i32).to_be_bytes());
+                continue;
+            }
+            let ty = types.get(i).copied().unwrap_or(DataType::Text);
+            let bytes = if format_for(formats, i) == 1 { encode_binary(v, ty) } else { v.to_text_typed(ty).into_bytes() };
+            body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+            body.extend_from_slice(&bytes);
+        }
+        let mut out = vec![b'D'];
+        out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    #[test]
+    fn data_row_bytes_unchanged() {
+        let num = |s: &str| Value::Numeric(crate::numeric::Numeric::parse(s).unwrap());
+        let types = [
+            DataType::Int4,
+            DataType::Int8,
+            DataType::Text,
+            DataType::Bool,
+            DataType::Numeric(None),
+            DataType::Float8,
+            DataType::Float4,
+            DataType::Int2,
+        ];
+        let rows: Vec<Vec<Value>> = vec![
+            vec![Value::Int(0), Value::Int(i64::MIN), Value::Text("ä日本 'x'".into()), Value::Bool(true), num("-12.50"), Value::Float(1.0 / 3.0), Value::Float(0.1), Value::Int(-7)],
+            vec![Value::Int(-1), Value::Int(i64::MAX), Value::Text(String::new()), Value::Bool(false), num("0"), Value::Float(f64::NAN), Value::Float(-2.5e30), Value::Int(32767)],
+            vec![Value::Null, Value::Int(1_000_000_007), Value::Null, Value::Null, Value::Null, Value::Float(f64::INFINITY), Value::Null, Value::Null],
+            vec![Value::Int(9), Value::Int(10), Value::Text("a\0b".into())], // fewer columns than types
+            vec![],
+        ];
+        for formats in [vec![], vec![0], vec![1], vec![0, 1, 0, 1, 0, 1, 0, 1]] {
+            let binary: Vec<bool> = (0..types.len()).map(|i| format_for(&formats, i) == 1).collect();
+            let mut buf = Vec::new();
+            let mut want = Vec::new();
+            for r in &rows {
+                encode_data_row(&mut buf, r, &types, &binary);
+                want.extend(reference_data_row(r, &types, &formats));
+            }
+            assert_eq!(buf, want, "formats {formats:?}");
+        }
+        for i in [0i64, 1, -1, 9, 10, -10, 99, 100, 123456789, i64::MIN, i64::MIN + 1, i64::MAX] {
+            let mut b = Vec::new();
+            crate::types::write_i64(i, &mut b);
+            assert_eq!(String::from_utf8(b).unwrap(), i.to_string());
         }
     }
 }
