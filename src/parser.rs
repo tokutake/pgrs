@@ -1868,6 +1868,7 @@ fn token_text(t: &Token) -> String {
         Token::Semicolon => ";".into(),
         Token::Dot => ".".into(),
         Token::DoubleColon => "::".into(),
+        Token::Colon => ":".into(),
         Token::Eof => "".into(),
     }
 }

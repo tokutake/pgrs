@@ -11,6 +11,8 @@ use crate::storage::catalog::TableDef;
 use crate::storage::Storage;
 use crate::types::{DataType, Value, NUMERIC};
 
+mod ext;
+
 #[derive(Debug, Clone)]
 struct CteInfo {
     id: usize,
@@ -337,6 +339,13 @@ impl<'a> Planner<'a> {
                         let b = self.coerce(b, ty, DataType::Bool, "NOT")?;
                         Ok((BExpr::Unary { op: *op, expr: Box::new(b), ty: DataType::Bool }, DataType::Bool))
                     }
+                    _ if ty == DataType::Interval => {
+                        if matches!(op, UnaryOp::Neg) {
+                            Ok((BExpr::Func { name: "__iv_neg__".into(), args: vec![b], ty }, ty))
+                        } else {
+                            Ok((b, ty))
+                        }
+                    }
                     _ => {
                         let (b, ty) = if ty == DataType::Unknown {
                             (self.cast_unknown(b, NUMERIC)?, NUMERIC)
@@ -455,6 +464,10 @@ impl<'a> Planner<'a> {
                     if self.param_types[*i] == DataType::Unknown {
                         self.param_types[*i] = *ty;
                     }
+                }
+                if ext::is_special(from) || ext::is_special(*ty) {
+                    let c = self.cast_expr(b, from, *ty)?;
+                    return Ok((c, *ty));
                 }
                 check_castable(from, *ty)?;
                 let b = if matches!(from, DataType::Char(_)) && matches!(ty, DataType::Text | DataType::Varchar(_)) { bpchar_trim(b) } else { b };
@@ -645,6 +658,12 @@ impl<'a> Planner<'a> {
     fn bind_comparable(&mut self, left: &Expr, right: &Expr, op: &str) -> Result<(BExpr, BExpr, DataType)> {
         let (l, lt) = self.bind_expr(left)?;
         let (r, rt) = self.bind_expr(right)?;
+        if lt != rt && lt != DataType::Unknown && rt != DataType::Unknown && (ext::is_special(lt) || ext::is_special(rt)) {
+            let common = DataType::common(lt, rt).ok_or_else(|| type_mismatch(op, lt, rt))?;
+            let l = self.cast_expr(l, lt, common)?;
+            let r = self.cast_expr(r, rt, common)?;
+            return Ok((l, r, common));
+        }
         let common = match (lt, rt) {
             (DataType::Unknown, DataType::Unknown) => DataType::Text,
             _ => DataType::common(lt, rt).ok_or_else(|| type_mismatch(op, lt, rt))?,
@@ -684,6 +703,9 @@ impl<'a> Planner<'a> {
             Concat => {
                 let (l, lt) = self.bind_expr(left)?;
                 let (r, rt) = self.bind_expr(right)?;
+                if ext::is_special(lt) || ext::is_special(rt) {
+                    return self.ext_binop("||", l, lt, r, rt);
+                }
                 if !lt.is_string() && !rt.is_string() && lt != DataType::Unknown && rt != DataType::Unknown {
                     return Err(type_mismatch("||", lt, rt));
                 }
@@ -696,6 +718,9 @@ impl<'a> Planner<'a> {
             Add | Sub | Mul | Div | Mod | Pow => {
                 let (l, lt) = self.bind_expr(left)?;
                 let (r, rt) = self.bind_expr(right)?;
+                if ext::is_special(lt) || ext::is_special(rt) {
+                    return self.ext_binop(op.symbol(), l, lt, r, rt);
+                }
                 let (lt2, rt2) = match (lt, rt) {
                     (DataType::Unknown, DataType::Unknown) => (NUMERIC, NUMERIC),
                     (DataType::Unknown, t) => (t, t),
@@ -789,6 +814,14 @@ impl<'a> Planner<'a> {
         }
         if star || distinct {
             return Err(PgError::new("42809", format!("{name}(*) specified, but {name} is not an aggregate function")));
+        }
+        if let Some(op) = name.strip_prefix("__op__") {
+            if args.len() == 2 {
+                return self.bind_custom_op(op, &args[0], &args[1]);
+            }
+        }
+        if let Some(r) = self.bind_ext_function(name, args)? {
+            return Ok(r);
         }
         let mut bargs = Vec::new();
         for a in args {
