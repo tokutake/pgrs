@@ -1,0 +1,33 @@
+# Cloud Run service for read replicas: scales out with traffic.
+#
+#   gcloud run services replace deploy/cloudrun/replica.yaml --region REGION
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: pgrs-replica
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "100"
+        # keep the CPU between requests so the replica keeps following the WAL
+        run.googleapis.com/cpu-throttling: "false"
+        run.googleapis.com/startup-cpu-boost: "true"
+    spec:
+      containerConcurrency: 200
+      timeoutSeconds: 300
+      containers:
+        - image: REGION-docker.pkg.dev/PROJECT/REPO/pgrs:latest
+          ports: [{ name: http1, containerPort: 8080 }]
+          env:
+            - { name: PGRS_NO_PG, value: "1" }
+            - { name: PGRS_REPLICA, value: "1" }
+            - { name: PGRS_STORE, value: s3://my-bucket/pgrs }
+            - { name: AWS_REGION, value: auto }
+            - { name: AWS_ENDPOINT_URL, value: https://ACCOUNT_ID.r2.cloudflarestorage.com }
+            - { name: AWS_ACCESS_KEY_ID, valueFrom: { secretKeyRef: { name: pgrs-s3-key-id, key: latest } } }
+            - { name: AWS_SECRET_ACCESS_KEY, valueFrom: { secretKeyRef: { name: pgrs-s3-secret, key: latest } } }
+          resources:
+            limits: { cpu: "1", memory: 4Gi }
+          startupProbe: { httpGet: { path: /healthz }, periodSeconds: 2, failureThreshold: 150 }

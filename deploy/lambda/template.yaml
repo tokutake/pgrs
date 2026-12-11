@@ -1,0 +1,47 @@
+# AWS SAM template: pgrs as Lambda functions behind function URLs.
+#
+#   deploy/lambda/build.sh
+#   sam deploy --template-file deploy/lambda/template.yaml --guided
+#
+# Writer: at most one instance at a time (reserved concurrency 1), so all
+# writes go through one process; requests beyond that are throttled (429).
+# Reader: read replicas, as many concurrent instances as the account allows.
+# Both take POST /sql (the HTTP API) or a direct invocation with
+# {"query": ..., "params": [...]}.
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Parameters:
+  BucketName: { Type: String, Description: S3 bucket for the database }
+  Prefix: { Type: String, Default: pgrs }
+Globals:
+  Function:
+    Runtime: provided.al2023
+    Architectures: [x86_64]
+    Handler: bootstrap
+    CodeUri: build/
+    MemorySize: 2048
+    Timeout: 30
+    Environment:
+      Variables:
+        PGRS_STORE: !Sub s3://${BucketName}/${Prefix}
+Resources:
+  Writer:
+    Type: AWS::Serverless::Function
+    Properties:
+      ReservedConcurrentExecutions: 1
+      Policies:
+        - S3CrudPolicy: { BucketName: !Ref BucketName }
+      FunctionUrlConfig: { AuthType: AWS_IAM }
+  Reader:
+    Type: AWS::Serverless::Function
+    Properties:
+      Environment:
+        Variables:
+          PGRS_STORE: !Sub s3://${BucketName}/${Prefix}
+          PGRS_REPLICA: "1"
+      Policies:
+        - S3ReadPolicy: { BucketName: !Ref BucketName }
+      FunctionUrlConfig: { AuthType: AWS_IAM }
+Outputs:
+  WriterUrl: { Value: !GetAtt WriterUrl.FunctionUrl }
+  ReaderUrl: { Value: !GetAtt ReaderUrl.FunctionUrl }

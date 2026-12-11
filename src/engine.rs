@@ -40,6 +40,8 @@ pub struct Engine {
     following: AtomicBool,
     /// How often a replica polls the store for new WAL.
     poll_interval: Duration,
+    /// Opened as the primary (it stays one unless another server takes over).
+    primary: AtomicBool,
 }
 
 /// Default interval at which replicas poll the object store.
@@ -47,11 +49,13 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 impl Engine {
     fn wrap(st: Storage, poll_interval: Duration) -> Arc<Engine> {
+        let st_read_only = st.is_read_only();
         Arc::new_cyclic(|me| Engine {
             storage: RwLock::new(st),
             me: me.clone(),
             following: AtomicBool::new(false),
             poll_interval,
+            primary: AtomicBool::new(!st_read_only),
         })
     }
 
@@ -128,6 +132,31 @@ impl Engine {
     }
 
     /// Write a checkpoint (used at shutdown).
+    /// For a primary that may have been frozen while another server took
+    /// over (a reused AWS Lambda environment): if the store moved on
+    /// without us, or we were fenced, open it again as the primary, which
+    /// takes the role back. Returns whether it did. Only for deployments
+    /// that guarantee a single active writer, such as a Lambda function
+    /// with reserved concurrency 1.
+    pub fn reclaim_primary(&self) -> Result<bool> {
+        if !self.primary.load(AtomicOrdering::SeqCst) {
+            return Ok(false);
+        }
+        let (probe, demoted, store) = {
+            let st = self.read();
+            (st.primary_probe(), st.is_read_only(), st.store())
+        };
+        let stale = match &probe {
+            Some(p) => Storage::superseded(p)?,
+            None => demoted,
+        };
+        let Some(store) = store.filter(|_| stale) else { return Ok(false) };
+        let fresh = Storage::open_store(store)?;
+        *self.lock() = fresh;
+        eprintln!("pgrs: another server wrote to the store; reloaded and took over as the primary");
+        Ok(true)
+    }
+
     pub fn checkpoint(&self) -> Result<()> {
         self.lock().checkpoint()
     }

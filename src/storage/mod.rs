@@ -109,6 +109,12 @@ pub enum ReplicaUpdate {
 }
 
 /// Where a replica is (taken under the lock, used without it).
+pub struct PrimaryProbe {
+    store: Arc<dyn BlobStore>,
+    last_lsn: u64,
+    generation: u64,
+}
+
 pub struct ReplicaPosition {
     store: Arc<dyn BlobStore>,
     generation: u64,
@@ -346,6 +352,32 @@ impl Storage {
             self.applied_lsn = f.last_lsn();
         }
         self.read_only = true;
+    }
+
+    /// For a primary on object storage: what `superseded` checks.
+    pub fn primary_probe(&self) -> Option<PrimaryProbe> {
+        let store = self.store.clone()?;
+        let flusher = self.flusher.as_ref()?;
+        if self.read_only || store.local_dir().is_some() {
+            return None;
+        }
+        Some(PrimaryProbe { store, last_lsn: flusher.last_lsn(), generation: self.checkpoint_gen })
+    }
+
+    /// Whether another server wrote to the store since this primary last
+    /// did (WAL after ours, or a checkpoint that is not ours). Two reads,
+    /// without the storage lock.
+    pub fn superseded(probe: &PrimaryProbe) -> Result<bool> {
+        let store = probe.store.as_ref();
+        if store.get(&wal::wal_key(probe.last_lsn + 1))?.is_some() {
+            return Ok(true);
+        }
+        Ok(newest_control(store)?.map(|(g, _)| g).unwrap_or(0) != probe.generation)
+    }
+
+    /// The store this storage was opened from.
+    pub fn store(&self) -> Option<Arc<dyn BlobStore>> {
+        self.store.clone()
     }
 
     pub fn replica_position(&self) -> Option<ReplicaPosition> {

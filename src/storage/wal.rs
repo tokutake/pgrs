@@ -22,7 +22,7 @@
 use std::fs::File;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::blob::{put_new_checked, BlobStore};
 use super::codec::{crc32, Enc};
@@ -52,11 +52,21 @@ pub enum WalSink {
     Objects(Arc<dyn BlobStore>),
 }
 
-struct FlushState {
+/// Who is writing, and what has been written. Kept apart from the I/O
+/// state so that a committer can learn that its record was written by
+/// another one's batch without queueing for the I/O lock (a mutex is not
+/// fair: the thread that just wrote can take it again and again while the
+/// others, whose records are long durable, keep waiting).
+struct Progress {
     /// Every record with seq <= resolved was written or failed.
     resolved: u64,
+    /// A committer is writing a batch; the others wait for `done`.
+    flushing: bool,
     /// Seq ranges whose batch failed, with the error (most recent last).
     failed: Vec<(u64, u64, PgError)>,
+}
+
+struct FlushState {
     next_lsn: u64,
     file_len: u64,
     segments: Vec<Segment>,
@@ -69,6 +79,8 @@ pub struct WalFlusher {
     /// Number of payloads handed in so far (the last seq).
     written: AtomicU64,
     io: Mutex<FlushState>,
+    progress: Mutex<Progress>,
+    done: Condvar,
     // Readable without `io`, which is held during fsync / uploads: callers
     // that hold the storage lock must never wait for I/O.
     fenced: AtomicBool,
@@ -131,7 +143,9 @@ impl WalFlusher {
             fenced: AtomicBool::new(false),
             last_lsn: AtomicU64::new(next_lsn - 1),
             segment_count: AtomicUsize::new(segments.len()),
-            io: Mutex::new(FlushState { resolved: 0, failed: Vec::new(), next_lsn, file_len, segments }),
+            io: Mutex::new(FlushState { next_lsn, file_len, segments }),
+            progress: Mutex::new(Progress { resolved: 0, flushing: false, failed: Vec::new() }),
+            done: Condvar::new(),
         }
     }
 
@@ -143,14 +157,35 @@ impl WalFlusher {
     }
 
     /// Wait until record `seq` is durable (or report why it is not).
+    /// One waiter at a time writes everything queued so far (group commit);
+    /// the others wait for it and are done if their record was in it.
     pub fn flush_upto(&self, seq: u64) -> Result<()> {
-        let mut io = lock(&self.io);
-        if seq > io.resolved {
-            self.write_batch(&mut io);
-        }
-        match io.failed.iter().rev().find(|(lo, hi, _)| *lo <= seq && seq <= *hi) {
-            Some((_, _, e)) => Err(e.clone()),
-            None => Ok(()),
+        let mut p = lock(&self.progress);
+        loop {
+            if seq <= p.resolved {
+                return match p.failed.iter().rev().find(|(lo, hi, _)| *lo <= seq && seq <= *hi) {
+                    Some((_, _, e)) => Err(e.clone()),
+                    None => Ok(()),
+                };
+            }
+            if p.flushing {
+                p = self.done.wait(p).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            p.flushing = true;
+            let first_seq = p.resolved + 1;
+            drop(p);
+            let (last_seq, r) = self.write_batch();
+            p = lock(&self.progress);
+            p.flushing = false;
+            p.resolved = last_seq.max(p.resolved);
+            if let Err(e) = r {
+                p.failed.push((first_seq, last_seq, e));
+                if p.failed.len() > 64 {
+                    p.failed.remove(0);
+                }
+            }
+            self.done.notify_all();
         }
     }
 
@@ -159,23 +194,18 @@ impl WalFlusher {
         self.flush_upto(self.written.load(Ordering::SeqCst))
     }
 
-    fn write_batch(&self, io: &mut FlushState) {
+    /// Write what is queued; returns the last seq it covered.
+    fn write_batch(&self) -> (u64, Result<()>) {
+        let mut io = lock(&self.io);
         let (batch, last_seq) = {
             let mut p = lock(&self.pending);
             (std::mem::take(&mut *p), self.written.load(Ordering::SeqCst))
         };
-        let first_seq = io.resolved + 1;
-        io.resolved = last_seq;
         if batch.is_empty() {
-            return;
+            return (last_seq, Ok(()));
         }
-        let r = if self.is_fenced() { Err(fenced_error()) } else { self.write_records(io, &batch) };
-        if let Err(e) = r {
-            io.failed.push((first_seq, last_seq, e));
-            if io.failed.len() > 64 {
-                io.failed.remove(0);
-            }
-        }
+        let r = if self.is_fenced() { Err(fenced_error()) } else { self.write_records(&mut io, &batch) };
+        (last_seq, r)
     }
 
     fn write_records(&self, io: &mut FlushState, batch: &[Vec<u8>]) -> Result<()> {

@@ -1,0 +1,24 @@
+# One primary and N read replicas sharing a volume (no object storage needed).
+#
+#   docker compose -f deploy/docker-compose.yml up --build --scale replica=3
+#
+# Writes: localhost:5432 (PostgreSQL) / localhost:8080 (HTTP)
+# Reads:  any replica; `docker compose ps` shows the host ports picked.
+# To use S3 / R2 instead of the volume, set PGRS_STORE and the AWS_*
+# variables on both services and drop the volume.
+services:
+  primary:
+    build: ..
+    volumes: [data:/data]
+    ports: ["5432:5432", "8080:8080"]
+    restart: unless-stopped
+  replica:
+    build: ..
+    environment:
+      PGRS_REPLICA: "1"
+    volumes: [data:/data]
+    ports: ["5432", "8080"]
+    depends_on: [primary]
+    restart: unless-stopped
+volumes:
+  data:

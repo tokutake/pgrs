@@ -1,0 +1,97 @@
+# pgrs on Kubernetes: one primary, autoscaled read replicas, data in S3 / R2.
+#
+#   kubectl create secret generic pgrs-s3 \
+#     --from-literal=AWS_ACCESS_KEY_ID=... --from-literal=AWS_SECRET_ACCESS_KEY=...
+#   kubectl apply -f deploy/kubernetes/pgrs.yaml
+#
+# Writes go to service pgrs-primary, reads to pgrs-replica (or connect with
+# host=pgrs-primary,pgrs-replica target_session_attrs=...).
+# Replace the image and the ConfigMap values with your own.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pgrs
+data:
+  PGRS_STORE: s3://my-bucket/pgrs
+  AWS_REGION: auto
+  # R2 / MinIO: the S3 endpoint; remove for AWS S3
+  AWS_ENDPOINT_URL: https://ACCOUNT_ID.r2.cloudflarestorage.com
+  PGRS_HOST: 0.0.0.0
+  PGRS_HTTP_PORT: "8080"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgrs-primary
+spec:
+  replicas: 1                # exactly one writer; a second would be fenced off
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: pgrs, role: primary } }
+  template:
+    metadata: { labels: { app: pgrs, role: primary } }
+    spec:
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: pgrs
+          image: ghcr.io/OWNER/pgrs:latest
+          envFrom: [{ configMapRef: { name: pgrs } }, { secretRef: { name: pgrs-s3 } }]
+          ports: [{ name: pg, containerPort: 5432 }, { name: http, containerPort: 8080 }]
+          # ready only while it can write: a fenced primary leaves the service
+          readinessProbe: { httpGet: { path: /primary, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 2, failureThreshold: 150 }
+          resources:
+            requests: { cpu: "1", memory: 1Gi }
+            limits: { memory: 4Gi }   # the whole database is held in memory
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pgrs-replica
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: pgrs, role: replica } }
+  template:
+    metadata: { labels: { app: pgrs, role: replica } }
+    spec:
+      containers:
+        - name: pgrs
+          image: ghcr.io/OWNER/pgrs:latest
+          envFrom: [{ configMapRef: { name: pgrs } }, { secretRef: { name: pgrs-s3 } }]
+          env: [{ name: PGRS_REPLICA, value: "1" }]
+          ports: [{ name: pg, containerPort: 5432 }, { name: http, containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /replica, port: http }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 10 }
+          startupProbe: { httpGet: { path: /healthz, port: http }, periodSeconds: 2, failureThreshold: 150 }
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { memory: 4Gi }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: pgrs-replica
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: pgrs-replica }
+  minReplicas: 2
+  maxReplicas: 50
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 60 } }
+  behavior:
+    scaleUp: { stabilizationWindowSeconds: 0, policies: [{ type: Percent, value: 100, periodSeconds: 15 }] }
+    scaleDown: { stabilizationWindowSeconds: 300 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: pgrs-primary }
+spec:
+  selector: { app: pgrs, role: primary }
+  ports: [{ name: pg, port: 5432, targetPort: pg }, { name: http, port: 80, targetPort: http }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: pgrs-replica }
+spec:
+  selector: { app: pgrs, role: replica }
+  ports: [{ name: pg, port: 5432, targetPort: pg }, { name: http, port: 80, targetPort: http }]
