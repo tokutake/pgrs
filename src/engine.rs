@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::storage::rmlock::{RmLock, RmReadGuard, RmWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::ast::*;
@@ -34,7 +36,7 @@ impl QueryResult {
 }
 
 pub struct Engine {
-    storage: RwLock<Storage>,
+    storage: RmLock<Storage>,
     me: Weak<Engine>,
     /// A thread is following the store as a replica.
     following: AtomicBool,
@@ -48,7 +50,7 @@ pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(1000);
 impl Engine {
     fn wrap(st: Storage, poll_interval: Duration) -> Arc<Engine> {
         Arc::new_cyclic(|me| Engine {
-            storage: RwLock::new(st),
+            storage: RmLock::new(st),
             me: me.clone(),
             following: AtomicBool::new(false),
             poll_interval,
@@ -79,14 +81,40 @@ impl Engine {
         Ok(e)
     }
 
-    /// Exclusive access (DDL/DML, transaction start and end).
-    pub fn lock(&self) -> RwLockWriteGuard<'_, Storage> {
-        self.storage.write().unwrap_or_else(|p| p.into_inner())
+    /// Exclusive access (DDL, checkpoints, replica updates).
+    pub fn lock(&self) -> RmWriteGuard<'_, Storage> {
+        self.storage.write()
     }
 
-    /// Shared access: read-only statements run in parallel.
-    pub fn read(&self) -> RwLockReadGuard<'_, Storage> {
-        self.storage.read().unwrap_or_else(|p| p.into_inner())
+    /// Shared access: queries and INSERT/UPDATE/DELETE run in parallel and
+    /// lock the tables they use (`Storage::lock_tables`); transactions
+    /// begin and end under shared access too.
+    pub fn read(&self) -> RmReadGuard<'_, Storage> {
+        self.storage.read()
+    }
+
+    pub fn begin(&self) -> Transaction {
+        self.read().begin()
+    }
+
+    /// Roll back `tx`. Transactions that changed the catalog need exclusive
+    /// access; the others only lock the tables they changed.
+    pub fn abort(&self, tx: Transaction) {
+        if Storage::has_catalog_undo(&tx) {
+            self.lock().abort(tx);
+        } else {
+            let st = self.read();
+            st.abort_tuples(tx);
+            self.after_xact_end(st);
+        }
+    }
+
+    /// Run a due checkpoint or vacuum (needs exclusive access).
+    fn after_xact_end(&self, st: RmReadGuard<'_, Storage>) {
+        if st.needs_maintenance() {
+            drop(st);
+            self.lock().maintenance();
+        }
     }
 
     /// Replicas, and primaries that another server superseded, refuse writes.
@@ -94,35 +122,46 @@ impl Engine {
         self.read().is_read_only()
     }
 
-    /// Commit `tx`, flushing its WAL record without holding the lock so
+    /// Commit `tx`, flushing its WAL record without holding any lock so
     /// that concurrent commits can share one fsync.
-    pub fn commit<'a>(&'a self, mut st: RwLockWriteGuard<'a, Storage>, mut tx: Transaction) -> Result<()> {
+    pub fn commit(&self, mut tx: Transaction) -> Result<()> {
         let mut result = Ok(());
+        let st = self.read();
         match st.commit_start(&mut tx) {
             Err(e) => {
-                st.abort(tx);
-                result = Err(e);
+                drop(st);
+                self.abort(tx);
+                return Err(e);
             }
             Ok(Some((f, seq))) => {
                 drop(st);
                 let r = f.flush_upto(seq);
-                st = self.lock();
                 match r {
                     Err(e) => {
-                        st.abort(tx);
+                        self.abort(tx);
                         result = Err(e);
                     }
-                    Ok(()) => st.commit_finish(tx),
+                    Ok(()) => self.read().commit_finish(tx),
                 }
             }
-            Ok(None) => st.commit_finish(tx),
+            Ok(None) => {
+                st.commit_finish(tx);
+                drop(st);
+            }
         }
+        let st = self.read();
         if st.is_fenced() {
-            // Another server took over: stop writing, follow it instead.
-            eprintln!("pgrs: another server became the primary; continuing as a read-only replica");
-            st.demote();
             drop(st);
-            self.start_following();
+            let mut st = self.lock();
+            if st.is_fenced() {
+                // Another server took over: stop writing, follow it instead.
+                eprintln!("pgrs: another server became the primary; continuing as a read-only replica");
+                st.demote();
+                drop(st);
+                self.start_following();
+            }
+        } else {
+            self.after_xact_end(st);
         }
         result
     }
@@ -200,7 +239,7 @@ pub type Description = (Vec<DataType>, Option<Vec<(String, DataType)>>);
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(tx) = self.tx.take() {
-            self.engine.lock().abort(tx);
+            self.engine.abort(tx);
         }
     }
 }
@@ -283,7 +322,7 @@ impl Session {
             && stmts.len() > 1
             && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback));
         if implicit {
-            let tx = self.engine.lock().begin();
+            let tx = self.engine.begin();
             self.tx = Some(tx);
             self.in_block = true;
         }
@@ -302,13 +341,12 @@ impl Session {
             self.in_block = false;
             self.failed = false;
             if let Some(tx) = self.tx.take() {
-                let mut st = self.engine.lock();
                 if ok {
-                    if let Err(e) = self.engine.commit(st, tx) {
+                    if let Err(e) = self.engine.commit(tx) {
                         out.push(Err(e));
                     }
                 } else {
-                    st.abort(tx);
+                    self.engine.abort(tx);
                 }
             }
         }
@@ -323,7 +361,7 @@ impl Session {
                 if self.in_block {
                     self.notices.push(("WARNING".into(), "there is already a transaction in progress".into()));
                 } else {
-                    self.tx = Some(self.engine.lock().begin());
+                    self.tx = Some(self.engine.begin());
                     self.in_block = true;
                 }
                 return Ok(QueryResult::command(if matches!(stmt, Statement::Begin) { "BEGIN" } else { "START TRANSACTION" }));
@@ -338,12 +376,11 @@ impl Session {
                 self.in_block = false;
                 self.failed = false;
                 let tx = self.tx.take().unwrap();
-                let mut st = self.engine.lock();
                 if is_commit && !failed {
-                    self.engine.commit(st, tx)?;
+                    self.engine.commit(tx)?;
                     return Ok(QueryResult::command("COMMIT"));
                 }
-                st.abort(tx);
+                self.engine.abort(tx);
                 return Ok(QueryResult::command("ROLLBACK"));
             }
             _ => {}
@@ -400,21 +437,20 @@ impl Session {
                     return r;
                 }
             }
-            self.tx = Some(self.engine.lock().begin());
+            self.tx = Some(self.engine.begin());
         }
         let mut tx = self.tx.take().unwrap();
         tx.currvals = std::mem::take(&mut self.currvals);
         let r = self.exec_with_retry(&mut tx, stmt, params);
         self.currvals = std::mem::take(&mut tx.currvals);
-        let mut st = self.engine.lock();
         if autocommit {
             match r {
                 Ok(res) => {
-                    self.engine.commit(st, tx)?;
+                    self.engine.commit(tx)?;
                     Ok(res)
                 }
                 Err(e) => {
-                    st.abort(tx);
+                    self.engine.abort(tx);
                     Err(e)
                 }
             }
@@ -457,41 +493,55 @@ impl Session {
 
     fn exec_with_retry(&mut self, tx: &mut Transaction, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
         let start = Instant::now();
+        // Queries and row changes share the storage and lock only their
+        // tables; everything else (DDL) takes the storage exclusively.
+        let shared = matches!(
+            stmt,
+            Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Explain(_)
+        );
         loop {
-            let mut st = self.engine.lock();
-            st.start_statement(tx);
             let mut notices = Vec::new();
-            let r = exec_statement(&mut st, tx, stmt, params, &mut notices);
+            let r = if shared {
+                let st = self.engine.read();
+                st.start_statement(tx);
+                let r = exec_statement_shared(&st, tx, stmt, params);
+                if matches!(&r, Err(e) if e.code == WAIT_CODE || e.code == RETRY_CODE) {
+                    st.undo_statement(tx);
+                }
+                r
+            } else {
+                let mut st = self.engine.lock();
+                st.start_statement(tx);
+                let r = exec_statement(&mut st, tx, stmt, params, &mut notices);
+                if matches!(&r, Err(e) if e.code == WAIT_CODE || e.code == RETRY_CODE) {
+                    st.undo_statement_exclusive(tx);
+                }
+                r
+            };
             match r {
                 Err(e) if e.code == WAIT_CODE => {
-                    st.undo_statement(tx);
                     let other: u64 = e.message.parse().unwrap_or(0);
-                    st.set_waiting(tx.xid, other)?;
-                    drop(st);
+                    self.engine.read().set_waiting(tx.xid, other)?;
                     // Wait (outside the lock) until the other transaction ends.
-                    let mut sleep = Duration::from_micros(200);
+                    let mut sleep = Duration::from_micros(50);
                     loop {
                         std::thread::sleep(sleep);
                         sleep = (sleep * 2).min(Duration::from_millis(10));
-                        let st = self.engine.lock();
+                        let st = self.engine.read();
                         if st.xact_status(other) != TxStatus::InProgress {
                             break;
                         }
                         if start.elapsed() > Duration::from_secs(60) {
-                            drop(st);
-                            self.engine.lock().clear_waiting(tx.xid);
+                            st.clear_waiting(tx.xid);
                             return Err(PgError::new("55P03", "lock timeout: waited too long for a concurrent transaction"));
                         }
                     }
-                    self.engine.lock().clear_waiting(tx.xid);
+                    self.engine.read().clear_waiting(tx.xid);
                     continue;
                 }
-                Err(e) if e.code == RETRY_CODE => {
-                    st.undo_statement(tx);
-                    continue;
-                }
+                Err(e) if e.code == RETRY_CODE => continue,
                 r => {
-                    st.command_counter_increment(tx);
+                    tx.cid += 1;
                     self.notices.extend(notices);
                     return r;
                 }
@@ -501,7 +551,7 @@ impl Session {
 
     /// Plan a statement without executing it (extended protocol Describe).
     pub fn describe(&mut self, stmt: &Statement) -> Result<Description> {
-        let st = self.engine.lock();
+        let st = self.engine.read();
         describe_statement(&st, stmt)
     }
 
@@ -596,11 +646,12 @@ fn notice(n: &mut Vec<(String, String)>, msg: String) {
 
 /// Execute one statement inside a transaction while holding the storage lock.
 fn exec_select(st: &Storage, tx: &mut Transaction, q: &crate::ast::Query, params: &[Value]) -> Result<QueryResult> {
-    let pq = {
+    let (pq, tables) = {
         let mut p = Planner::new(st);
         p.param_types = vec![DataType::Unknown; params.len()];
-        p.plan_query(q)?
+        (p.plan_query(q)?, p.used_tables())
     };
+    let _locks = st.lock_tables(&tables, &[]);
     let mut ex = Executor::new(st, tx, params);
     let rows = ex.exec(&pq.plan, None)?;
     let n = rows.len();
@@ -620,10 +671,9 @@ fn exec_statement(
         }
     }
     match stmt {
-        Statement::Select(q) => exec_select(st, tx, q, params),
-        Statement::Insert(ins) => exec_insert(st, tx, ins, params),
-        Statement::Update(up) => exec_update(st, tx, up, params),
-        Statement::Delete(del) => exec_delete(st, tx, del, params),
+        Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Explain(_) => {
+            exec_statement_shared(st, tx, stmt, params)
+        }
         Statement::CreateTable(ct) => exec_create_table(st, tx, ct, params, notices),
         Statement::DropTable { names, if_exists } => {
             for n in names {
@@ -673,6 +723,24 @@ fn exec_statement(
             }
             Ok(QueryResult::command("TRUNCATE TABLE"))
         }
+        Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
+            Err(PgError::internal("unexpected utility statement"))
+        }
+    }
+}
+
+/// Statements that run with the storage shared: queries and row changes.
+fn exec_statement_shared(st: &Storage, tx: &mut Transaction, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
+    if st.is_read_only() {
+        if let Some(cmd) = write_command(stmt) {
+            return Err(read_only_error(cmd));
+        }
+    }
+    match stmt {
+        Statement::Select(q) => exec_select(st, tx, q, params),
+        Statement::Insert(ins) => exec_insert(st, tx, ins, params),
+        Statement::Update(up) => exec_update(st, tx, up, params),
+        Statement::Delete(del) => exec_delete(st, tx, del, params),
         Statement::Explain(inner) => {
             let mut p = Planner::new(st);
             p.param_types = vec![DataType::Unknown; params.len()];
@@ -710,9 +778,7 @@ fn exec_statement(
                 tag: "EXPLAIN".into(),
             })
         }
-        Statement::Begin | Statement::StartTransaction | Statement::Commit | Statement::Rollback | Statement::Set { .. } | Statement::Show { .. } | Statement::Empty => {
-            Err(PgError::internal("unexpected utility statement"))
-        }
+        _ => Err(PgError::internal("statement needs exclusive access")),
     }
 }
 
@@ -772,7 +838,7 @@ fn bind_default(p: &mut Planner, col: &Column) -> Result<Option<BExpr>> {
     }
 }
 
-fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[Value]) -> Result<QueryResult> {
+fn exec_insert(st: &Storage, tx: &mut Transaction, ins: &Insert, params: &[Value]) -> Result<QueryResult> {
     let def = st
         .table(&ins.table)
         .cloned()
@@ -803,7 +869,7 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
         Query(Plan),
         Defaults,
     }
-    let (src, defaults, ret_exprs, ret_cols) = {
+    let (src, defaults, ret_exprs, ret_cols, tables) = {
         let mut p = Planner::new(st);
         p.param_types = vec![DataType::Unknown; params.len()];
         let mut defaults = Vec::new();
@@ -876,9 +942,10 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
             p.pop_scope();
             r?
         };
-        (src, defaults, re, rc)
+        (src, defaults, re, rc, p.used_tables())
     };
 
+    let locks = st.lock_tables(&tables, &[def.oid]);
     let mut ex = Executor::new(st, tx, params);
     // Produce the provided values for each row (None = use default).
     let provided: Vec<Vec<Option<Value>>> = match src {
@@ -930,7 +997,7 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
     for full in fulls {
         // the row is only needed afterwards for RETURNING
         let copy = if keep { Some(full.clone()) } else { None };
-        match st.insert(tx, def.oid, full) {
+        match st.insert(&locks, tx, def.oid, full) {
             Ok(_) => {}
             Err(e) if e.code == "23505" && ins.on_conflict_do_nothing => continue,
             Err(e) => return Err(e),
@@ -959,14 +1026,14 @@ fn exec_insert(st: &mut Storage, tx: &mut Transaction, ins: &Insert, params: &[V
     })
 }
 
-fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Value]) -> Result<QueryResult> {
+fn exec_update(st: &Storage, tx: &mut Transaction, up: &Update, params: &[Value]) -> Result<QueryResult> {
     let def = st
         .table(&up.table)
         .cloned()
         .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", up.table)).at_loc(up.table_loc))?;
     let alias = up.alias.clone().unwrap_or_else(|| up.table.clone());
     let returning = expand_returning(&up.returning, &def, &alias);
-    let (plan, assigns, ret_exprs, ret_cols) = {
+    let (plan, assigns, ret_exprs, ret_cols, tables) = {
         let mut p = Planner::new(st);
         p.param_types = vec![DataType::Unknown; params.len()];
         let (plan, scope) = p.plan_modify_scan(&up.table, up.alias.as_deref(), up.selection.as_ref())?;
@@ -998,8 +1065,9 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
         })();
         p.pop_scope();
         let (a, re, rc) = r?;
-        (plan, a, re, rc)
+        (plan, a, re, rc, p.used_tables())
     };
+    let locks = st.lock_tables(&tables, &[def.oid]);
     let mut ex = Executor::new(st, tx, params);
     let ncols = def.columns.len();
     let tys: Vec<DataType> = assigns.iter().map(|(i, _)| def.columns[*i].ty).collect();
@@ -1025,11 +1093,11 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
     let count = updates.len();
     if ret_exprs.is_empty() {
         for (tid, newv) in updates.drain(..) {
-            st.update(tx, def.oid, tid, newv)?;
+            st.update(&locks, tx, def.oid, tid, newv)?;
         }
     } else {
         for (tid, newv) in &updates {
-            st.update(tx, def.oid, *tid, newv.clone())?;
+            st.update(&locks, tx, def.oid, *tid, newv.clone())?;
         }
     }
     let mut ret_rows = Vec::new();
@@ -1047,14 +1115,14 @@ fn exec_update(st: &mut Storage, tx: &mut Transaction, up: &Update, params: &[Va
     Ok(QueryResult { columns: if returning.is_empty() { None } else { Some(ret_cols) }, rows: ret_rows, tag: format!("UPDATE {count}") })
 }
 
-fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[Value]) -> Result<QueryResult> {
+fn exec_delete(st: &Storage, tx: &mut Transaction, del: &Delete, params: &[Value]) -> Result<QueryResult> {
     let def = st
         .table(&del.table)
         .cloned()
         .ok_or_else(|| PgError::new("42P01", format!("relation \"{}\" does not exist", del.table)).at_loc(del.table_loc))?;
     let alias = del.alias.clone().unwrap_or_else(|| del.table.clone());
     let returning = expand_returning(&del.returning, &def, &alias);
-    let (plan, ret_exprs, ret_cols) = {
+    let (plan, ret_exprs, ret_cols, tables) = {
         let mut p = Planner::new(st);
         p.param_types = vec![DataType::Unknown; params.len()];
         let (plan, scope) = p.plan_modify_scan(&del.table, del.alias.as_deref(), del.selection.as_ref())?;
@@ -1062,8 +1130,9 @@ fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[V
         let r = if returning.is_empty() { Ok((vec![], vec![])) } else { bind_returning(&mut p, &returning) };
         p.pop_scope();
         let (re, rc) = r?;
-        (plan, re, rc)
+        (plan, re, rc, p.used_tables())
     };
+    let locks = st.lock_tables(&tables, &[def.oid]);
     let mut ex = Executor::new(st, tx, params);
     let rows = ex.exec(&plan, None)?;
     let snap = ex.snap.clone();
@@ -1071,7 +1140,7 @@ fn exec_delete(st: &mut Storage, tx: &mut Transaction, del: &Delete, params: &[V
     let ncols = def.columns.len();
     for row in &rows {
         let tid = row[ncols].as_i64().unwrap() as u64;
-        st.delete(tx, def.oid, tid)?;
+        st.delete(&locks, tx, def.oid, tid)?;
     }
     let mut ret_rows = Vec::new();
     if !ret_exprs.is_empty() {
@@ -1149,9 +1218,9 @@ fn exec_create_table(
         return Err(PgError::new("42P07", format!("relation \"{}\" already exists", ct.name)));
     }
     if let Some(q) = &ct.as_query {
-        let pq = {
+        let (pq, tables) = {
             let mut p = Planner::new(st);
-            p.plan_query(q)?
+            (p.plan_query(q)?, p.used_tables())
         };
         let mut seen = std::collections::HashSet::new();
         let mut columns = Vec::new();
@@ -1164,13 +1233,15 @@ fn exec_create_table(
         let def = TableDef { oid: st.alloc_oid(), name: ct.name.clone(), columns, indexes: vec![] };
         let oid = def.oid;
         st.create_table(tx, def)?;
+        let st: &Storage = st;
+        let locks = st.lock_tables(&tables, &[oid]);
         let rows = {
             let mut ex = Executor::new(st, tx, params);
             ex.exec(&pq.plan, None)?
         };
         let n = rows.len();
         for r in rows {
-            st.insert(tx, oid, r)?;
+            st.insert(&locks, tx, oid, r)?;
         }
         return Ok(QueryResult::command(format!("SELECT {n}")));
     }
@@ -1304,7 +1375,7 @@ fn exec_alter(
             if def.column_index(&cd.name).is_some() {
                 return Err(PgError::new("42701", format!("column \"{}\" of relation \"{}\" already exists", cd.name, def.name)));
             }
-            let has_rows = st.rel(def.oid)?.heap.tuples.values().next().is_some();
+            let has_rows = st.rel(def.oid)?.heap().tuples.values().next().is_some();
             if cd.serial && has_rows {
                 return Err(PgError::new("0A000", "adding a serial column to a non-empty table is not supported yet"));
             }
@@ -1351,7 +1422,7 @@ fn exec_alter(
                 def.indexes.push(idx);
             }
             if has_rows && def.indexes.iter().any(|i| i.unique && i.columns == vec![ci]) && !fill.is_null() {
-                let n = st.rel(def.oid)?.heap.tuples.len();
+                let n = st.rel(def.oid)?.heap().tuples.len();
                 if n > 1 {
                     return Err(PgError::new("23505", "could not create unique index").with_detail("Key is duplicated."));
                 }
