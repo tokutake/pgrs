@@ -26,11 +26,14 @@ pub struct ServeOptions {
     /// PostgreSQL's max_connections), so a burst of clients cannot exhaust
     /// threads and memory and take the server down for everyone.
     pub max_connections: usize,
+    /// Require SCRAM-SHA-256 password authentication with this password
+    /// (any user name). None: trust authentication.
+    pub password: Option<String>,
 }
 
 impl Default for ServeOptions {
     fn default() -> Self {
-        ServeOptions { max_connections: 1000 }
+        ServeOptions { max_connections: 1000, password: None }
     }
 }
 
@@ -68,6 +71,7 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
         let slot = Slot(open.clone());
         let over_limit = open.fetch_add(1, Ordering::SeqCst) >= opts.max_connections;
         let engine = engine.clone();
+        let password = opts.password.clone();
         std::thread::spawn(move || {
             let _slot = slot;
             let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -75,8 +79,10 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
                 // don't let a refused client hold the thread
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             }
+            let password = password.clone();
             let r = Connection::new(engine, stream).and_then(|mut c| {
                 c.over_limit = over_limit;
+                c.password = password;
                 c.run()
             });
             if let Err(e) = r {
@@ -215,6 +221,7 @@ struct Connection {
     cur_sql: String,
     /// Refuse the connection after the startup packet (too many clients).
     over_limit: bool,
+    password: Option<String>,
 }
 
 impl Connection {
@@ -231,6 +238,7 @@ impl Connection {
             cur_sql: String::new(),
             pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
             over_limit: false,
+            password: None,
         })
     }
 
@@ -244,6 +252,54 @@ impl Connection {
         let mut b = vec![0u8; n];
         self.reader.read_exact(&mut b)?;
         Ok(b)
+    }
+
+    /// Read one password-phase message ('p'); returns its body.
+    fn read_password_message(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut tag = [0u8; 1];
+        self.reader.read_exact(&mut tag)?;
+        let mut lenb = [0u8; 4];
+        self.reader.read_exact(&mut lenb)?;
+        let len = i32::from_be_bytes(lenb);
+        if tag[0] != b'p' || !(4..=65536).contains(&len) {
+            return Err(proto_err("expected a password message"));
+        }
+        self.read_exact_vec(len as usize - 4)
+    }
+
+    /// SCRAM-SHA-256 exchange; the outer Result is the connection, the inner the login.
+    fn scram_auth(&mut self, password: &str, user: &str) -> std::io::Result<Result<(), PgError>> {
+        let fail = || {
+            let mut e = PgError::new("28P01", format!("password authentication failed for user \"{user}\""));
+            e.severity = "FATAL";
+            e
+        };
+        let mut m = Msg::new(b'R');
+        m.i32(10).cstr("SCRAM-SHA-256").u8(0);
+        self.send(&m)?;
+        self.writer.flush()?;
+        let body = self.read_password_message()?;
+        let mut r = Reader::new(&body);
+        let mech = r.cstr()?;
+        let n = r.i32()?;
+        if mech != "SCRAM-SHA-256" || n < 0 || n as usize > body.len() {
+            return Ok(Err(fail()));
+        }
+        let rest = &body[body.len() - n as usize..];
+        let client_first = String::from_utf8_lossy(rest).into_owned();
+        let Some((sc, server_first)) = crate::scram::Scram::start(password, &client_first) else { return Ok(Err(fail())) };
+        let mut m = Msg::new(b'R');
+        m.i32(11);
+        m.body.extend_from_slice(server_first.as_bytes());
+        self.send(&m)?;
+        self.writer.flush()?;
+        let body = self.read_password_message()?;
+        let Some(server_final) = sc.finish(&String::from_utf8_lossy(&body)) else { return Ok(Err(fail())) };
+        let mut m = Msg::new(b'R');
+        m.i32(12);
+        m.body.extend_from_slice(server_final.as_bytes());
+        self.send(&m)?;
+        Ok(Ok(()))
     }
 
     fn startup(&mut self) -> std::io::Result<bool> {
@@ -284,7 +340,14 @@ impl Connection {
                     if let Some(app) = params.get("application_name") {
                         self.session.set_setting("application_name", app);
                     }
-                    // AuthenticationOk (trust authentication)
+                    if let Some(pw) = self.password.clone() {
+                        if let Err(e) = self.scram_auth(&pw, &user)? {
+                            self.send_error(&e)?;
+                            self.writer.flush()?;
+                            return Ok(false);
+                        }
+                    }
+                    // AuthenticationOk
                     let mut m = Msg::new(b'R');
                     m.i32(0);
                     self.send(&m)?;

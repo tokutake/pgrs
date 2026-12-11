@@ -314,7 +314,7 @@ impl<'a> Planner<'a> {
         let res = match (name, n) {
             ("__row__", _) => {
                 let a: Vec<BExpr> = b.into_iter().map(|x| x.0).collect();
-                func("__row__", a, Array(ArrElem::Text))
+                func("__row__", a, Text)
             }
             ("__array_ctor__", _) => {
                 let mut et = Unknown;

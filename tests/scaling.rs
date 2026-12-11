@@ -287,7 +287,7 @@ fn connection_limit_refuses_with_53300() {
     let addr = listener.local_addr().unwrap();
     let engine = Engine::in_memory();
     std::thread::spawn(move || {
-        pgrs::protocol::serve_listener(engine, listener, pgrs::protocol::ServeOptions { max_connections: 2 }).unwrap();
+        pgrs::protocol::serve_listener(engine, listener, pgrs::protocol::ServeOptions { max_connections: 2, ..Default::default() }).unwrap();
     });
     let (c1, t1, _) = startup(addr);
     let (_c2, t2, _) = startup(addr);

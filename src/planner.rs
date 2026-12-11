@@ -101,6 +101,10 @@ fn contains_agg(e: &Expr) -> bool {
     }
 }
 
+fn bin_and(op: BinaryOp, l: Expr, r: Expr, loc: Loc) -> Expr {
+    Expr::Binary { op, left: Box::new(l), right: Box::new(r), loc }
+}
+
 fn type_mismatch(op: &str, l: DataType, r: DataType) -> PgError {
     PgError::new("42883", format!("operator does not exist: {} {} {}", l.name(), op, r.name()))
         .with_hint("No operator matches the given name and argument types. You might need to add explicit type casts.")
@@ -697,6 +701,31 @@ impl<'a> Planner<'a> {
 
     fn bind_binary(&mut self, op: BinaryOp, left: &Expr, right: &Expr) -> Result<(BExpr, DataType)> {
         use BinaryOp::*;
+        // row comparison: (a, b) < (c, d) expands element-wise
+        if let (Expr::Function { name: ln, args: la, loc, .. }, Expr::Function { name: rn, args: ra, .. }) = (left, right) {
+            if ln == "__row__" && rn == "__row__" && matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq) {
+                if la.len() != ra.len() {
+                    return Err(PgError::new("42601", "unequal number of entries in row expressions"));
+                }
+                let bin = |o: BinaryOp, a: &Expr, b: &Expr| Expr::Binary { op: o, left: Box::new(a.clone()), right: Box::new(b.clone()), loc: *loc };
+                let e = match op {
+                    Eq => la.iter().zip(ra).map(|(a, b)| bin(Eq, a, b)).reduce(|x, y| bin_and(And, x, y, *loc)).unwrap(),
+                    NotEq => la.iter().zip(ra).map(|(a, b)| bin(NotEq, a, b)).reduce(|x, y| bin_and(Or, x, y, *loc)).unwrap(),
+                    _ => {
+                        // lexicographic; the last element uses the full operator
+                        let strict = if matches!(op, Lt | LtEq) { Lt } else { Gt };
+                        let n = la.len();
+                        let mut acc = bin(op, &la[n - 1], &ra[n - 1]);
+                        for k in (0..n - 1).rev() {
+                            let eq = bin(Eq, &la[k], &ra[k]);
+                            acc = bin_and(Or, bin(strict, &la[k], &ra[k]), bin_and(And, eq, acc, *loc), *loc);
+                        }
+                        acc
+                    }
+                };
+                return self.bind_expr(&e);
+            }
+        }
         match op {
             And | Or => {
                 let (l, lt) = self.bind_expr(left)?;

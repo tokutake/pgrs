@@ -10,6 +10,7 @@ pub mod ast;
 pub mod datetime;
 pub mod json;
 pub mod regex;
+pub mod scram;
 pub mod deparse;
 pub mod engine;
 pub mod error;

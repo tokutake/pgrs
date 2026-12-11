@@ -314,7 +314,28 @@ pub fn call(name: &str, a: &[Value], ty: DataType) -> Option<Result<Value>> {
                 _ => Value::Null,
             }))
         }
-        "__row__" => return Some(Ok(Value::Array(a.to_vec()))),
+        "__row__" => {
+            // record output: (1,"a b",)
+            let mut out = String::from("(");
+            for (i, v) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if v.is_null() {
+                    continue;
+                }
+                let s = v.to_text();
+                if s.is_empty() || s.chars().any(|c| matches!(c, ',' | '(' | ')' | '"' | '\\') || c.is_whitespace()) {
+                    out.push('"');
+                    out.push_str(&s.replace('\\', "\\\\").replace('"', "\"\""));
+                    out.push('"');
+                } else {
+                    out.push_str(&s);
+                }
+            }
+            out.push(')');
+            return Some(Ok(Value::Text(out)));
+        }
         "now" | "current_timestamp" | "transaction_timestamp" | "statement_timestamp" | "clock_timestamp" => {
             return Some(Ok(Value::Int(dt::now_micros())))
         }

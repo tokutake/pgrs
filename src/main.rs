@@ -18,9 +18,10 @@ fn usage() -> ! {
          Server:\n\
          \x20 -p PORT               default 5432\n\
          \x20 -h LISTEN_ADDR        default 127.0.0.1\n\
-         \x20 --max-connections N   refuse clients beyond N with 53300 (default 1000)\n\n\
+         \x20 --max-connections N   refuse clients beyond N with 53300 (default 1000)\n\
+         \x20 --password PASSWORD   require SCRAM-SHA-256 password authentication (default: trust)\n\n\
          Environment: PGRS_STORE, PGRS_REPLICA=1, PORT, PGRS_HOST, PGRS_MAX_CONNECTIONS,\n\
-         PGRS_POLL_INTERVAL_MS; object storage credentials as for the AWS CLI\n\
+         PGRS_POLL_INTERVAL_MS, PGRS_PASSWORD; object storage credentials as for the AWS CLI\n\
          (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT_URL)."
     );
     std::process::exit(2)
@@ -42,6 +43,7 @@ fn main() {
     let mut memory = false;
     let mut replica = env("PGRS_REPLICA").is_some_and(|v| v == "1" || v == "true" || v == "on");
     let mut max_connections: usize = env("PGRS_MAX_CONNECTIONS").map(|v| parse(Some(v))).unwrap_or(1000);
+    let mut password: Option<String> = env("PGRS_PASSWORD");
     let mut poll_ms: u64 = env("PGRS_POLL_INTERVAL_MS").map(|v| parse(Some(v))).unwrap_or(1000);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -54,6 +56,7 @@ fn main() {
             "--replica" => replica = true,
             "--max-connections" => max_connections = parse(args.next()),
             "--poll-interval" => poll_ms = parse(args.next()),
+            "--password" => password = Some(args.next().unwrap_or_else(|| usage())),
             _ => usage(),
         }
     }
@@ -94,7 +97,7 @@ fn main() {
             }
         }
     };
-    let opts = pgrs::protocol::ServeOptions { max_connections };
+    let opts = pgrs::protocol::ServeOptions { max_connections, password };
     if let Err(e) = pgrs::protocol::serve_with(engine, &format!("{host}:{port}"), opts) {
         eprintln!("pgrs: {e}");
         std::process::exit(1);
