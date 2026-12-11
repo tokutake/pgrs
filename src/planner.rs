@@ -1397,11 +1397,11 @@ impl<'a> Planner<'a> {
                 let step_ty = if matches!(ty, DataType::Date | DataType::Timestamp | DataType::Timestamptz) { DataType::Interval } else { ty };
                 let mut out = Vec::new();
                 for (i, (b, t)) in bargs.into_iter().enumerate() {
-                    let want = if i == 2 { step_ty } else if ty == DataType::Date { DataType::Timestamp } else { ty };
+                    let want = if i == 2 { step_ty } else if ty == DataType::Date { DataType::Timestamptz } else { ty };
                     let want = if matches!(want, DataType::Float4 | DataType::Float8) { return Err(bad(&[(BExpr::Const(Value::Null), want)])) } else { want };
-                    out.push(if t == want { b } else if t == DataType::Unknown { self.cast_unknown(b, want)? } else { self.coerce(b, t, want, "generate_series")? });
+                    out.push(if t == want { b } else if t == DataType::Unknown { self.cast_unknown(b, want)? } else if t.is_datetime() { self.cast_expr(b, t, want)? } else { self.coerce(b, t, want, "generate_series")? });
                 }
-                let rty = if ty == DataType::Date { DataType::Timestamp } else { ty };
+                let rty = if ty == DataType::Date { DataType::Timestamptz } else { ty };
                 (out, vec![("generate_series".to_string(), rty)])
             }
             ("generate_subscripts", 2) => {
