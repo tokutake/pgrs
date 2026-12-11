@@ -257,7 +257,7 @@ impl<'a> Planner<'a> {
                 | "bit_length" | "quote_nullable" | "encode" | "decode" | "sha256" | "get_byte" | "gcd" | "lcm" | "factorial" | "sinh" | "cosh" | "tanh"
                 | "asin" | "acos" | "atan" | "cot" | "num_nonnulls" | "num_nulls" | "width_bucket" | "pg_sleep" | "set_config" | "current_setting"
                 | "pg_backend_pid" | "txid_current" | "pg_size_pretty" | "pg_get_userbyid" | "obj_description" | "col_description" | "pg_get_expr"
-                | "pg_table_is_visible" | "has_table_privilege" | "has_schema_privilege" | "pg_relation_size" | "pg_total_relation_size" | "pg_encoding_to_char"
+                | "pg_table_is_visible" | "has_table_privilege" | "has_schema_privilege" | "pg_relation_is_publishable" | "pg_relation_size" | "pg_total_relation_size" | "pg_table_size" | "pg_indexes_size" | "pg_get_statisticsobjdef_columns" | "pg_encoding_to_char"
                 | "format_type" | "to_regclass" | "pg_get_viewdef" | "pg_get_indexdef" | "pg_get_constraintdef"
                 | "array_length" | "array_dims" | "array_upper" | "array_lower" | "cardinality" | "array_to_string" | "string_to_array" | "array_position"
                 | "array_positions" | "array_remove" | "array_replace" | "array_cat" | "array_append" | "array_prepend" | "array_fill"
@@ -498,7 +498,9 @@ impl<'a> Planner<'a> {
             ("pg_get_userbyid", 1) => (vec![Some(Int8)], txt),
             ("obj_description" | "col_description" | "pg_get_expr" | "pg_get_viewdef" | "pg_get_indexdef" | "pg_get_constraintdef", _) => (vec![None; n], txt),
             ("pg_table_is_visible", 1) | ("has_schema_privilege", 2 | 3) | ("has_table_privilege", 2 | 3) => (vec![None; n], Bool),
-            ("pg_relation_size" | "pg_total_relation_size", 1) => (vec![None], Int8),
+            ("pg_relation_size" | "pg_total_relation_size" | "pg_table_size" | "pg_indexes_size", 1) => (vec![None], Int8),
+            ("pg_get_statisticsobjdef_columns", 1) => (vec![None], txt),
+            ("pg_relation_is_publishable", 1) => (vec![None], Bool),
             ("pg_encoding_to_char", 1) => (vec![Some(Int4)], txt),
             ("format_type", 2) => (vec![None, None], txt),
             ("to_regclass", 1) => (vec![Some(txt)], txt),

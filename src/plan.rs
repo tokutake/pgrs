@@ -45,6 +45,8 @@ impl Scope {
 #[derive(Debug)]
 pub struct SubPlan {
     pub plan: Plan,
+    /// ARRAY(subquery): collect the rows into one array value.
+    pub as_array: bool,
     pub correlated: bool,
     pub cache: RefCell<Option<Rc<Vec<Row>>>>,
     /// For a correlated EXISTS whose correlation is only through equality

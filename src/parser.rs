@@ -548,6 +548,11 @@ impl Parser {
 
     pub fn parse_type(&mut self) -> Result<(DataType, bool)> {
         let mut name = self.ident()?;
+        while self.peek() == &Token::Dot && matches!(self.peek_n(1), Token::Ident(_) | Token::QuotedIdent(_)) {
+            // schema-qualified type name: the schema is dropped
+            self.next();
+            name = self.ident()?;
+        }
         if name == "double" {
             self.expect_kw("precision")?;
             name = "double precision".into();
@@ -1754,6 +1759,12 @@ impl Parser {
                     self.next();
                     let e = self.parse_array_items(loc)?;
                     Ok(e)
+                }
+                "array" if self.peek() == &Token::LParen && (self.peek_n(1).is_keyword("select") || self.peek_n(1).is_keyword("with")) => {
+                    self.next();
+                    let q = self.parse_query()?;
+                    self.expect(&Token::RParen)?;
+                    Ok(Expr::Function { name: "__array_subquery__".into(), args: vec![Expr::ScalarSubquery(Box::new(q), loc)], distinct: false, star: false, loc })
                 }
                 "row" if self.peek() == &Token::LParen => {
                     self.next();

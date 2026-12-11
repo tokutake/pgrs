@@ -5,6 +5,7 @@
 //! storage (access/heap, storage, transam) and protocol (libpq/tcop).
 
 pub mod arrays;
+pub mod catalog_views;
 pub mod ast;
 pub mod datetime;
 pub mod json;

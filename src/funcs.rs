@@ -354,7 +354,7 @@ fn is_ext(name: &str) -> bool {
             | "encode" | "decode" | "bit_length" | "overlay" | "lpad_" | "sha256" | "sha224" | "gcd" | "lcm" | "factorial" | "trim_scale" | "min_scale" | "scale"
             | "unnest_" | "to_number" | "initcap_" | "quote_nullable" | "left_" | "right_" | "pg_sleep" | "set_config" | "current_setting" | "pg_backend_pid"
             | "txid_current" | "pg_get_userbyid" | "obj_description" | "col_description" | "pg_table_is_visible" | "format_type" | "pg_encoding_to_char" | "pg_get_expr" | "has_table_privilege"
-            | "has_schema_privilege" | "pg_relation_size" | "pg_total_relation_size" | "pg_size_pretty" | "pg_get_viewdef" | "pg_get_indexdef" | "pg_get_constraintdef" | "to_regclass"
+            | "has_schema_privilege" | "pg_relation_is_publishable" | "pg_relation_size" | "pg_total_relation_size" | "pg_table_size" | "pg_indexes_size" | "pg_get_statisticsobjdef_columns" | "pg_size_pretty" | "pg_get_viewdef" | "pg_get_indexdef" | "pg_get_constraintdef" | "to_regclass"
             | "char_length_" | "get_byte" | "set_byte" | "length_" | "bytea_length" | "uuid_generate_v4" | "num_nonnulls" | "num_nulls" | "ceil_" | "trunc_" | "sinh" | "cosh" | "tanh"
             | "asin" | "acos" | "atan" | "cot" | "float8_" | "bool_" | "width_bucket" | "pg_typeof_" | "starts_with_" | "string_agg_" | "sum_"
     )
@@ -638,11 +638,26 @@ fn call_strict(name: &str, a: &[Value], ty: DataType) -> Result<Value> {
             Value::Text(if n < 10240 { format!("{n} bytes") } else if n < 10240 * 1024 { format!("{} kB", (n + 512) / 1024) } else if n < 10240 * 1024 * 1024 { format!("{} MB", (n + 524288) / 1048576) } else { format!("{} GB", (n + 536870912) / 1073741824) })
         }
         "pg_get_userbyid" => Value::Text("postgres".into()),
-        "obj_description" | "col_description" | "pg_get_expr" | "pg_get_viewdef" | "pg_get_indexdef" | "pg_get_constraintdef" | "to_regclass" => Value::Null,
+        "pg_get_expr" => match &a[0] {
+            Value::Text(s) => Value::Text(s.clone()),
+            _ => Value::Null,
+        },
+        "pg_get_indexdef" => match crate::catalog_views::lookup_def(int(&a[0])) {
+            Some(d) => Value::Text(d),
+            None => Value::Null,
+        },
+        "pg_get_constraintdef" => match crate::catalog_views::lookup_def(int(&a[0])) {
+            Some(d) => Value::Text(d),
+            None => Value::Null,
+        },
+        "obj_description" | "col_description" | "pg_get_viewdef" | "to_regclass" => Value::Null,
         "pg_table_is_visible" | "has_table_privilege" | "has_schema_privilege" => Value::Bool(true),
-        "pg_relation_size" | "pg_total_relation_size" => Value::Int(0),
+        "pg_relation_size" | "pg_total_relation_size" | "pg_table_size" | "pg_indexes_size" => Value::Int(0),
+        "pg_get_statisticsobjdef_columns" => Value::Null,
+        "pg_relation_is_publishable" => Value::Bool(false),
         "pg_encoding_to_char" => Value::Text("UTF8".into()),
-        "format_type" => Value::Text(match int(&a[0]) {
+        "format_type" => Value::Text(crate::catalog_views::format_type(int(&a[0]), a.get(1).map(int).unwrap_or(-1))),
+        "__format_type_old__" => Value::Text(match int(&a[0]) {
             16 => "boolean",
             20 => "bigint",
             21 => "smallint",

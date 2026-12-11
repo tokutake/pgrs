@@ -1536,6 +1536,9 @@ impl<'a> Executor<'a> {
             }
             BExpr::ScalarSub(sub) => {
                 let rows = self.sub_rows(sub, env)?;
+                if sub.as_array {
+                    return Ok(Value::Array(rows.iter().map(|r| r[0].clone()).collect()));
+                }
                 match rows.len() {
                     0 => Ok(Value::Null),
                     1 => Ok(rows[0][0].clone()),

@@ -428,6 +428,16 @@ impl<'a> Planner<'a> {
                 }
                 Ok((BExpr::Exists { sub: Box::new(sub), negated: *negated }, DataType::Bool))
             }
+            Expr::Function { name, args, .. } if name == "__array_subquery__" => {
+                let Expr::ScalarSubquery(q, _) = &args[0] else { unreachable!() };
+                let (mut sub, cols) = self.bind_subquery(q)?;
+                if cols.len() != 1 {
+                    return Err(PgError::new("42601", "subquery must return only one column"));
+                }
+                let ae = crate::types::ArrElem::from_data_type(cols[0].ty).ok_or_else(|| PgError::new("42704", "could not find array type for data type"))?;
+                sub.as_array = true;
+                Ok((BExpr::ScalarSub(Box::new(sub)), DataType::Array(ae)))
+            }
             Expr::ScalarSubquery(q, _) => {
                 let (sub, cols) = self.bind_subquery(q)?;
                 if cols.len() != 1 {
@@ -1068,7 +1078,7 @@ impl<'a> Planner<'a> {
         let r = self.plan_query(q);
         let (_, correlated) = self.sub_frames.pop().unwrap();
         let pq = r?;
-        Ok((SubPlan { plan: pq.plan, correlated, cache: RefCell::new(None), hashed: None, in_set: std::sync::OnceLock::new() }, pq.cols))
+        Ok((SubPlan { plan: pq.plan, as_array: false, correlated, cache: RefCell::new(None), hashed: None, in_set: std::sync::OnceLock::new() }, pq.cols))
     }
 
     // ------------------------------------------------------------ queries
@@ -1471,6 +1481,14 @@ impl<'a> Planner<'a> {
                             .map(|c| ColInfo { relname: Some(name.clone()), ..ColInfo::new(Some(tname.clone()), c.name.clone(), c.ty) })
                             .collect();
                         return Ok((plan, Scope::new(cols)));
+                    }
+                }
+                if self.st.table(name).is_none() {
+                    if let Some((cols, rows)) = crate::catalog_views::catalog_table(self.st, name) {
+                        let tname = alias.clone().unwrap_or_else(|| name.clone());
+                        let colinfo = cols.iter().map(|(n, ty)| ColInfo::new(Some(tname.clone()), n.to_string(), *ty)).collect();
+                        let rows = rows.into_iter().map(|r| r.into_iter().map(BExpr::Const).collect()).collect();
+                        return Ok((Plan::Values { rows }, Scope::new(colinfo)));
                     }
                 }
                 let def = self.table_def(name).map_err(|e| e.at_loc(*loc))?;
