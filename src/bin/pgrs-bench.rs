@@ -7,7 +7,7 @@
 //!
 //! Usage:
 //!   pgrs-bench --target name=host:port[/db] [--target ...] [--sizes 10000,100000]
-//!              [--clients 4] [--seconds 5] [--out bench/RESULTS.md]
+//!              [--clients 1,4,16] [--seconds 5] [--out bench/RESULTS.md]
 
 use std::collections::BTreeMap;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -209,7 +209,7 @@ fn setup(c: &mut Conn, n: usize) -> Res<f64> {
     Ok(t.elapsed().as_secs_f64() * 1000.0)
 }
 
-fn run_target(t: &Target, sizes: &[usize], clients: usize, seconds: u64, res: &mut BTreeMap<String, Results>) -> Res<()> {
+fn run_target(t: &Target, sizes: &[usize], clients: &[usize], seconds: u64, res: &mut BTreeMap<String, Results>) -> Res<()> {
     let mut c = Conn::connect(&t.addr, &t.db)?;
     let r = res.entry(t.name.clone()).or_default();
     for (si, &n) in sizes.iter().enumerate() {
@@ -267,8 +267,10 @@ fn run_target(t: &Target, sizes: &[usize], clients: usize, seconds: u64, res: &m
         }
         // concurrency: transfer-style read-write transactions, and read-only lookups
         for (name, rw) in [("同時実行 読み書きトランザクション", true), ("同時実行 読み取りのみ", false)] {
-            let tps = concurrent(t, n, clients, seconds, rw)?;
-            put(format!("{name} ({clients}接続, TPS)"), tps, "tps");
+            for &cl in clients {
+                let tps = concurrent(t, n, cl, seconds, rw)?;
+                put(format!("{name} ({cl}接続, TPS)"), tps, "tps");
+            }
         }
     }
     c.query("drop table if exists bench_hist")?;
@@ -334,7 +336,7 @@ fn concurrent(t: &Target, n: usize, clients: usize, seconds: u64, rw: bool) -> R
 fn main() {
     let mut targets = Vec::new();
     let mut sizes = vec![10_000usize, 100_000];
-    let mut clients = 4;
+    let mut clients = vec![4usize];
     let mut seconds = 5;
     let mut out: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -348,11 +350,11 @@ fn main() {
                 targets.push(Target { name: name.into(), addr: addr.into(), db: db.into() });
             }
             "--sizes" => sizes = v().split(',').map(|x| x.parse().unwrap()).collect(),
-            "--clients" => clients = v().parse().unwrap(),
+            "--clients" => clients = v().split(',').map(|x| x.parse().unwrap()).collect(),
             "--seconds" => seconds = v().parse().unwrap(),
             "--out" => out = Some(v()),
             _ => {
-                eprintln!("usage: pgrs-bench --target name=host:port[/db] ... [--sizes 10000,100000] [--clients 4] [--seconds 5] [--out FILE]");
+                eprintln!("usage: pgrs-bench --target name=host:port[/db] ... [--sizes 10000,100000] [--clients 1,4,16] [--seconds 5] [--out FILE]");
                 std::process::exit(2);
             }
         }
@@ -360,7 +362,7 @@ fn main() {
     assert!(!targets.is_empty(), "give at least one --target");
     let mut res = BTreeMap::new();
     for t in &targets {
-        if let Err(e) = run_target(t, &sizes, clients, seconds, &mut res) {
+        if let Err(e) = run_target(t, &sizes, &clients, seconds, &mut res) {
             eprintln!("[{}] error: {}", t.name, e.0);
             std::process::exit(1);
         }

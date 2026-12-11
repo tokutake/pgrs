@@ -15,7 +15,7 @@ createdb -h 127.0.0.1 -p 55433 -U postgres bench
 ./target/release/pgrs-bench \
     --target pgrs=127.0.0.1:55500 \
     --target PostgreSQL=127.0.0.1:55433/bench \
-    --sizes 10000,100000 --clients 4 --seconds 5 --out bench/RESULTS-tables.md
+    --sizes 10000,100000 --clients 1,4,16,32 --seconds 5 --out bench/RESULTS-tables.md
 ```
 
 * 最初の `--target` が基準で、表の最後の列は「基準が何倍遅いか」です (1 より大きいと基準のほうが遅い)。
