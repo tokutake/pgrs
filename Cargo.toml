@@ -7,8 +7,12 @@ edition = "2024"
 # Object storage (S3 / R2 / MinIO / GCS XML API) backend. The default build
 # stays dependency-free; HTTPS needs a TLS stack, which std does not have.
 s3 = ["dep:ureq"]
+# TLS for client connections (SSLRequest), with rustls. Needs --ssl-cert / --ssl-key.
+tls = ["dep:rustls", "dep:rustls-pemfile"]
 
 [dependencies]
+rustls = { version = "0.23", optional = true, default-features = false, features = ["std", "ring"] }
+rustls-pemfile = { version = "2", optional = true }
 ureq = { version = "3", optional = true, default-features = false, features = ["rustls"] }
 
 [profile.release]

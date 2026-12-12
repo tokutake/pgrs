@@ -17,6 +17,79 @@ const SSL_REQUEST: i32 = 80877103;
 const GSSENC_REQUEST: i32 = 80877104;
 const CANCEL_REQUEST: i32 = 80877102;
 
+/// TLS settings for SSLRequest (needs the `tls` build feature).
+#[derive(Clone)]
+pub struct TlsAcceptor {
+    #[cfg(feature = "tls")]
+    config: Arc<rustls::ServerConfig>,
+}
+
+impl std::fmt::Debug for TlsAcceptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TlsAcceptor")
+    }
+}
+
+impl TlsAcceptor {
+    /// Load a PEM certificate chain and private key.
+    #[cfg(feature = "tls")]
+    pub fn from_pem_files(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
+        let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(cert).map_err(|e| format!("{cert}: {e}"))?))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("{cert}: {e}"))?;
+        let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(key).map_err(|e| format!("{key}: {e}"))?))
+            .map_err(|e| format!("{key}: {e}"))?
+            .ok_or_else(|| format!("{key}: no private key found"))?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| e.to_string())?;
+        Ok(TlsAcceptor { config: Arc::new(config) })
+    }
+
+    #[cfg(not(feature = "tls"))]
+    pub fn from_pem_files(_cert: &str, _key: &str) -> Result<TlsAcceptor, String> {
+        Err("this build has no TLS support (build with --features tls)".into())
+    }
+}
+
+/// A client connection: plain TCP, or TLS after an accepted SSLRequest.
+enum Conn {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Arc<std::sync::Mutex<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>>),
+}
+
+impl Read for Conn {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.lock().unwrap().read(buf),
+        }
+    }
+}
+
+impl Write for Conn {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Conn::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.lock().unwrap().write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Conn::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Conn::Tls(s) => s.lock().unwrap().flush(),
+        }
+    }
+}
+
 static NEXT_PID: AtomicU32 = AtomicU32::new(10000);
 
 /// Server settings.
@@ -26,11 +99,16 @@ pub struct ServeOptions {
     /// PostgreSQL's max_connections), so a burst of clients cannot exhaust
     /// threads and memory and take the server down for everyone.
     pub max_connections: usize,
+    /// Require SCRAM-SHA-256 password authentication with this password
+    /// (any user name). None: trust authentication.
+    pub password: Option<String>,
+    /// Accept SSLRequest and encrypt the connection.
+    pub tls: Option<TlsAcceptor>,
 }
 
 impl Default for ServeOptions {
     fn default() -> Self {
-        ServeOptions { max_connections: 1000 }
+        ServeOptions { max_connections: 1000, password: None, tls: None }
     }
 }
 
@@ -68,6 +146,8 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
         let slot = Slot(open.clone());
         let over_limit = open.fetch_add(1, Ordering::SeqCst) >= opts.max_connections;
         let engine = engine.clone();
+        let password = opts.password.clone();
+        let tls = opts.tls.clone();
         std::thread::spawn(move || {
             let _slot = slot;
             let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
@@ -75,8 +155,11 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
                 // don't let a refused client hold the thread
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             }
+            let password = password.clone();
             let r = Connection::new(engine, stream).and_then(|mut c| {
                 c.over_limit = over_limit;
+                c.password = password;
+                c.tls = tls;
                 c.run()
             });
             if let Err(e) = r {
@@ -205,8 +288,10 @@ struct Portal {
 }
 
 struct Connection {
-    reader: BufReader<TcpStream>,
-    writer: BufWriter<TcpStream>,
+    reader: BufReader<Conn>,
+    writer: BufWriter<Conn>,
+    tls: Option<TlsAcceptor>,
+    raw: TcpStream,
     session: Session,
     prepared: HashMap<String, Prepared>,
     portals: HashMap<String, Portal>,
@@ -215,22 +300,27 @@ struct Connection {
     cur_sql: String,
     /// Refuse the connection after the startup packet (too many clients).
     over_limit: bool,
+    password: Option<String>,
 }
 
 impl Connection {
     fn new(engine: Arc<Engine>, stream: TcpStream) -> std::io::Result<Self> {
         stream.set_nodelay(true)?;
-        let reader = BufReader::new(stream.try_clone()?);
-        let writer = BufWriter::with_capacity(DATA_ROW_CHUNK, stream);
+        let reader = BufReader::new(Conn::Plain(stream.try_clone()?));
+        let raw = stream.try_clone()?;
+        let writer = BufWriter::with_capacity(DATA_ROW_CHUNK, Conn::Plain(stream));
         Ok(Connection {
             reader,
             writer,
+            tls: None,
+            raw,
             session: Session::new(engine),
             prepared: HashMap::new(),
             portals: HashMap::new(),
             cur_sql: String::new(),
             pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
             over_limit: false,
+            password: None,
         })
     }
 
@@ -246,6 +336,72 @@ impl Connection {
         Ok(b)
     }
 
+    /// Switch both directions to TLS (the client waits for our 'S' first,
+    /// so nothing is buffered yet).
+    #[cfg(feature = "tls")]
+    fn upgrade_tls(&mut self) -> std::io::Result<()> {
+        let acceptor = self.tls.clone().unwrap();
+        let conn = rustls::ServerConnection::new(acceptor.config.clone()).map_err(|e| proto_err(&e.to_string()))?;
+        let shared = Arc::new(std::sync::Mutex::new(rustls::StreamOwned::new(conn, self.raw.try_clone()?)));
+        self.reader = BufReader::new(Conn::Tls(shared.clone()));
+        self.writer = BufWriter::with_capacity(DATA_ROW_CHUNK, Conn::Tls(shared));
+        Ok(())
+    }
+
+    #[cfg(not(feature = "tls"))]
+    fn upgrade_tls(&mut self) -> std::io::Result<()> {
+        let _ = &self.raw;
+        Err(proto_err("TLS is not available in this build"))
+    }
+
+    /// Read one password-phase message ('p'); returns its body.
+    fn read_password_message(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut tag = [0u8; 1];
+        self.reader.read_exact(&mut tag)?;
+        let mut lenb = [0u8; 4];
+        self.reader.read_exact(&mut lenb)?;
+        let len = i32::from_be_bytes(lenb);
+        if tag[0] != b'p' || !(4..=65536).contains(&len) {
+            return Err(proto_err("expected a password message"));
+        }
+        self.read_exact_vec(len as usize - 4)
+    }
+
+    /// SCRAM-SHA-256 exchange; the outer Result is the connection, the inner the login.
+    fn scram_auth(&mut self, password: &str, user: &str) -> std::io::Result<Result<(), PgError>> {
+        let fail = || {
+            let mut e = PgError::new("28P01", format!("password authentication failed for user \"{user}\""));
+            e.severity = "FATAL";
+            e
+        };
+        let mut m = Msg::new(b'R');
+        m.i32(10).cstr("SCRAM-SHA-256").u8(0);
+        self.send(&m)?;
+        self.writer.flush()?;
+        let body = self.read_password_message()?;
+        let mut r = Reader::new(&body);
+        let mech = r.cstr()?;
+        let n = r.i32()?;
+        if mech != "SCRAM-SHA-256" || n < 0 || n as usize > body.len() {
+            return Ok(Err(fail()));
+        }
+        let rest = &body[body.len() - n as usize..];
+        let client_first = String::from_utf8_lossy(rest).into_owned();
+        let Some((sc, server_first)) = crate::scram::Scram::start(password, &client_first) else { return Ok(Err(fail())) };
+        let mut m = Msg::new(b'R');
+        m.i32(11);
+        m.body.extend_from_slice(server_first.as_bytes());
+        self.send(&m)?;
+        self.writer.flush()?;
+        let body = self.read_password_message()?;
+        let Some(server_final) = sc.finish(&String::from_utf8_lossy(&body)) else { return Ok(Err(fail())) };
+        let mut m = Msg::new(b'R');
+        m.i32(12);
+        m.body.extend_from_slice(server_final.as_bytes());
+        self.send(&m)?;
+        Ok(Ok(()))
+    }
+
     fn startup(&mut self) -> std::io::Result<bool> {
         loop {
             let mut lenb = [0u8; 4];
@@ -258,6 +414,11 @@ impl Connection {
             let mut r = Reader::new(&body);
             let code = r.i32()?;
             match code {
+                SSL_REQUEST if self.tls.is_some() => {
+                    self.writer.write_all(b"S")?;
+                    self.writer.flush()?;
+                    self.upgrade_tls()?;
+                }
                 SSL_REQUEST | GSSENC_REQUEST => {
                     self.writer.write_all(b"N")?;
                     self.writer.flush()?;
@@ -284,7 +445,14 @@ impl Connection {
                     if let Some(app) = params.get("application_name") {
                         self.session.set_setting("application_name", app);
                     }
-                    // AuthenticationOk (trust authentication)
+                    if let Some(pw) = self.password.clone() {
+                        if let Err(e) = self.scram_auth(&pw, &user)? {
+                            self.send_error(&e)?;
+                            self.writer.flush()?;
+                            return Ok(false);
+                        }
+                    }
+                    // AuthenticationOk
                     let mut m = Msg::new(b'R');
                     m.i32(0);
                     self.send(&m)?;
@@ -413,15 +581,15 @@ impl Connection {
             }
             self.cur_sql[..b].chars().count() + 1
         });
-        self.send_notice_or_error_pos(b'E', e.severity, &e.code, &e.message, e.detail.as_deref(), e.hint.as_deref(), pos)
+        self.send_notice_or_error_pos(b'E', e.severity, &e.code, &e.message, e.detail.as_deref(), e.hint.as_deref(), pos, e.context.as_deref())
     }
 
     fn send_notice_or_error(&mut self, tag: u8, severity: &str, code: &str, msg: &str, detail: Option<&str>, hint: Option<&str>) -> std::io::Result<()> {
-        self.send_notice_or_error_pos(tag, severity, code, msg, detail, hint, None)
+        self.send_notice_or_error_pos(tag, severity, code, msg, detail, hint, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn send_notice_or_error_pos(&mut self, tag: u8, severity: &str, code: &str, msg: &str, detail: Option<&str>, hint: Option<&str>, pos: Option<usize>) -> std::io::Result<()> {
+    fn send_notice_or_error_pos(&mut self, tag: u8, severity: &str, code: &str, msg: &str, detail: Option<&str>, hint: Option<&str>, pos: Option<usize>, context: Option<&str>) -> std::io::Result<()> {
         let mut m = Msg::new(tag);
         m.u8(b'S').cstr(severity);
         m.u8(b'V').cstr(severity);
@@ -435,6 +603,9 @@ impl Connection {
         }
         if let Some(p) = pos {
             m.u8(b'P').cstr(&p.to_string());
+        }
+        if let Some(c) = context {
+            m.u8(b'W').cstr(c);
         }
         m.u8(0);
         self.send(&m)
@@ -500,6 +671,20 @@ impl Connection {
                         continue;
                     }
                     if let Some(cols) = &res.columns {
+                        match cols.first().map(|c| c.0.as_str()) {
+                            Some("__copy_out__") => {
+                                self.copy_out(&res)?;
+                                continue;
+                            }
+                            Some("__copy_in__") => {
+                                if let Err(e) = self.copy_in(cols.len() - 1)? {
+                                    self.send_error(&e)?;
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
                         self.row_description(cols, &[])?;
                         self.data_rows(&res, &[])?;
                     }
@@ -512,6 +697,70 @@ impl Connection {
             }
         }
         Ok(())
+    }
+
+    /// COPY ... TO STDOUT: CopyOutResponse, CopyData per line, CopyDone.
+    fn copy_out(&mut self, res: &QueryResult) -> std::io::Result<()> {
+        let ncols = res.columns.as_ref().map(|c| c.len() - 1).unwrap_or(0);
+        let mut m = Msg::new(b'H');
+        m.u8(0).i16(ncols as i16);
+        for _ in 0..ncols {
+            m.i16(0);
+        }
+        self.send(&m)?;
+        for row in &res.rows {
+            let mut d = Msg::new(b'd');
+            d.body.extend_from_slice(row[0].to_text().as_bytes());
+            self.send(&d)?;
+        }
+        self.send(&Msg::new(b'c'))?;
+        self.command_complete(&res.tag)
+    }
+
+    /// COPY ... FROM STDIN: ask for data, collect it, run the insert.
+    fn copy_in(&mut self, ncols: usize) -> std::io::Result<Result<(), PgError>> {
+        let mut m = Msg::new(b'G');
+        m.u8(0).i16(ncols as i16);
+        for _ in 0..ncols {
+            m.i16(0);
+        }
+        self.send(&m)?;
+        self.writer.flush()?;
+        let mut data = Vec::new();
+        loop {
+            let mut tag = [0u8; 1];
+            self.reader.read_exact(&mut tag)?;
+            let mut lenb = [0u8; 4];
+            self.reader.read_exact(&mut lenb)?;
+            let len = i32::from_be_bytes(lenb);
+            if len < 4 {
+                return Err(proto_err("invalid message length"));
+            }
+            let body = self.read_exact_vec(len as usize - 4)?;
+            match tag[0] {
+                b'd' => data.extend_from_slice(&body),
+                b'c' => break,
+                b'f' => {
+                    self.session.abort_copy();
+                    let msg = Reader::new(&body).cstr().unwrap_or_default();
+                    return Ok(Err(PgError::new("57014", format!("COPY from stdin failed: {msg}"))));
+                }
+                b'H' | b'S' => {}
+                b'X' => {
+                    self.session.abort_copy();
+                    return Err(proto_err("connection closed during COPY"));
+                }
+                _ => return Err(proto_err("unexpected message during COPY")),
+            }
+        }
+        match self.session.finish_copy(&data) {
+            Ok(res) => {
+                self.send_notices()?;
+                self.command_complete(&res.tag)?;
+                Ok(Ok(()))
+            }
+            Err(e) => Ok(Err(e)),
+        }
     }
 
     fn parse_msg(&mut self, body: &[u8]) -> std::io::Result<Result<(), PgError>> {

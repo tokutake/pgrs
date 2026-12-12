@@ -21,6 +21,7 @@ pub enum Token {
     Semicolon,
     Dot,
     DoubleColon,
+    Colon,
     Eof,
 }
 
@@ -63,7 +64,7 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
-        Ok(out)
+        Ok(rewrite_operator_syntax(out))
     }
 
     fn peek(&self) -> Option<u8> {
@@ -209,6 +210,10 @@ impl<'a> Lexer<'a> {
             b':' if self.peek_at(1) == Some(b':') => {
                 self.pos += 2;
                 Ok(Token::DoubleColon)
+            }
+            b':' => {
+                self.pos += 1;
+                Ok(Token::Colon)
             }
             c if OP_CHARS.contains(&c) => {
                 while let Some(c) = self.peek() {
@@ -437,4 +442,36 @@ mod tests {
         let s = split_statements("select 1; select ';'; ;").unwrap();
         assert_eq!(s.len(), 2);
     }
+}
+
+/// `OPERATOR(pg_catalog.~)` is the operator itself, and `COLLATE name`
+/// (collation names are accepted and ignored; the collation is always "C").
+fn rewrite_operator_syntax(toks: Vec<(Token, usize)>) -> Vec<(Token, usize)> {
+    let mut out: Vec<(Token, usize)> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if toks[i].0.is_keyword("operator") && matches!(toks.get(i + 1), Some((Token::LParen, _))) {
+            // operator ( [schema .] op )
+            let mut j = i + 2;
+            while matches!((toks.get(j), toks.get(j + 1)), (Some((Token::Ident(_) | Token::QuotedIdent(_), _)), Some((Token::Dot, _)))) {
+                j += 2;
+            }
+            if let (Some((Token::Op(op), _)), Some((Token::RParen, _))) = (toks.get(j), toks.get(j + 1)) {
+                out.push((Token::Op(op.clone()), toks[i].1));
+                i = j + 2;
+                continue;
+            }
+        }
+        if toks[i].0.is_keyword("collate") && matches!(toks.get(i + 1), Some((Token::Ident(_) | Token::QuotedIdent(_), _))) {
+            let mut j = i + 2;
+            while matches!((toks.get(j), toks.get(j + 1)), (Some((Token::Dot, _)), Some((Token::Ident(_) | Token::QuotedIdent(_), _)))) {
+                j += 2;
+            }
+            i = j;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
 }

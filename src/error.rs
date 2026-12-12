@@ -28,6 +28,8 @@ pub struct PgErrorData {
     pub severity: &'static str,
     pub detail: Option<String>,
     pub hint: Option<String>,
+    /// CONTEXT line (the 'W' field).
+    pub context: Option<String>,
     /// Byte offset into the query string (reported as a character position).
     pub position: Option<usize>,
 }
@@ -40,6 +42,7 @@ impl PgError {
             severity: "ERROR",
             detail: None,
             hint: None,
+            context: None,
             position: None,
         }))
     }
@@ -62,6 +65,11 @@ impl PgError {
             Some(p) => self.at(p),
             None => self,
         }
+    }
+
+    pub fn with_context(mut self, c: impl Into<String>) -> Self {
+        self.context = Some(c.into());
+        self
     }
 
     pub fn with_hint(mut self, h: impl Into<String>) -> Self {

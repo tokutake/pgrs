@@ -1,4 +1,4 @@
--- 未実装の機能(参考)
+-- 後から対応した機能(参考。PostgreSQL との比較は未実施)
 select now() is not null;
 select date '2024-01-15' + 1;
 select '2024-01-15'::date;

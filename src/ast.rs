@@ -43,6 +43,14 @@ pub enum Statement {
     AlterTable { table: String, action: AlterAction },
     Truncate { tables: Vec<String> },
     Begin,
+    /// BEGIN / START TRANSACTION with an ISOLATION LEVEL
+    BeginIso { start: bool, level: String },
+    Copy(Box<CopyStmt>),
+    Savepoint(String),
+    ReleaseSavepoint(String),
+    RollbackTo(String),
+    /// SET TRANSACTION ISOLATION LEVEL ...
+    SetTransaction { level: String },
     /// START TRANSACTION (same as BEGIN, different command tag)
     StartTransaction,
     Commit,
@@ -51,6 +59,20 @@ pub enum Statement {
     Show { name: String },
     Explain(Box<Statement>),
     Empty,
+}
+
+/// COPY table/(query) FROM STDIN | TO STDOUT
+#[derive(Debug, Clone, PartialEq)]
+pub struct CopyStmt {
+    pub table: String,
+    pub columns: Option<Vec<String>>,
+    pub query: Option<Box<Query>>,
+    pub from: bool,
+    pub csv: bool,
+    pub header: bool,
+    pub delimiter: char,
+    pub null: String,
+    pub quote: char,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,6 +146,8 @@ pub struct Update {
     pub assignment_locs: Vec<Loc>,
     pub selection: Option<Expr>,
     pub returning: Vec<SelectItem>,
+    /// UPDATE ... FROM list
+    pub from: Vec<TableRef>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,6 +157,8 @@ pub struct Delete {
     pub alias: Option<String>,
     pub selection: Option<Expr>,
     pub returning: Vec<SelectItem>,
+    /// DELETE ... USING list
+    pub using: Vec<TableRef>,
 }
 
 /// A full query: set operations + ORDER BY / LIMIT / OFFSET.
@@ -144,6 +170,8 @@ pub struct Query {
     pub order_by: Vec<OrderByItem>,
     pub limit: Option<Expr>,
     pub offset: Option<Expr>,
+    /// FOR UPDATE / FOR SHARE ...
+    pub lock: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,6 +238,16 @@ pub enum TableRef {
         query: Box<Query>,
         alias: String,
         column_aliases: Vec<String>,
+        lateral: bool,
+    },
+    /// A set-returning function in FROM, e.g. `generate_series(1, 3) AS g(x)`.
+    Function {
+        name: String,
+        args: Vec<Expr>,
+        alias: Option<String>,
+        column_aliases: Vec<String>,
+        lateral: bool,
+        loc: Loc,
     },
     Join {
         left: Box<TableRef>,
@@ -323,6 +361,36 @@ pub enum Expr {
         star: bool,
         loc: Loc,
     },
+    /// A window function call: `func(...) OVER (...)`.
+    Window {
+        func: Box<Expr>,
+        over: WindowSpec,
+        loc: Loc,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WindowSpec {
+    pub partition_by: Vec<Expr>,
+    pub order_by: Vec<OrderByItem>,
+    pub frame: Option<WindowFrame>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowFrame {
+    /// ROWS (true) or RANGE/GROUPS (false)
+    pub rows: bool,
+    pub start: FrameBound,
+    pub end: FrameBound,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameBound {
+    UnboundedPreceding,
+    Preceding(i64),
+    CurrentRow,
+    Following(i64),
+    UnboundedFollowing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -378,7 +446,7 @@ impl Expr {
     pub fn start_loc(&self) -> Loc {
         match self {
             Expr::Literal(_, l) | Expr::ScalarSubquery(_, l) => *l,
-            Expr::Column { loc, .. } | Expr::Unary { loc, .. } | Expr::Function { loc, .. } | Expr::Exists { loc, .. } => *loc,
+            Expr::Column { loc, .. } | Expr::Unary { loc, .. } | Expr::Function { loc, .. } | Expr::Exists { loc, .. } | Expr::Window { loc, .. } => *loc,
             Expr::Binary { left, loc, .. } => left.start_loc().min(*loc),
             Expr::Cast { expr, loc, .. } => expr.start_loc().min(*loc),
             Expr::InSubquery { expr, loc, .. } => expr.start_loc().min(*loc),
@@ -431,6 +499,7 @@ impl Expr {
                 }
             }
             Expr::Exists { .. } => (Some("exists".into()), 2),
+            Expr::Window { func, .. } => func.figure_colname(),
             Expr::ScalarSubquery(q, _) => {
                 let mut body = &q.body;
                 loop {
@@ -469,6 +538,15 @@ pub fn cast_type_name(ty: DataType) -> &'static str {
         DataType::Varchar(_) => "varchar",
         DataType::Char(_) => "bpchar",
         DataType::Uuid => "uuid",
+        DataType::Date => "date",
+        DataType::Time => "time",
+        DataType::Timestamp => "timestamp",
+        DataType::Timestamptz => "timestamptz",
+        DataType::Interval => "interval",
+        DataType::Bytea => "bytea",
+        DataType::Json => "json",
+        DataType::Jsonb => "jsonb",
+        DataType::Array(_) => "anyarray",
         DataType::Unknown => "unknown",
     }
 }

@@ -24,10 +24,155 @@ pub enum DataType {
     Varchar(Option<u32>),
     Char(Option<u32>),
     Uuid,
+    Date,
+    Time,
+    Timestamp,
+    Timestamptz,
+    Interval,
+    Bytea,
+    Json,
+    Jsonb,
+    Array(ArrElem),
     Unknown,
 }
 
+/// Element type of an array type (one dimension of the type system; nested
+/// values are still arrays of this type, as in PostgreSQL).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArrElem {
+    Bool,
+    Int2,
+    Int4,
+    Int8,
+    Float4,
+    Float8,
+    Numeric,
+    Text,
+    Varchar,
+    Uuid,
+    Date,
+    Time,
+    Timestamp,
+    Timestamptz,
+    Interval,
+    Bytea,
+    Json,
+    Jsonb,
+}
+
+impl ArrElem {
+    pub fn data_type(self) -> DataType {
+        match self {
+            ArrElem::Bool => DataType::Bool,
+            ArrElem::Int2 => DataType::Int2,
+            ArrElem::Int4 => DataType::Int4,
+            ArrElem::Int8 => DataType::Int8,
+            ArrElem::Float4 => DataType::Float4,
+            ArrElem::Float8 => DataType::Float8,
+            ArrElem::Numeric => DataType::Numeric(None),
+            ArrElem::Text => DataType::Text,
+            ArrElem::Varchar => DataType::Varchar(None),
+            ArrElem::Uuid => DataType::Uuid,
+            ArrElem::Date => DataType::Date,
+            ArrElem::Time => DataType::Time,
+            ArrElem::Timestamp => DataType::Timestamp,
+            ArrElem::Timestamptz => DataType::Timestamptz,
+            ArrElem::Interval => DataType::Interval,
+            ArrElem::Bytea => DataType::Bytea,
+            ArrElem::Json => DataType::Json,
+            ArrElem::Jsonb => DataType::Jsonb,
+        }
+    }
+
+    pub fn from_data_type(t: DataType) -> Option<ArrElem> {
+        Some(match t {
+            DataType::Bool => ArrElem::Bool,
+            DataType::Int2 => ArrElem::Int2,
+            DataType::Int4 => ArrElem::Int4,
+            DataType::Int8 => ArrElem::Int8,
+            DataType::Float4 => ArrElem::Float4,
+            DataType::Float8 => ArrElem::Float8,
+            DataType::Numeric(_) => ArrElem::Numeric,
+            DataType::Text | DataType::Char(_) => ArrElem::Text,
+            DataType::Varchar(_) => ArrElem::Varchar,
+            DataType::Uuid => ArrElem::Uuid,
+            DataType::Date => ArrElem::Date,
+            DataType::Time => ArrElem::Time,
+            DataType::Timestamp => ArrElem::Timestamp,
+            DataType::Timestamptz => ArrElem::Timestamptz,
+            DataType::Interval => ArrElem::Interval,
+            DataType::Bytea => ArrElem::Bytea,
+            DataType::Json => ArrElem::Json,
+            DataType::Jsonb => ArrElem::Jsonb,
+            _ => return None,
+        })
+    }
+
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_code(c: u32) -> Option<ArrElem> {
+        use ArrElem::*;
+        const ALL: [ArrElem; 18] = [Bool, Int2, Int4, Int8, Float4, Float8, Numeric, Text, Varchar, Uuid, Date, Time, Timestamp, Timestamptz, Interval, Bytea, Json, Jsonb];
+        ALL.get(c as usize).copied()
+    }
+
+    fn array_oid(self) -> u32 {
+        match self {
+            ArrElem::Bool => 1000,
+            ArrElem::Bytea => 1001,
+            ArrElem::Int2 => 1005,
+            ArrElem::Int4 => 1007,
+            ArrElem::Text => 1009,
+            ArrElem::Varchar => 1015,
+            ArrElem::Int8 => 1016,
+            ArrElem::Float4 => 1021,
+            ArrElem::Float8 => 1022,
+            ArrElem::Date => 1182,
+            ArrElem::Time => 1183,
+            ArrElem::Timestamp => 1115,
+            ArrElem::Timestamptz => 1185,
+            ArrElem::Interval => 1187,
+            ArrElem::Numeric => 1231,
+            ArrElem::Uuid => 2951,
+            ArrElem::Json => 199,
+            ArrElem::Jsonb => 3807,
+        }
+    }
+}
+
 impl DataType {
+    /// Stored as microseconds / days in an integer value.
+    pub fn is_datetime(&self) -> bool {
+        matches!(self, DataType::Date | DataType::Time | DataType::Timestamp | DataType::Timestamptz)
+    }
+
+    pub fn is_json(&self) -> bool {
+        matches!(self, DataType::Json | DataType::Jsonb)
+    }
+
+    pub fn is_array(&self) -> bool {
+        matches!(self, DataType::Array(_))
+    }
+
+    /// Short name used in generated internal function names.
+    pub fn short_name(&self) -> &'static str {
+        match self {
+            DataType::Date => "date",
+            DataType::Time => "time",
+            DataType::Timestamp => "timestamp",
+            DataType::Timestamptz => "timestamptz",
+            DataType::Interval => "interval",
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) => "text",
+            DataType::Bool => "bool",
+            DataType::Int2 | DataType::Int4 | DataType::Int8 => "int",
+            DataType::Float4 | DataType::Float8 => "float",
+            DataType::Numeric(_) => "numeric",
+            _ => "other",
+        }
+    }
+
     /// The same type with any length/precision modifier removed.
     pub fn without_typmod(self) -> DataType {
         match self {
@@ -52,6 +197,15 @@ impl DataType {
             DataType::Varchar(_) => 1043,
             DataType::Char(_) => 1042,
             DataType::Uuid => 2950,
+            DataType::Date => 1082,
+            DataType::Time => 1083,
+            DataType::Timestamp => 1114,
+            DataType::Timestamptz => 1184,
+            DataType::Interval => 1186,
+            DataType::Bytea => 17,
+            DataType::Json => 114,
+            DataType::Jsonb => 3802,
+            DataType::Array(e) => e.array_oid(),
             DataType::Unknown => 705,
         }
     }
@@ -61,7 +215,9 @@ impl DataType {
             DataType::Bool => 1,
             DataType::Int2 => 2,
             DataType::Int4 | DataType::Float4 => 4,
-            DataType::Int8 | DataType::Float8 => 8,
+            DataType::Int8 | DataType::Float8 | DataType::Time | DataType::Timestamp | DataType::Timestamptz => 8,
+            DataType::Date => 4,
+            DataType::Interval => 16,
             _ => -1,
         }
     }
@@ -82,6 +238,15 @@ impl DataType {
             DataType::Char(None) => "bpchar".into(),
             DataType::Char(Some(n)) => format!("character({n})"),
             DataType::Uuid => "uuid".into(),
+            DataType::Date => "date".into(),
+            DataType::Time => "time without time zone".into(),
+            DataType::Timestamp => "timestamp without time zone".into(),
+            DataType::Timestamptz => "timestamp with time zone".into(),
+            DataType::Interval => "interval".into(),
+            DataType::Bytea => "bytea".into(),
+            DataType::Json => "json".into(),
+            DataType::Jsonb => "jsonb".into(),
+            DataType::Array(e) => format!("{}[]", e.data_type().name()),
             DataType::Unknown => "unknown".into(),
         }
     }
@@ -91,7 +256,8 @@ impl DataType {
             "bool" | "boolean" => DataType::Bool,
             "int2" | "smallint" => DataType::Int2,
             "int" | "int4" | "integer" | "serial" => DataType::Int4,
-            "int8" | "bigint" | "bigserial" => DataType::Int8,
+            "int8" | "bigint" | "bigserial" | "oid" | "regclass" | "regtype" | "regproc" | "regnamespace" => DataType::Int8,
+            "name" => DataType::Text,
             "float4" | "real" => DataType::Float4,
             "float8" | "float" | "double precision" => DataType::Float8,
             "numeric" | "decimal" => DataType::Numeric(None),
@@ -100,6 +266,14 @@ impl DataType {
             "char" | "character" => DataType::Char(Some(len.unwrap_or(1))),
             "bpchar" => DataType::Char(len),
             "uuid" => DataType::Uuid,
+            "date" => DataType::Date,
+            "time" | "time without time zone" => DataType::Time,
+            "timestamp" | "timestamp without time zone" => DataType::Timestamp,
+            "timestamptz" | "timestamp with time zone" => DataType::Timestamptz,
+            "interval" => DataType::Interval,
+            "bytea" => DataType::Bytea,
+            "json" => DataType::Json,
+            "jsonb" => DataType::Jsonb,
             other => {
                 return Err(PgError::new(
                     "42704",
@@ -148,6 +322,10 @@ impl DataType {
                 Some(if x.numeric_rank() >= y.numeric_rank() { x } else { y })
             }
             (x, y) if x.is_string() && y.is_string() => Some(DataType::Text),
+            (DataType::Date, DataType::Timestamp) | (DataType::Timestamp, DataType::Date) => Some(DataType::Timestamp),
+            (DataType::Date, DataType::Timestamptz) | (DataType::Timestamptz, DataType::Date) => Some(DataType::Timestamptz),
+            (DataType::Timestamp, DataType::Timestamptz) | (DataType::Timestamptz, DataType::Timestamp) => Some(DataType::Timestamptz),
+            (DataType::Json, DataType::Jsonb) | (DataType::Jsonb, DataType::Json) => Some(DataType::Jsonb),
             _ => None,
         }
     }
@@ -176,6 +354,12 @@ pub enum Value {
     /// Arbitrary-precision decimal.
     Numeric(Numeric),
     Text(String),
+    /// `interval`
+    Interval(crate::datetime::Interval),
+    /// `bytea`
+    Bytes(Vec<u8>),
+    /// An array (nested arrays for more dimensions).
+    Array(Vec<Value>),
 }
 
 impl Value {
@@ -223,6 +407,9 @@ impl Value {
             Value::Float(_) => "double precision",
             Value::Numeric(..) => "numeric",
             Value::Text(_) => "text",
+            Value::Interval(_) => "interval",
+            Value::Bytes(_) => "bytea",
+            Value::Array(_) => "anyarray",
         }
     }
 
@@ -318,6 +505,56 @@ impl Value {
                     None => Ok(Value::Numeric(n)),
                 }
             }
+            DataType::Date | DataType::Time | DataType::Timestamp | DataType::Timestamptz => match self {
+                // already an internal day / microsecond count of the same type
+                Value::Int(_) => Ok(self.clone()),
+                Value::Text(s) => {
+                    use crate::datetime as dt;
+                    let v = match ty {
+                        DataType::Date => dt::parse_date(s),
+                        DataType::Time => dt::parse_time(s),
+                        DataType::Timestamp => dt::parse_timestamp(s, false),
+                        _ => dt::parse_timestamp(s, true),
+                    }?;
+                    if ty == DataType::Date && (v > i32::MAX as i64 || v < i32::MIN as i64) {
+                        return Err(PgError::new("22008", "date out of range"));
+                    }
+                    Ok(Value::Int(v))
+                }
+                _ => Err(cannot_cast(self, ty)),
+            },
+            DataType::Interval => match self {
+                Value::Interval(_) => Ok(self.clone()),
+                Value::Text(s) => crate::datetime::parse_interval(s).map(Value::Interval),
+                _ => Err(cannot_cast(self, ty)),
+            },
+            DataType::Bytea => match self {
+                Value::Bytes(_) => Ok(self.clone()),
+                Value::Text(s) => parse_bytea(s).map(Value::Bytes),
+                _ => Err(cannot_cast(self, ty)),
+            },
+            DataType::Json => match self {
+                Value::Text(s) => {
+                    crate::json::check_json(s)?;
+                    Ok(Value::Text(s.clone()))
+                }
+                _ => Err(cannot_cast(self, ty)),
+            },
+            DataType::Jsonb => match self {
+                Value::Text(s) => crate::json::jsonb_text(s).map(Value::Text),
+                _ => Err(cannot_cast(self, ty)),
+            },
+            DataType::Array(e) => {
+                let et = e.data_type();
+                match self {
+                    Value::Array(items) => items.iter().map(|v| v.cast_impl(et, explicit)).collect::<Result<Vec<_>>>().map(Value::Array),
+                    Value::Text(s) => {
+                        let item = crate::arrays::parse_literal(s)?;
+                        array_from_item(&item, et).map(Value::Array)
+                    }
+                    _ => Err(cannot_cast(self, ty)),
+                }
+            }
             DataType::Text => Ok(Value::Text(self.text_for_cast())),
             DataType::Uuid => match self {
                 Value::Text(s) => parse_uuid(s).map(Value::Text).ok_or_else(|| invalid(self)),
@@ -380,6 +617,9 @@ impl Value {
             Value::Float(f) => format_float(*f),
             Value::Numeric(n) => n.to_string(),
             Value::Text(s) => s.clone(),
+            Value::Interval(iv) => crate::datetime::format_interval(iv),
+            Value::Bytes(b) => bytea_out(b),
+            Value::Array(items) => array_out(items, None),
         }
     }
 
@@ -387,6 +627,10 @@ impl Value {
     /// (the same bytes as `to_text_typed`, without building a String for
     /// the common kinds).
     pub fn write_text_typed(&self, ty: DataType, out: &mut Vec<u8>) {
+        if ty.is_datetime() || ty.is_array() {
+            out.extend_from_slice(self.to_text_typed(ty).as_bytes());
+            return;
+        }
         match self {
             Value::Null => {}
             Value::Bool(b) => out.push(if *b { b't' } else { b'f' }),
@@ -398,8 +642,14 @@ impl Value {
 
     /// Output representation for a value of a known column type.
     pub fn to_text_typed(&self, ty: DataType) -> String {
+        use crate::datetime as dt;
         match (self, ty) {
             (Value::Float(f), DataType::Float4) => format_float4(*f),
+            (Value::Int(i), DataType::Date) => dt::format_date(*i),
+            (Value::Int(i), DataType::Time) => dt::format_time(*i),
+            (Value::Int(i), DataType::Timestamp) => dt::format_timestamp(*i, false),
+            (Value::Int(i), DataType::Timestamptz) => dt::format_timestamp(*i, true),
+            (Value::Array(items), DataType::Array(e)) => array_out(items, Some(e.data_type())),
             _ => self.to_text(),
         }
     }
@@ -414,6 +664,18 @@ impl Value {
             (Value::Numeric(a), Value::Numeric(b)) => Some(a.cmp(b)),
             (Value::Numeric(a), Value::Int(b)) => Some(a.cmp(&Numeric::from_i64(*b))),
             (Value::Int(a), Value::Numeric(b)) => Some(Numeric::from_i64(*a).cmp(b)),
+            (Value::Interval(a), Value::Interval(b)) => Some(a.key().cmp(&b.key())),
+            (Value::Bytes(a), Value::Bytes(b)) => Some(a.cmp(b)),
+            (Value::Array(a), Value::Array(b)) => {
+                let mut r = Ordering::Equal;
+                for (x, y) in a.iter().zip(b.iter()) {
+                    r = x.sort_cmp(y);
+                    if r != Ordering::Equal {
+                        break;
+                    }
+                }
+                Some(if r == Ordering::Equal { a.len().cmp(&b.len()) } else { r })
+            }
             (Value::Text(s), Value::Bool(b)) => Some(parse_bool(s)?.cmp(b)),
             (Value::Bool(b), Value::Text(s)) => Some(b.cmp(&parse_bool(s)?)),
             (a, b) => {
@@ -490,6 +752,16 @@ impl Value {
             }
             Value::Bool(b) => format!("b{b}"),
             Value::Text(s) => format!("s{s}"),
+            Value::Interval(iv) => format!("i{}", iv.key()),
+            Value::Bytes(b) => format!("y{}", bytea_out(b)),
+            Value::Array(items) => {
+                let mut o = String::from("a");
+                for v in items {
+                    o.push_str(&v.group_key());
+                    o.push('\u{1}');
+                }
+                o
+            }
         }
     }
 }
@@ -502,6 +774,87 @@ impl fmt::Display for Value {
             write!(f, "{}", self.to_text())
         }
     }
+}
+
+pub fn bytea_out(b: &[u8]) -> String {
+    let mut s = String::with_capacity(2 + b.len() * 2);
+    s.push_str("\\x");
+    for x in b {
+        s.push_str(&format!("{x:02x}"));
+    }
+    s
+}
+
+/// bytea input: `\x` hex form or the escape format.
+pub fn parse_bytea(s: &str) -> Result<Vec<u8>> {
+    if let Some(h) = s.strip_prefix("\\x") {
+        let h: Vec<u8> = h.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        if h.len() % 2 != 0 {
+            return Err(PgError::new("22023", "invalid hexadecimal data: odd number of digits"));
+        }
+        let mut out = Vec::with_capacity(h.len() / 2);
+        for p in h.chunks(2) {
+            let d = |c: u8| (c as char).to_digit(16).ok_or_else(|| PgError::new("22023", format!("invalid hexadecimal digit: \"{}\"", c as char)));
+            out.push((d(p[0])? * 16 + d(p[1])?) as u8);
+        }
+        return Ok(out);
+    }
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            if b.get(i + 1) == Some(&b'\\') {
+                out.push(b'\\');
+                i += 2;
+            } else if i + 3 < b.len() + 0 && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+                out.push(((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0'));
+                i += 4;
+            } else {
+                return Err(PgError::new("22P02", "invalid input syntax for type bytea"));
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn array_from_item(item: &crate::arrays::Item, et: DataType) -> Result<Vec<Value>> {
+    use crate::arrays::Item;
+    let Item::List(v) = item else { return Ok(vec![]) };
+    let mut out = Vec::new();
+    for it in v {
+        out.push(match it {
+            Item::Elem(None) => Value::Null,
+            Item::Elem(Some(t)) => Value::Text(t.clone()).cast(et)?,
+            l @ Item::List(_) => Value::Array(array_from_item(l, et)?),
+        });
+    }
+    Ok(out)
+}
+
+pub fn array_out(items: &[Value], elem: Option<DataType>) -> String {
+    let mut o = String::from("{");
+    for (i, v) in items.iter().enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        match v {
+            Value::Null => o.push_str("NULL"),
+            Value::Array(inner) => o.push_str(&array_out(inner, elem)),
+            v => {
+                let t = match elem {
+                    Some(t) => v.to_text_typed(t),
+                    None => v.to_text(),
+                };
+                o.push_str(&crate::arrays::quote_elem(&t));
+            }
+        }
+    }
+    o.push('}');
+    o
 }
 
 fn float_cmp(x: f64, y: f64) -> Ordering {

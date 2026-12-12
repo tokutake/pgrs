@@ -37,4 +37,7 @@ python3 compat/compare.py --pg-port 55433
 
 ### 未実装機能 (参考)
 
-日付と時刻の型、ウィンドウ関数、配列、json、bytea、正規表現、`generate_series`、`pg_catalog`、`information_schema`、`SAVEPOINT`、`LATERAL`、`UPDATE ... FROM`、行コンストラクタは未対応です。
+`90_unimplemented.sql` に挙げた機能 (日付と時刻の型、ウィンドウ関数、配列、json、bytea、正規表現、`generate_series`、`pg_catalog`、`information_schema`、`SAVEPOINT`、`LATERAL`、`UPDATE ... FROM`、行コンストラクタ) は、その後すべて実装しました。
+この環境には PostgreSQL 本体がないため、これらの文の出力は PostgreSQL とは比較していません (上の表は実装前の測定結果のままです)。
+代わりに、既存の 505 文 (`01`〜`15`) を実装前のバイナリと現在のバイナリで実行して出力を比べ、差がない (= 実装前に 100% 一致していた出力が変わっていない) ことを確認しています。
+新機能の期待値は `tests/new_features.rs` に PostgreSQL 16 の挙動として書いてあります。

@@ -273,6 +273,9 @@ impl<'a> Executor<'a> {
                 }
                 self.exec(body, env)
             }
+            Plan::FunctionScan { name, args, .. } => self.function_scan(name, args, env),
+            Plan::LateralJoin { left, right, kind, cond, lwidth, rwidth } => self.lateral_join(left, right, *kind, cond.as_ref(), *lwidth, *rwidth, env),
+            Plan::Window { input, calls } => self.window(input, calls, env),
         }
     }
 
@@ -1533,6 +1536,9 @@ impl<'a> Executor<'a> {
             }
             BExpr::ScalarSub(sub) => {
                 let rows = self.sub_rows(sub, env)?;
+                if sub.as_array {
+                    return Ok(Value::Array(rows.iter().map(|r| r[0].clone()).collect()));
+                }
                 match rows.len() {
                     0 => Ok(Value::Null),
                     1 => Ok(rows[0][0].clone()),
@@ -1598,6 +1604,9 @@ impl<'a> Executor<'a> {
     }
 
     fn call_function(&mut self, name: &str, a: Vec<Value>, ty: DataType) -> Result<Value> {
+        if let Some(r) = crate::funcs::call(name, &a, ty) {
+            return r;
+        }
         // functions that handle NULL themselves
         match name {
             "__assign__" => return a[0].assign(ty),
@@ -2259,7 +2268,7 @@ impl NumSum {
     }
 }
 
-fn compare_sort(a: &Value, b: &Value, asc: bool, nulls_first: bool) -> Ordering {
+pub(crate) fn compare_sort(a: &Value, b: &Value, asc: bool, nulls_first: bool) -> Ordering {
     match (a.is_null(), b.is_null()) {
         (true, true) => Ordering::Equal,
         (true, false) => if nulls_first { Ordering::Less } else { Ordering::Greater },
@@ -2441,10 +2450,13 @@ fn hash_class(v: &Value) -> u8 {
         Value::Text(_) => 2,
         Value::Bool(_) => 3,
         Value::Null => 4,
+        Value::Interval(_) => 5,
+        Value::Bytes(_) => 6,
+        Value::Array(_) => 7,
     }
 }
 
-fn row_key<'a>(vals: impl Iterator<Item = &'a Value>) -> HKey {
+pub(crate) fn row_key<'a>(vals: impl Iterator<Item = &'a Value>) -> HKey {
     vals.map(|v| v.key_part()).collect()
 }
 
@@ -2653,7 +2665,7 @@ fn like_match_units<T: Copy + PartialEq>(s: &[T], p: &[T], pct: T, us: T, esc: T
 // ---------------------------------------------------------------- aggregates
 
 #[derive(Clone)]
-enum AggAcc {
+pub(crate) enum AggAcc {
     Count(i64),
     SumInt(i128, bool),
     SumFloat(f64, bool),
@@ -2666,7 +2678,7 @@ enum AggAcc {
 }
 
 impl AggAcc {
-    fn new(spec: &AggSpec) -> AggWithState {
+    pub(crate) fn new(spec: &AggSpec) -> AggWithState {
         let acc = match spec.func {
             AggFunc::Count | AggFunc::CountStar => AggAcc::Count(0),
             AggFunc::Sum => match spec.ty {
@@ -2687,13 +2699,13 @@ impl AggAcc {
 }
 
 #[derive(Clone)]
-struct AggWithState {
+pub(crate) struct AggWithState {
     acc: AggAcc,
     seen: Option<Box<HashSet<HKey>>>,
 }
 
 impl AggWithState {
-    fn add(&mut self, spec: &AggSpec, args: &[Value]) -> Result<()> {
+    pub(crate) fn add(&mut self, spec: &AggSpec, args: &[Value]) -> Result<()> {
         if spec.func == AggFunc::CountStar {
             if let AggAcc::Count(c) = &mut self.acc {
                 *c += 1;
@@ -2791,7 +2803,7 @@ impl AggWithState {
         Ok(())
     }
 
-    fn finish(self, spec: &AggSpec) -> Result<Value> {
+    pub(crate) fn finish(self, spec: &AggSpec) -> Result<Value> {
         Ok(match self.acc {
             AggAcc::Count(c) => Value::Int(c),
             AggAcc::SumInt(s, any) => {

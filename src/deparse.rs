@@ -21,6 +21,7 @@ fn literal(v: &Value) -> String {
         Value::Int(i) => i.to_string(),
         Value::Float(_) | Value::Numeric(..) => v.to_text(),
         Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
+        v => format!("'{}'", v.to_text().replace('\'', "''")),
     }
 }
 
@@ -34,6 +35,7 @@ pub fn expr_to_sql(e: &Expr) -> String {
         Expr::Column { table: Some(t), name, .. } => format!("{}.{}", quote_ident(t), quote_ident(name)),
         Expr::Column { table: None, name, .. } => quote_ident(name),
         Expr::Param(n) => format!("${n}"),
+        Expr::Window { func, .. } => format!("{} OVER ()", expr_to_sql(func)),
         Expr::Unary { op, expr, .. } => match op {
             UnaryOp::Not => format!("(NOT {})", expr_to_sql(expr)),
             UnaryOp::Neg => format!("(- {})", expr_to_sql(expr)),

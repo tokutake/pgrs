@@ -1,0 +1,156 @@
+//! SCRAM-SHA-256 password authentication (RFC 5802 / RFC 7677), server side.
+
+use crate::sha256::{hmac_sha256, sha256};
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { B64[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { B64[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = 0u32;
+    let mut bits = 0;
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        let v = B64.iter().position(|x| *x == c)? as u32;
+        buf = buf << 6 | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut s = salt.to_vec();
+    s.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &s);
+    let mut t = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for (a, b) in t.iter_mut().zip(u) {
+            *a ^= b;
+        }
+    }
+    t
+}
+
+/// Random bytes from the operating system (falls back to a clock-seeded mix).
+pub fn random_bytes(n: usize) -> Vec<u8> {
+    use std::io::Read;
+    let mut v = vec![0u8; n];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut v)).is_ok() {
+        return v;
+    }
+    let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1) | 1;
+    for b in v.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = (x >> 24) as u8;
+    }
+    v
+}
+
+/// One authentication exchange.
+pub struct Scram {
+    password: String,
+    client_first_bare: String,
+    server_first: String,
+    nonce: String,
+    salt: Vec<u8>,
+    iterations: u32,
+}
+
+impl Scram {
+    /// Handle the client-first message; returns the server-first message.
+    pub fn start(password: &str, client_first: &str) -> Option<(Scram, String)> {
+        // gs2 header "n,,", then n=user,r=nonce
+        let bare = client_first.strip_prefix("n,,").or_else(|| client_first.strip_prefix("y,,"))?;
+        let cnonce = bare.split(',').find_map(|p| p.strip_prefix("r="))?;
+        let salt = random_bytes(16);
+        let nonce = format!("{cnonce}{}", b64_encode(&random_bytes(18)));
+        let iterations = 4096;
+        let server_first = format!("r={nonce},s={},i={iterations}", b64_encode(&salt));
+        Some((Scram { password: password.to_string(), client_first_bare: bare.to_string(), server_first: server_first.clone(), nonce, salt, iterations }, server_first))
+    }
+
+    /// Verify the client-final message; returns the server-final message on success.
+    pub fn finish(&self, client_final: &str) -> Option<String> {
+        let proof_at = client_final.rfind(",p=")?;
+        let without_proof = &client_final[..proof_at];
+        let proof = b64_decode(&client_final[proof_at + 3..])?;
+        let nonce = without_proof.split(',').find_map(|p| p.strip_prefix("r="))?;
+        if nonce != self.nonce || proof.len() != 32 {
+            return None;
+        }
+        let auth = format!("{},{},{}", self.client_first_bare, self.server_first, without_proof);
+        let salted = pbkdf2_sha256(self.password.as_bytes(), &self.salt, self.iterations);
+        let client_key = hmac_sha256(&salted, b"Client Key");
+        let stored = sha256(&client_key);
+        let sig = hmac_sha256(&stored, auth.as_bytes());
+        let mut ok = 0u8;
+        for i in 0..32 {
+            ok |= (client_key[i] ^ sig[i]) ^ proof[i];
+        }
+        if ok != 0 {
+            return None;
+        }
+        let server_key = hmac_sha256(&salted, b"Server Key");
+        Some(format!("v={}", b64_encode(&hmac_sha256(&server_key, auth.as_bytes()))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_roundtrip() {
+        for s in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+            assert_eq!(b64_decode(&b64_encode(s.as_bytes())).unwrap(), s.as_bytes());
+        }
+        assert_eq!(b64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn pbkdf2_known_vector() {
+        // RFC 7914 section 11: PBKDF2-HMAC-SHA-256("passwd", "salt", 1)
+        let k = pbkdf2_sha256(b"passwd", b"salt", 1);
+        assert_eq!(crate::sha256::hex(&k)[..16].to_string(), "55ac046e56e3089f");
+    }
+
+    #[test]
+    fn full_exchange() {
+        let (sc, first) = Scram::start("secret", "n,,n=u,r=abc").unwrap();
+        // act as the client
+        let salt_b64 = first.split(',').find_map(|p| p.strip_prefix("s=")).unwrap();
+        let salt = b64_decode(salt_b64).unwrap();
+        let nonce = first.split(',').find_map(|p| p.strip_prefix("r=")).unwrap();
+        let without = format!("c=biws,r={nonce}");
+        let auth = format!("n=u,r=abc,{first},{without}");
+        let salted = pbkdf2_sha256(b"secret", &salt, 4096);
+        let ck = hmac_sha256(&salted, b"Client Key");
+        let sig = hmac_sha256(&sha256(&ck), auth.as_bytes());
+        let proof: Vec<u8> = ck.iter().zip(sig).map(|(a, b)| a ^ b).collect();
+        let fin = format!("{without},p={}", b64_encode(&proof));
+        assert!(sc.finish(&fin).unwrap().starts_with("v="));
+        let bad = format!("{without},p={}", b64_encode(&[0u8; 32]));
+        assert!(sc.finish(&bad).is_none());
+    }
+}

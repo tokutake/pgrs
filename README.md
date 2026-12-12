@@ -1,13 +1,13 @@
 # pgrs — PostgreSQL の Rust 移植
 
 PostgreSQL のバックエンドを Rust で段階的に作り直すプロジェクトです。
-外部クレートに依存せず、標準ライブラリだけで書いています。
+外部クレートに依存せず、標準ライブラリだけで書いています (S3 と TLS は、それぞれ `--features s3` / `--features tls` を付けたときだけ依存を使います)。
 `psql` などの既存クライアントから、PostgreSQL のワイヤプロトコル (v3) でそのまま接続できます。
 
 ```sh
 cargo build --release
 ./target/release/pgrs -D ./data -p 5432      # データディレクトリを使って起動
-psql -h 127.0.0.1 -p 5432 -U postgres         # 認証は trust 相当
+psql -h 127.0.0.1 -p 5432 -U postgres         # 認証は trust 相当 (--password を付けると SCRAM-SHA-256)
 ```
 
 `--memory` を付けると、永続化しないインメモリモードで起動します。
@@ -116,8 +116,20 @@ pgrs --store s3://my-bucket/prod -h 0.0.0.0 -p 5432 --replica            # レ�
 * サブクエリ: スカラー、`IN`、`EXISTS`、`ANY`/`ALL`、相関サブクエリ、FROM 句のサブクエリ、`WITH` (CTE)
 * `UNION`/`INTERSECT`/`EXCEPT` [ALL]、`VALUES`
 * 型: `boolean`、`smallint`、`integer`、`bigint`、`real`、`double precision`、`numeric(p,s)`、`text`、`varchar(n)`、`char(n)`
-* 集約: `count`、`sum`、`avg`、`min`、`max`、`bool_and`、`bool_or`、`string_agg` (`DISTINCT` 付きも可)
-* `BEGIN`/`COMMIT`/`ROLLBACK`、`SET`/`SHOW`、`EXPLAIN`
+* 集約 (OVER なし): `count`、`sum`、`avg`、`min`、`max`、`bool_and`、`bool_or`、`string_agg` (`DISTINCT` 付きも可)
+* `BEGIN [ISOLATION LEVEL ...]`/`COMMIT`/`ROLLBACK`、`SAVEPOINT`/`RELEASE`/`ROLLBACK TO`、`SET`/`SHOW`、`EXPLAIN`
+* 分離レベル: `READ COMMITTED` (既定) と `REPEATABLE READ`。後者はトランザクション全体で 1 つのスナップショットを使い、他のトランザクションが更新した行を書こうとすると `40001 could not serialize access due to concurrent update` を返します (`SERIALIZABLE` は同じ動作)
+* 行ロック: `SELECT ... FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE` (ロックした行を更新しようとする他のトランザクションは、終了まで待ちます)
+* `UPDATE ... FROM`、`DELETE ... USING`
+* `COPY table [(columns)] FROM STDIN` / `COPY table | (query) TO STDOUT` (テキスト形式、CSV 形式、`HEADER`、`DELIMITER`、`NULL`、`QUOTE`)
+* ウィンドウ関数: `row_number`、`rank`、`dense_rank`、`percent_rank`、`cume_dist`、`ntile`、`lag`、`lead`、`first_value`、`last_value`、`nth_value`、集約関数の `OVER`。`PARTITION BY`、`ORDER BY`、`ROWS` / `GROUPS` フレーム
+* `LATERAL`、FROM 句の関数 (`generate_series`、`generate_subscripts`、`unnest`、`regexp_split_to_table`、`string_to_table`、`json_array_elements`、`json_each` など)、`WITH RECURSIVE`
+* 日付と時刻: `date`、`time`、`timestamp`、`timestamptz`、`interval` (リテラル、算術、比較、`extract`/`date_part`、`date_trunc`、`age`、`to_char`、`to_date`、`to_timestamp`、`make_*`、`AT TIME ZONE`、`now()` など)
+* `bytea`、`json`/`jsonb` (`->`、`->>`、`#>`、`#>>`、`@>`、`<@`、`?`、`jsonb_set`、`to_jsonb`、`json_build_object` など)、配列 (`ARRAY[...]`、添字とスライス、`||`、`ANY`/`ALL`、`@>`、`&&`、`array_*`、`unnest`、`ARRAY(subquery)`)
+* 正規表現: `~`、`~*`、`!~`、`!~*`、`regexp_replace`、`regexp_match(es)`、`regexp_split_to_array`、`regexp_count`、`substring(text from pattern)` (自前のバックトラック方式のエンジン)
+* `format`、`overlay`、`encode`/`decode`、`sha256` など (`funcs.rs`)
+* システムカタログ: `pg_class`、`pg_attribute`、`pg_index`、`pg_constraint`、`pg_type`、`pg_namespace`、`pg_tables`、`pg_indexes`、`information_schema.tables` / `columns` など。psql の `\d`、`\d+`、`\dt`、`\di`、`\dn`、`\l`、`\du` が動きます
+* 認証と暗号化: `--password` による SCRAM-SHA-256、`--ssl-cert` / `--ssl-key` による TLS (`cargo build --features tls`、rustls を使います。既定のビルドは依存なしのままです)
 * エラーは PostgreSQL と同じ SQLSTATE コードとメッセージで返します (例: `23505 duplicate key value violates unique constraint "t_pkey"`)
 
 ## テスト
@@ -128,6 +140,7 @@ PostgreSQL 本体の regress テストは使わず、このプロジェクト用
 cargo test
 ```
 
+* `tests/new_features.rs`: ウィンドウ関数、LATERAL、日付時刻、配列・json・正規表現、SAVEPOINT、REPEATABLE READ と行ロック、`UPDATE ... FROM`、カタログ、`COPY`
 * `tests/queries.rs`: SQL の動作 (演算、NULL の三値論理、結合、集約、サブクエリ、制約、トランザクション、並行セッションの MVCC)
 * `tests/durability.rs`: WAL の再生、チェックポイント (tid の詰め直しを含む)、書きかけの WAL、ロールバックした DDL
 * `tests/parallel_scan.rs`: 並列スキャン・部分集約・並列ハッシュ結合・DISTINCT・ソート・IN (サブクエリ) の結果が 1 スレッドのときと同じこと (行とグループの順序、numeric の桁数、min/max の同値、同順位の行の順序、エラー、MVCC の可視性)
@@ -138,12 +151,22 @@ cargo test
 * `tests/s3_store.rs`: S3 クライアント (`cargo test --features s3` で実行)。SigV4 署名を検証する S3 互換のテスト用サーバに対して、条件付き PUT、一覧のページング、リトライ、データベース全体の動作を確認
 * 各モジュール内の単体テスト (字句解析、構文解析、ページ形式、可視性判定、CRC、MD5、numeric のバイナリ形式など)
 
-## 今後の予定 (未対応の主な機能)
+## 今後の予定 (未対応の機能)
 
-1. システムカタログ (`pg_catalog`、`information_schema`)。対応すると psql の `\d` が使えるようになります。
-2. 任意精度の `numeric` (現在は内部で f64 を使っています)
-3. 日付と時刻の型 (`date`、`timestamp`、`interval`)、`bytea`、`json`/`jsonb`、配列
-4. ウィンドウ関数、`WITH RECURSIVE`、`LATERAL`、`UPDATE ... FROM`
-5. `COPY`、パスワード認証 (SCRAM)、SSL
-6. REPEATABLE READ / SERIALIZABLE、行ロック (`SELECT ... FOR UPDATE`)、SAVEPOINT
-7. ストレージ: バッファマネージャとページ単位の差分書き込み、TOAST、コストベースのオプティマイザ
+次の機能はまだありません。
+
+1. ストレージ: バッファマネージャとページ単位の差分書き込み、TOAST (起動時にデータ全体をメモリに読み込む設計のままです)
+2. コストベースのオプティマイザ (結合順序は FROM 句の並びのまま。統計情報もありません)
+3. SERIALIZABLE の述語ロック (SSI)。`SERIALIZABLE` は `REPEATABLE READ` と同じ動作です
+4. 一部の細かい制限 (下の「制限」を参照)
+
+### 制限
+
+* `SELECT ... FOR UPDATE` は単一の表への問い合わせだけに対応します (結合・`GROUP BY`・`DISTINCT` と一緒だと `0A000`)。`NOWAIT`/`SKIP LOCKED` は受け付けません。`LIMIT` 付きでも、条件に合う全行をロックします
+* select 句の集合返却関数 (`select generate_series(1,3)`) は 1 つだけ対応します
+* ウィンドウ関数の `RANGE` フレームは `UNBOUNDED`/`CURRENT ROW` のみです
+* `COPY` はテキスト形式と CSV 形式の `STDIN`/`STDOUT` だけです (ファイル・`PROGRAM`・バイナリ形式なし)。簡易クエリのプロトコルでのみ動きます
+* `row(...)` は `record` 型ではなく、`text` として扱います (比較は要素ごとに展開します)
+* `::regclass` は表名ではなく OID の数値だけを受け付けます
+* カタログ (`pg_catalog`、`information_schema`) は読み取り専用の仮想的な表で、psql の `\d`、`\dt`、`\di`、`\dn`、`\l`、`\du` が使える範囲です。スキーマ名は無視します (public だけ)
+* `SET TRANSACTION ISOLATION LEVEL` は最初の問い合わせの前だけ使えます。`READ UNCOMMITTED` は `READ COMMITTED` と同じです

@@ -45,6 +45,8 @@ impl Scope {
 #[derive(Debug)]
 pub struct SubPlan {
     pub plan: Plan,
+    /// ARRAY(subquery): collect the rows into one array value.
+    pub as_array: bool,
     pub correlated: bool,
     pub cache: RefCell<Option<Rc<Vec<Row>>>>,
     /// For a correlated EXISTS whose correlation is only through equality
@@ -145,6 +147,40 @@ pub struct AggSpec {
     /// FILTER (WHERE ...) condition.
     pub filter: Option<BExpr>,
 }
+
+/// What a window call computes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WinKind {
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    Lag,
+    Lead,
+    FirstValue,
+    LastValue,
+    NthValue,
+    /// An aggregate used as a window function (uses `WinCall::agg`).
+    Agg,
+}
+
+/// One window function call: results are appended to each input row.
+#[derive(Debug)]
+pub struct WinCall {
+    pub kind: WinKind,
+    pub args: Vec<BExpr>,
+    pub agg: Option<AggSpec>,
+    pub ty: DataType,
+    pub partition: Vec<BExpr>,
+    pub order: Vec<SortKey>,
+    pub frame: Option<crate::ast::WindowFrame>,
+}
+
+/// Column indexes at or above this value are window-result placeholders
+/// (`WIN_BASE + k` = k-th window call), fixed up once the width is known.
+pub const WIN_BASE: usize = usize::MAX / 2;
 
 #[derive(Debug)]
 pub enum BExpr {
@@ -402,6 +438,13 @@ pub enum Plan {
     /// predicates, so the search only has to return a superset.
     IndexScan { oid: Oid, name: String, index_no: usize, index_name: String, key: Vec<BExpr>, range: Option<IndexRange>, with_tid: bool },
     Values { rows: Vec<Vec<BExpr>> },
+    /// A set-returning function in FROM (`generate_series`, `unnest`, ...).
+    FunctionScan { name: String, args: Vec<BExpr>, ty: DataType },
+    /// For each left row, run `right` with the left row visible as the
+    /// enclosing row (LATERAL). `kind` is Inner or Left.
+    LateralJoin { left: Box<Plan>, right: Box<Plan>, kind: JoinKind, cond: Option<BExpr>, lwidth: usize, rwidth: usize },
+    /// Append one column per window call to every input row.
+    Window { input: Box<Plan>, calls: Vec<WinCall> },
     CteScan { id: usize, name: String },
     Filter { input: Box<Plan>, pred: BExpr },
     Project { input: Box<Plan>, exprs: Vec<BExpr> },
@@ -456,10 +499,15 @@ impl Plan {
 
     fn for_each_child(&self, f: &mut dyn FnMut(&Plan)) {
         match self {
-            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
+            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::FunctionScan { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
             Plan::RecursiveUnion { nonrec, rec, .. } => {
                 f(nonrec);
                 f(rec);
+            }
+            Plan::Window { input, .. } => f(input),
+            Plan::LateralJoin { left, right, .. } => {
+                f(left);
+                f(right);
             }
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
@@ -483,10 +531,15 @@ impl Plan {
 
     fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Plan)) {
         match self {
-            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
+            Plan::Result | Plan::SeqScan { .. } | Plan::IndexScan { .. } | Plan::Values { .. } | Plan::FunctionScan { .. } | Plan::CteScan { .. } | Plan::WorkTableScan { .. } => {}
             Plan::RecursiveUnion { nonrec, rec, .. } => {
                 f(nonrec);
                 f(rec);
+            }
+            Plan::Window { input, .. } => f(input),
+            Plan::LateralJoin { left, right, .. } => {
+                f(left);
+                f(right);
             }
             Plan::Filter { input, .. }
             | Plan::Project { input, .. }
@@ -515,6 +568,19 @@ impl Plan {
                 range.iter().flat_map(|r| r.exprs()).for_each(|e| f(e));
             }
             Plan::Values { rows } => rows.iter().flatten().for_each(|e| f(e)),
+            Plan::FunctionScan { args, .. } => args.iter().for_each(|e| f(e)),
+            Plan::LateralJoin { cond, .. } => cond.iter().for_each(|e| f(e)),
+            Plan::Window { calls, .. } => {
+                for c in calls {
+                    c.args.iter().for_each(|e| f(e));
+                    c.partition.iter().for_each(|e| f(e));
+                    c.order.iter().for_each(|k| f(&k.expr));
+                    if let Some(a) = &c.agg {
+                        a.args.iter().for_each(|e| f(e));
+                        a.filter.iter().for_each(|e| f(e));
+                    }
+                }
+            }
             Plan::Filter { pred, .. } => f(pred),
             Plan::Project { exprs, .. } => exprs.iter().for_each(|e| f(e)),
             Plan::NestedLoop { cond, .. } => cond.iter().for_each(|e| f(e)),
@@ -540,6 +606,19 @@ impl Plan {
                 }
             }
             Plan::Values { rows } => rows.iter_mut().flatten().for_each(|e| f(e)),
+            Plan::FunctionScan { args, .. } => args.iter_mut().for_each(|e| f(e)),
+            Plan::LateralJoin { cond, .. } => cond.iter_mut().for_each(|e| f(e)),
+            Plan::Window { calls, .. } => {
+                for c in calls {
+                    c.args.iter_mut().for_each(|e| f(e));
+                    c.partition.iter_mut().for_each(|e| f(e));
+                    c.order.iter_mut().for_each(|k| f(&mut k.expr));
+                    if let Some(a) = &mut c.agg {
+                        a.args.iter_mut().for_each(|e| f(e));
+                        a.filter.iter_mut().for_each(|e| f(e));
+                    }
+                }
+            }
             Plan::Filter { pred, .. } => f(pred),
             Plan::Project { exprs, .. } => exprs.iter_mut().for_each(|e| f(e)),
             Plan::NestedLoop { cond, .. } => cond.iter_mut().for_each(|e| f(e)),
@@ -568,6 +647,16 @@ impl Plan {
                 out.push(format!("{pad}Index Scan using {index_name} on {name}"))
             }
             Plan::Values { rows } => out.push(format!("{pad}Values Scan ({} rows)", rows.len())),
+            Plan::FunctionScan { name, .. } => out.push(format!("{pad}Function Scan on {name}")),
+            Plan::LateralJoin { left, right, kind, .. } => {
+                out.push(format!("{pad}Nested Loop{}", join_suffix(*kind)));
+                child(left, out);
+                child(right, out);
+            }
+            Plan::Window { input, .. } => {
+                out.push(format!("{pad}WindowAgg"));
+                child(input, out);
+            }
             Plan::CteScan { name, .. } => out.push(format!("{pad}CTE Scan on {name}")),
             Plan::Filter { input, .. } => {
                 // Fold filters into the node below, like PostgreSQL's "Filter:" line
