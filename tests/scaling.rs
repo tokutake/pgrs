@@ -308,3 +308,73 @@ fn connection_limit_refuses_with_53300() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// Large tables are checkpointed as several segment objects, encoded and
+/// loaded in parallel, with indexes bulk-built: a replica (or a restarted
+/// primary) must see exactly what the primary sees.
+#[test]
+fn segmented_checkpoint_loads_the_same_data() {
+    let store = mem();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table big (id int primary key, k int, s text, n numeric)");
+    exec(&mut p, "create index big_k on big (k)");
+    exec(&mut p, "create index big_sk on big (s, k)");
+    exec(&mut p, "create table empty (x int primary key)");
+    exec(&mut p, "create table small (x int)");
+    exec(&mut p, "insert into small values (1), (null)");
+    let rows = 150_000;
+    for lo in (0..rows).step_by(10_000) {
+        let vals: Vec<String> = (lo..lo + 10_000)
+            .map(|i| {
+                let k = if i % 97 == 0 { "null".to_string() } else { (i % 1000).to_string() };
+                let s = if i % 89 == 0 { "null".to_string() } else { format!("'s{}'", i % 50) };
+                format!("({i}, {k}, {s}, {}.{})", i % 7, if i % 2 == 0 { "50" } else { "5" })
+            })
+            .collect();
+        exec(&mut p, &format!("insert into big values {}", vals.join(",")));
+    }
+    // holes and newer versions before the checkpoint renumbers tids
+    exec(&mut p, "delete from big where id % 10 = 3");
+    exec(&mut p, "update big set k = k + 1 where id % 10 = 4");
+    drop(p);
+    primary.checkpoint().unwrap();
+    // big (the first table) is split into segments; the others have one each
+    let objects = keys(&store, "base/");
+    assert_eq!(objects.len(), 3 + 2, "{objects:?}");
+    assert_eq!(objects.iter().filter(|k| k.contains('.')).count(), 2, "{objects:?}");
+
+    let queries = [
+        "select count(*), sum(id), sum(k), count(k), count(s) from big",
+        "select k, count(*) from big where k between 10 and 12 group by k order by k",
+        "select id from big where k is null order by id limit 5",
+        "select id from big where s = 's7' and k = 7 order by id",
+        "select id from big where s is null order by id desc limit 3",
+        "select n, count(*) from big group by n order by n",
+        "select id, k from big where id in (4, 13, 14, 149994, 149999) order by id",
+        "select min(id), max(id) from big",
+        "select count(*) from empty",
+        "select x from small order by x",
+    ];
+    let mut p = Session::new(primary.clone());
+    let expected: Vec<Vec<String>> = queries.iter().map(|q| flat(&mut p, q)).collect();
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    let mut r = Session::new(replica.clone());
+    for (q, want) in queries.iter().zip(&expected) {
+        assert_eq!(&flat(&mut r, q), want, "{q}");
+    }
+    // the replica keeps following, with indexes that accept new entries
+    exec(&mut p, "insert into big values (200000, 11, 's7', 1)");
+    exec(&mut p, "update big set s = 's7' where id = 7");
+    replica.refresh().unwrap();
+    assert_eq!(flat(&mut r, "select id from big where k = 11 and id > 149000 order by id"), flat(&mut p, "select id from big where k = 11 and id > 149000 order by id"));
+    assert_eq!(flat(&mut r, "select id from big where s = 's7' and k = 7 order by id"), flat(&mut p, "select id from big where s = 's7' and k = 7 order by id"));
+    // a primary taking over loads the same image and enforces uniqueness
+    drop(p);
+    drop(primary);
+    let next = Engine::open_store(store.clone()).unwrap();
+    let mut n = Session::new(next);
+    assert_eq!(err(&mut n, "insert into big values (5, 1, 'x', 1)").code, "23505");
+    exec(&mut n, "insert into big values (3, 1, 'x', 1)"); // deleted before the checkpoint
+    assert_eq!(val(&mut n, "select count(*) from big"), (rows - rows / 10 + 2).to_string());
+}

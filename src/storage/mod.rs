@@ -4,7 +4,8 @@
 //!  * Every committed transaction appends one WAL record (its redo ops),
 //!    which is durable before the commit is acknowledged (see `wal`).
 //!  * A checkpoint writes every heap as 8 KiB pages into a fresh generation
-//!    (`base/<gen>-<id>/<oid>`), then creates the control record
+//!    (`base/<gen>-<id>/<oid>`, large heaps split into segments `<oid>.1`,
+//!    `<oid>.2`, ...), then creates the control record
 //!    `control/<gen>` that names it and the last WAL LSN it covers.
 //!  * Recovery loads the newest checkpoint and replays WAL records after it.
 //!
@@ -21,6 +22,7 @@ pub mod catalog;
 pub mod codec;
 pub mod heap;
 pub mod mvcc;
+pub mod par;
 pub mod rmlock;
 #[cfg(feature = "s3")]
 pub mod s3;
@@ -53,11 +55,26 @@ const BASE_PREFIX: &str = "base/";
 /// The WAL file of a local data directory.
 const WAL_FILE: &str = "pg_wal";
 const MAGIC: &[u8; 4] = b"PGRS";
-const FORMAT_VERSION: u32 = 2;
+/// 3: a heap image may be split into several segment objects.
+const FORMAT_VERSION: u32 = 3;
+/// A checkpoint encodes each heap in pieces of this many tuples, in
+/// parallel, ...
+const SEGMENT_TUPLES: usize = 65_536;
+/// ... and stores pieces larger than this as several objects, so a new
+/// server fetches and decodes one table with many requests and threads at
+/// once (object stores serve parallel GETs much faster than one long one).
+const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 /// Checkpoint once the WAL grows beyond this size (and no xact is running).
 const CHECKPOINT_WAL_SIZE: u64 = 16 * 1024 * 1024;
 /// ... or once there are this many WAL objects (each is one GET at startup).
 const CHECKPOINT_WAL_SEGMENTS: usize = 500;
+
+/// Object holding segment `n` of a heap image (segment 0 keeps the name of
+/// the single-object images of format 2; later ones are `<oid>.<n>`, like
+/// PostgreSQL's segment files).
+fn segment_key(base: &str, oid: Oid, n: usize) -> String {
+    if n == 0 { format!("{base}/{oid}") } else { format!("{base}/{oid}.{n}") }
+}
 
 fn control_key(generation: u64) -> String {
     format!("{CONTROL_PREFIX}{generation:020}")
@@ -1400,15 +1417,17 @@ impl Storage {
         // same way once the new control file is in place.
         let generation = self.checkpoint_gen + 1;
         let base = format!("{BASE_PREFIX}{generation}-{:016x}", unique_id());
-        let mut heaps = Vec::with_capacity(self.relations.len());
-        for rel in self.relations.values() {
-            // The image is written with tids renumbered 0..n (reclaiming the
-            // slots of removed versions); the in-memory heaps are renumbered
-            // the same way once the control record is in place.
-            let data = Heap::encode_pages(rel.heap().tuples.values().enumerate().map(|(i, t)| (i as Tid, t.values.as_slice())))?;
-            heaps.push((format!("{base}/{}", rel.def.oid), data));
+        let mut rels: Vec<&Relation> = self.relations.values().collect();
+        rels.sort_by_key(|r| r.def.oid);
+        let segments = encode_heaps(&rels)?;
+        let mut heaps: Vec<(String, &[u8])> = Vec::new();
+        for (rel, segs) in rels.iter().zip(&segments) {
+            for (n, data) in segs.iter().enumerate() {
+                heaps.push((segment_key(&base, rel.def.oid, n), data));
+            }
         }
         put_many(store.as_ref(), &heaps)?;
+        let written: Vec<String> = heaps.into_iter().map(|(k, _)| k).collect();
         let redo_lsn = flusher.last_lsn();
         // control record: magic, version, generation, redo lsn, next oid,
         // base location, catalog, sequences, crc
@@ -1419,13 +1438,13 @@ impl Storage {
         e.u64(redo_lsn);
         e.u32(self.next_oid);
         e.str(&base);
-        let mut rels: Vec<&Relation> = self.relations.values().collect();
-        rels.sort_by_key(|r| r.def.oid);
         e.u32(rels.len() as u32);
-        for r in rels {
+        for (r, segs) in rels.iter().zip(&segments) {
             r.def.encode(&mut e);
             e.u64(r.heap().tuples.len() as u64);
+            e.u32(segs.len() as u32);
         }
+        drop(segments);
         e.u32(self.sequences.lock().unwrap().len() as u32);
         for (n, s) in self.sequences.lock().unwrap().iter() {
             e.str(n);
@@ -1436,7 +1455,7 @@ impl Storage {
         e.u32(crc);
         if !put_new_checked(store.as_ref(), &control_key(generation), &e.buf)? {
             // another server checkpointed this generation: it is the primary now
-            for (key, _) in &heaps {
+            for key in &written {
                 let _ = store.delete(key);
             }
             flusher.fence();
@@ -1487,20 +1506,10 @@ impl Storage {
         for _ in 0..n {
             let def = TableDef::decode(&mut d)?;
             let next_tid = d.u64()?;
-            defs.push((def, next_tid));
+            let segments = if version >= 3 { d.u32()? as usize } else { 1 };
+            defs.push((def, next_tid, segments));
         }
-        let keys: Vec<String> = defs.iter().map(|(def, _)| format!("{base}/{}", def.oid)).collect();
-        let heaps = get_many(self.store.as_ref().unwrap().as_ref(), &keys)?;
-        for (((def, next_tid), key), data) in defs.into_iter().zip(&keys).zip(heaps) {
-            let data = data.ok_or_else(|| PgError::new("XX001", format!("could not read heap \"{key}\": not found")))?;
-            let mut heap = Heap::default();
-            for idx in &def.indexes {
-                heap.indexes.push(heap::BTreeIndex::new(idx.columns.clone()));
-            }
-            for (tid, values) in Heap::decode_pages(&data, key)? {
-                heap.insert_tuple(tid, frozen(values));
-            }
-            heap.next_tid = heap.next_tid.max(next_tid);
+        for (def, heap) in load_heaps(self.store.as_ref().unwrap().as_ref(), &base, defs)? {
             self.names.insert(def.name.clone(), def.oid);
             self.relations.insert(def.oid, Relation::new(def, heap));
         }
@@ -1635,6 +1644,98 @@ fn apply_rewrite(heap: &mut Heap, rw: &Rewrite) {
     }
 }
 
+/// Encode the heap images of a checkpoint (tids renumbered 0..n, as the
+/// in-memory heaps are renumbered once the control record is in place):
+/// the segments of each relation, at least one even for an empty table.
+/// Pieces of `SEGMENT_TUPLES` tuples are encoded on all CPUs, which keeps
+/// the stop-the-world pause of a checkpoint short.
+fn encode_heaps(rels: &[&Relation]) -> Result<Vec<Vec<Vec<u8>>>> {
+    let rows: Vec<Vec<&[Value]>> = rels.iter().map(|r| r.heap().tuples.values().map(|t| t.values.as_slice()).collect()).collect();
+    let mut jobs = Vec::new();
+    for (r, rows) in rows.iter().enumerate() {
+        let pieces = rows.len().div_ceil(SEGMENT_TUPLES).max(1);
+        for p in 0..pieces {
+            let lo = p * SEGMENT_TUPLES;
+            jobs.push((r, lo, (lo + SEGMENT_TUPLES).min(rows.len())));
+        }
+    }
+    let encoded = par::map(jobs, |(r, lo, hi)| {
+        let data = Heap::encode_pages(rows[r][lo..hi].iter().enumerate().map(|(i, v)| ((lo + i) as Tid, *v)))?;
+        Ok::<_, PgError>((r, data))
+    });
+    let mut out: Vec<Vec<Vec<u8>>> = vec![Vec::new(); rels.len()];
+    for piece in encoded {
+        let (r, data) = piece?;
+        if data.len() <= SEGMENT_BYTES {
+            out[r].push(data);
+        } else {
+            // pages are self-contained, so a piece splits at any page boundary
+            out[r].extend(data.chunks(SEGMENT_BYTES).map(|c| c.to_vec()));
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch and rebuild the heaps of a checkpoint: every segment object is
+/// fetched concurrently, decoded on all CPUs, and each index is bulk-built
+/// on its own thread. This is most of what a new server (a replica being
+/// added, or a primary taking over) does before it can serve.
+fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize)>) -> Result<Vec<(TableDef, Heap)>> {
+    let mut keys = Vec::new();
+    let mut owner = Vec::new();
+    for (r, (def, _, segments)) in defs.iter().enumerate() {
+        for n in 0..*segments {
+            keys.push(segment_key(base, def.oid, n));
+            owner.push(r);
+        }
+    }
+    let fetched = get_many(store, &keys)?;
+    let jobs: Vec<(usize, &String, Option<Vec<u8>>)> = owner.iter().copied().zip(&keys).zip(fetched).map(|((r, k), d)| (r, k, d)).collect();
+    let decoded = par::map(jobs, |(r, key, data)| {
+        let data = data.ok_or_else(|| PgError::new("XX001", format!("could not read heap \"{key}\": not found")))?;
+        let tuples: Vec<(Tid, Tuple)> = Heap::decode_pages(&data, key)?.into_iter().map(|(tid, v)| (tid, frozen(v))).collect();
+        Ok::<_, PgError>((r, tuples))
+    });
+    let mut per_rel: Vec<Vec<Vec<(Tid, Tuple)>>> = (0..defs.len()).map(|_| Vec::new()).collect();
+    for d in decoded {
+        let (r, tuples) = d?;
+        per_rel[r].push(tuples);
+    }
+    let mut heaps: Vec<Heap> = par::map(per_rel, |segs| {
+        let n = segs.iter().map(|s| s.len()).sum();
+        // checkpoints write tuples in tid order, segment after segment
+        let tids = segs.iter().flatten().map(|(tid, _)| *tid);
+        let tuples = if tids.clone().zip(tids.skip(1)).all(|(a, b)| a < b) {
+            heap::TupleMap::from_sorted(segs.into_iter().flatten(), n)
+        } else {
+            let mut all: Vec<(Tid, Tuple)> = segs.into_iter().flatten().collect();
+            all.sort_by_key(|(tid, _)| *tid);
+            all.dedup_by_key(|(tid, _)| *tid);
+            heap::TupleMap::from_sorted(all.into_iter(), n)
+        };
+        Heap { tuples, ..Default::default() }
+    });
+    let index_jobs: Vec<(usize, Vec<usize>)> =
+        defs.iter().enumerate().flat_map(|(r, (def, ..))| def.indexes.iter().map(move |idx| (r, idx.columns.clone()))).collect();
+    let built = {
+        let heaps = &heaps;
+        par::map(index_jobs, |(r, columns)| {
+            (r, heap::BTreeIndex::build(columns, heaps[r].tuples.iter().map(|(tid, t)| (tid, t.values.as_slice()))))
+        })
+    };
+    for (r, idx) in built {
+        heaps[r].indexes.push(idx); // in index order: jobs were listed in that order
+    }
+    Ok(defs
+        .into_iter()
+        .zip(heaps)
+        .map(|((def, next_tid, _), mut heap)| {
+            heap.next_tid = (heap.tuples.slot_bounds().1 as Tid).max(next_tid);
+            (def, heap)
+        })
+        .collect())
+}
+
 /// Generation and key of the newest control record (one LIST).
 fn newest_control(store: &dyn BlobStore) -> Result<Option<(u64, String)>> {
     Ok(store
@@ -1665,7 +1766,7 @@ fn find_control(store: &dyn BlobStore) -> Result<Option<Control>> {
     }
     let mut d = Dec::new(&body[4..]);
     let version = d.u32()?;
-    if version != 1 && version != FORMAT_VERSION {
+    if !(1..=FORMAT_VERSION).contains(&version) {
         return Err(PgError::new("XX001", format!("unsupported data format version {version}")));
     }
     let generation = d.u64()?;
@@ -1850,4 +1951,91 @@ pub fn row_description(def: &TableDef, values: &[Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Engine, Session};
+    use blob::MemStore;
+
+    fn rows(s: &mut Session, sql: &str) -> Vec<String> {
+        let r = s.execute(sql).pop().unwrap().unwrap();
+        r.rows.iter().map(|row| row.iter().map(|v| v.to_text()).collect::<Vec<_>>().join("|")).collect()
+    }
+
+    /// Rewrite the newest control record in format 2 (one heap object per
+    /// table, no segment counts), as servers before format 3 wrote it.
+    fn downgrade_to_v2(store: &dyn BlobStore) {
+        let (_, key) = newest_control(store).unwrap().unwrap();
+        let data = store.get(&key).unwrap().unwrap();
+        let body = &data[4..data.len() - 4];
+        let mut d = Dec::new(body);
+        let mut e = Enc::new();
+        e.buf.extend_from_slice(MAGIC);
+        assert_eq!(d.u32().unwrap(), 3);
+        e.u32(2);
+        e.u64(d.u64().unwrap());
+        e.u64(d.u64().unwrap());
+        e.u32(d.u32().unwrap());
+        e.str(&d.str().unwrap());
+        let n = d.u32().unwrap();
+        e.u32(n);
+        for _ in 0..n {
+            TableDef::decode(&mut d).unwrap().encode(&mut e);
+            e.u64(d.u64().unwrap());
+            assert_eq!(d.u32().unwrap(), 1, "a table small enough for one object");
+        }
+        let rest = &body[body.len() - d.remaining()..];
+        e.buf.extend_from_slice(rest);
+        let crc = crc32(&e.buf);
+        e.u32(crc);
+        store.put(&key, &e.buf).unwrap();
+    }
+
+    #[test]
+    fn reads_format_2_checkpoints() {
+        let store: Arc<dyn BlobStore> = Arc::new(MemStore::default());
+        let primary = Engine::open_store(store.clone()).unwrap();
+        let mut s = Session::new(primary.clone());
+        for r in s.execute(
+            "create table t (id serial primary key, v text); create index t_v on t (v);
+             insert into t (v) values ('a'), ('b'), (null), ('b'); delete from t where id = 2",
+        ) {
+            r.unwrap();
+        }
+        drop(s);
+        primary.checkpoint().unwrap();
+        drop(primary);
+        downgrade_to_v2(store.as_ref());
+        let replica = Engine::open_replica(store.clone(), None).unwrap();
+        let mut r = Session::new(replica);
+        assert_eq!(rows(&mut r, "select id, v from t where v = 'b'"), vec!["4|b"]);
+        let primary = Engine::open_store(store.clone()).unwrap();
+        let mut s = Session::new(primary);
+        assert_eq!(rows(&mut s, "select id, v from t order by id"), vec!["1|a", "3|", "4|b"]);
+        assert_eq!(rows(&mut s, "insert into t (v) values ('c') returning id"), vec!["5"]);
+    }
+
+    #[test]
+    fn bulk_built_index_matches_inserts() {
+        let tuples: Vec<Vec<Value>> = (0..5000)
+            .map(|i| {
+                let k = match i % 7 {
+                    0 => Value::Null,
+                    1 => Value::Text(format!("t{}", i % 13)),
+                    _ => Value::Int(i % 101),
+                };
+                vec![k, Value::Int(i % 3)]
+            })
+            .collect();
+        for cols in [vec![0], vec![1, 0], vec![0, 1]] {
+            let mut one = heap::BTreeIndex::new(cols.clone());
+            for (tid, v) in tuples.iter().enumerate() {
+                one.insert(v, tid as Tid);
+            }
+            let bulk = heap::BTreeIndex::build(cols.clone(), tuples.iter().enumerate().map(|(t, v)| (t as Tid, v.as_slice())));
+            assert_eq!(format!("{one:?}"), format!("{bulk:?}"), "{cols:?}");
+        }
+    }
 }
