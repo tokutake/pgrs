@@ -54,8 +54,8 @@ pub fn put_new_checked(store: &dyn BlobStore, key: &str, data: &[u8]) -> Result<
 /// Fetch many blobs concurrently (cold starts read every heap and WAL
 /// object; over a network that is latency-bound, not bandwidth-bound).
 pub fn get_many(store: &dyn BlobStore, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
-    const PARALLEL: usize = 16;
-    if keys.len() <= 1 || store.local_dir().is_some() {
+    const PARALLEL: usize = 32;
+    if keys.len() <= 1 {
         return keys.iter().map(|k| store.get(k)).collect();
     }
     let mut out: Vec<Option<Result<Option<Vec<u8>>>>> = (0..keys.len()).map(|_| None).collect();
@@ -76,10 +76,11 @@ pub fn get_many(store: &dyn BlobStore, keys: &[String]) -> Result<Vec<Option<Vec
     out.into_iter().map(|r| r.expect("every key fetched")).collect()
 }
 
-/// Write many blobs concurrently (checkpoints write one blob per relation).
-pub fn put_many(store: &dyn BlobStore, items: &[(String, Vec<u8>)]) -> Result<()> {
-    const PARALLEL: usize = 16;
-    if items.len() <= 1 || store.local_dir().is_some() {
+/// Write many blobs concurrently (checkpoints write each heap as one or
+/// more segment objects).
+pub fn put_many(store: &dyn BlobStore, items: &[(String, &[u8])]) -> Result<()> {
+    const PARALLEL: usize = 32;
+    if items.len() <= 1 {
         return items.iter().try_for_each(|(k, v)| store.put(k, v));
     }
     let next = std::sync::atomic::AtomicUsize::new(0);

@@ -4,7 +4,8 @@
 //!  * Every committed transaction appends one WAL record (its redo ops),
 //!    which is durable before the commit is acknowledged (see `wal`).
 //!  * A checkpoint writes every heap as 8 KiB pages into a fresh generation
-//!    (`base/<gen>-<id>/<oid>`), then creates the control record
+//!    (`base/<gen>-<id>/<oid>`, large heaps split into segments `<oid>.1`,
+//!    `<oid>.2`, ...), then creates the control record
 //!    `control/<gen>` that names it and the last WAL LSN it covers.
 //!  * Recovery loads the newest checkpoint and replays WAL records after it.
 //!
@@ -21,6 +22,8 @@ pub mod catalog;
 pub mod codec;
 pub mod heap;
 pub mod mvcc;
+pub mod par;
+pub mod rmlock;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub mod wal;
@@ -28,7 +31,9 @@ pub mod wal;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::path::Path;
-use std::sync::Arc;
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blob::{get_many, put_many, put_new_checked, BlobStore, FsStore};
@@ -50,11 +55,26 @@ const BASE_PREFIX: &str = "base/";
 /// The WAL file of a local data directory.
 const WAL_FILE: &str = "pg_wal";
 const MAGIC: &[u8; 4] = b"PGRS";
-const FORMAT_VERSION: u32 = 2;
+/// 3: a heap image may be split into several segment objects.
+const FORMAT_VERSION: u32 = 3;
+/// A checkpoint encodes each heap in pieces of this many tuples, in
+/// parallel, ...
+const SEGMENT_TUPLES: usize = 65_536;
+/// ... and stores pieces larger than this as several objects, so a new
+/// server fetches and decodes one table with many requests and threads at
+/// once (object stores serve parallel GETs much faster than one long one).
+const SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 /// Checkpoint once the WAL grows beyond this size (and no xact is running).
 const CHECKPOINT_WAL_SIZE: u64 = 16 * 1024 * 1024;
 /// ... or once there are this many WAL objects (each is one GET at startup).
 const CHECKPOINT_WAL_SEGMENTS: usize = 500;
+
+/// Object holding segment `n` of a heap image (segment 0 keeps the name of
+/// the single-object images of format 2; later ones are `<oid>.<n>`, like
+/// PostgreSQL's segment files).
+fn segment_key(base: &str, oid: Oid, n: usize) -> String {
+    if n == 0 { format!("{base}/{oid}") } else { format!("{base}/{oid}.{n}") }
+}
 
 fn control_key(generation: u64) -> String {
     format!("{CONTROL_PREFIX}{generation:020}")
@@ -196,9 +216,104 @@ pub struct Transaction {
 /// `cmax` of a tuple that is only row-locked (not deleted) by its `xmax`.
 pub const LOCK_CMAX: Cid = Cid::MAX;
 
+/// A table: its definition and its heap.
+///
+/// The definition only changes under exclusive access to the whole
+/// `Storage` (DDL). The heap is guarded by the table's own lock: statements
+/// that only hold the storage lock in shared mode take the table locks
+/// they need first (`Storage::lock_tables`), shared to read, exclusive to
+/// change tuples. Readers on other tables, and writers on other tables,
+/// run in parallel.
 pub struct Relation {
     pub def: TableDef,
-    pub heap: Heap,
+    /// A plain `RwLock`: tables are written often (every row change takes
+    /// it exclusively), where it is cheaper than `rmlock::RmLock`.
+    lock: RwLock<()>,
+    heap: UnsafeCell<Heap>,
+}
+
+// SAFETY: the heap is only reached through `heap()` while the table lock
+// (or exclusive access to the storage) is held, and only changed through
+// `heap_mut()` (exclusive access) or `heap_locked()` with the table's
+// exclusive lock.
+unsafe impl Sync for Relation {}
+
+impl Relation {
+    fn new(def: TableDef, heap: Heap) -> Relation {
+        Relation { def, lock: RwLock::new(()), heap: UnsafeCell::new(heap) }
+    }
+
+    /// The heap, for reading. Callers hold this table's lock in some mode,
+    /// or exclusive access to the storage.
+    #[inline]
+    pub fn heap(&self) -> &Heap {
+        // SAFETY: see the type's comment
+        unsafe { &*self.heap.get() }
+    }
+
+    pub fn heap_mut(&mut self) -> &mut Heap {
+        self.heap.get_mut()
+    }
+
+    /// The heap, for changing tuples, under this table's exclusive lock.
+    #[allow(clippy::mut_from_ref)]
+    fn heap_locked<'a>(&'a self, locks: &TableLocks<'_>) -> Result<&'a mut Heap> {
+        if !locks.writes(self.def.oid) {
+            return Err(PgError::internal(format!("table \"{}\" is not locked for writing", self.def.name)));
+        }
+        // SAFETY: we hold the exclusive table lock, and the callers keep no
+        // other reference to this heap while changing it
+        Ok(unsafe { &mut *self.heap.get() })
+    }
+
+    fn into_parts(self) -> (TableDef, Heap) {
+        (self.def, self.heap.into_inner())
+    }
+
+    /// Whether some statement holds this table's lock (debug checks).
+    fn is_locked(&self) -> bool {
+        self.lock.try_write().is_err()
+    }
+}
+
+enum TableGuard<'a> {
+    Read(#[allow(dead_code)] RwLockReadGuard<'a, ()>),
+    Write(#[allow(dead_code)] RwLockWriteGuard<'a, ()>),
+}
+
+/// Table locks held by one statement, released when dropped.
+pub struct TableLocks<'a> {
+    held: Vec<(Oid, TableGuard<'a>)>,
+}
+
+thread_local! {
+    /// Table locks held by statements on this thread (debug checks).
+    static LOCKS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Drop for TableLocks<'_> {
+    fn drop(&mut self) {
+        let n = self.held.len();
+        LOCKS_HELD.with(|h| h.set(h.get() - n));
+    }
+}
+
+impl TableLocks<'_> {
+    pub fn writes(&self, oid: Oid) -> bool {
+        self.held.iter().any(|(o, g)| *o == oid && matches!(g, TableGuard::Write(_)))
+    }
+
+    pub fn holds(&self, oid: Oid) -> bool {
+        self.held.iter().any(|(o, _)| *o == oid)
+    }
+}
+
+/// Transaction bookkeeping shared by all sessions (ProcArray).
+#[derive(Default)]
+struct XactState {
+    next_xid: Xid,
+    active: HashSet<Xid>,
+    waiting: HashMap<Xid, Xid>,
 }
 
 pub struct Storage {
@@ -207,17 +322,16 @@ pub struct Storage {
     names: HashMap<String, Oid>,
     pub sequences: std::sync::Mutex<BTreeMap<String, Sequence>>,
     next_oid: Oid,
-    next_xid: Xid,
+    /// Snapshots read it in shared mode; begin and end take it exclusively.
+    xact: RwLock<XactState>,
     pub clog: Clog,
-    active: HashSet<Xid>,
-    waiting: HashMap<Xid, Xid>,
     /// Present on a primary with durable storage.
     flusher: Option<Arc<WalFlusher>>,
-    wal_size: u64,
+    wal_size: AtomicU64,
     /// Last WAL record reflected in memory (recovery / replica position).
     applied_lsn: u64,
     checkpoint_gen: u64,
-    dead_tuples: usize,
+    dead_tuples: AtomicUsize,
     /// A replica (or a primary that was superseded): no writes.
     read_only: bool,
 }
@@ -230,15 +344,13 @@ impl Storage {
             names: HashMap::new(),
             sequences: std::sync::Mutex::new(BTreeMap::new()),
             next_oid: FIRST_NORMAL_OID,
-            next_xid: FIRST_NORMAL_XID,
+            xact: RwLock::new(XactState { next_xid: FIRST_NORMAL_XID, ..Default::default() }),
             clog: Clog::default(),
-            active: HashSet::new(),
-            waiting: HashMap::new(),
             flusher: None,
-            wal_size: 0,
+            wal_size: AtomicU64::new(0),
             applied_lsn: 0,
             checkpoint_gen: 0,
-            dead_tuples: 0,
+            dead_tuples: AtomicUsize::new(0),
             read_only: false,
         }
     }
@@ -258,7 +370,7 @@ impl Storage {
                 Some(dir) => WalSink::File(OpenOptions::new().create(true).read(true).write(true).open(dir.join(WAL_FILE))?),
                 None => WalSink::Objects(store.clone()),
             };
-            s.wal_size = wal.file_len;
+            *s.wal_size.get_mut() = wal.file_len;
             let flusher = Arc::new(WalFlusher::new(sink, s.applied_lsn + 1, wal.file_len, wal.segments));
             s.flusher = Some(flusher.clone());
             if store.local_dir().is_none() {
@@ -439,6 +551,37 @@ impl Storage {
             .ok_or_else(|| PgError::new("42P01", format!("relation with OID {oid} does not exist")))
     }
 
+    /// Lock tables for one statement: `reads` in shared mode and `writes`
+    /// in exclusive mode (a table in both is locked exclusively). Locks are
+    /// taken in OID order, so statements cannot deadlock on them. Unknown
+    /// OIDs are skipped.
+    pub fn lock_tables(&self, reads: &[Oid], writes: &[Oid]) -> TableLocks<'_> {
+        let mut want: Vec<(Oid, bool)> = reads.iter().map(|&o| (o, false)).chain(writes.iter().map(|&o| (o, true))).collect();
+        // exclusive sorts after shared for the same oid; keep the last
+        want.sort_unstable();
+        let mut held: Vec<(Oid, TableGuard<'_>)> = Vec::with_capacity(want.len());
+        for (k, &(oid, write)) in want.iter().enumerate() {
+            if want.get(k + 1).is_some_and(|&(o, _)| o == oid) {
+                continue;
+            }
+            let Some(rel) = self.relations.get(&oid) else { continue };
+            let g = if write {
+                TableGuard::Write(rel.lock.write().unwrap_or_else(|p| p.into_inner()))
+            } else {
+                TableGuard::Read(rel.lock.read().unwrap_or_else(|p| p.into_inner()))
+            };
+            held.push((oid, g));
+        }
+        LOCKS_HELD.with(|h| h.set(h.get() + held.len()));
+        TableLocks { held }
+    }
+
+    /// Debug check that a statement holds a table's lock before reading it.
+    #[inline]
+    fn debug_check_locked(&self, rel: &Relation) {
+        debug_assert!(rel.is_locked(), "table \"{}\" read without its lock", rel.def.name);
+    }
+
     pub fn table_names(&self) -> Vec<String> {
         let mut v: Vec<String> = self.names.keys().cloned().collect();
         v.sort();
@@ -463,11 +606,23 @@ impl Storage {
     /// transaction; no tuple ever carries it.
     pub const VIRTUAL_XID: Xid = Xid::MAX;
 
-    pub fn begin(&mut self) -> Transaction {
-        let xid = self.next_xid;
-        self.next_xid += 1;
-        self.clog.set(xid, TxStatus::InProgress);
-        self.active.insert(xid);
+    fn xact(&self) -> RwLockWriteGuard<'_, XactState> {
+        self.xact.write().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn xact_read(&self) -> RwLockReadGuard<'_, XactState> {
+        self.xact.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn begin(&self) -> Transaction {
+        let xid = {
+            let mut x = self.xact();
+            let xid = x.next_xid;
+            x.next_xid += 1;
+            self.clog.set(xid, TxStatus::InProgress);
+            x.active.insert(xid);
+            xid
+        };
         Transaction {
             xid,
             cid: 0,
@@ -498,31 +653,42 @@ impl Storage {
     }
 
     fn snapshot_now(&self, tx: &Transaction) -> Snapshot {
-        Snapshot {
-            xid: tx.xid,
-            cid: tx.cid,
-            xmax: self.next_xid,
-            active: {
-                let mut a: Vec<Xid> = self.active.iter().copied().filter(|x| *x != tx.xid).collect();
-                a.sort_unstable();
-                a
-            },
-        }
+        let (xmax, mut active) = {
+            let x = self.xact_read();
+            (x.next_xid, x.active.iter().copied().filter(|x| *x != tx.xid).collect::<Vec<Xid>>())
+        };
+        active.sort_unstable();
+        Snapshot { xid: tx.xid, cid: tx.cid, xmax, active }
+    }
+
+    /// Whether no transaction is running.
+    pub fn no_active_xacts(&self) -> bool {
+        self.xact_read().active.is_empty()
     }
 
     /// Mark the beginning of a statement (for statement-level undo on retry).
-    pub fn start_statement(&mut self, tx: &mut Transaction) {
+    pub fn start_statement(&self, tx: &mut Transaction) {
         tx.stmt_undo_mark = tx.undo.len();
         tx.stmt_redo_mark = tx.redo.len();
     }
 
     /// Mark the end of a command: later commands see this one's effects.
-    pub fn command_counter_increment(&mut self, tx: &mut Transaction) {
+    pub fn command_counter_increment(&self, tx: &mut Transaction) {
         tx.cid += 1;
     }
 
     /// Undo the effects of the current statement (used before a retry).
-    pub fn undo_statement(&mut self, tx: &mut Transaction) {
+    /// Statements that only hold the storage lock in shared mode change
+    /// tuples only, so this takes the locks of the tables it touches.
+    pub fn undo_statement(&self, tx: &mut Transaction) {
+        let ops: Vec<UndoOp> = tx.undo.drain(tx.stmt_undo_mark..).collect();
+        self.undo_tuples(ops);
+        tx.redo.truncate(tx.stmt_redo_mark);
+    }
+
+    /// Undo the current statement with exclusive access (DDL statements
+    /// may have changed the catalog as well).
+    pub fn undo_statement_exclusive(&mut self, tx: &mut Transaction) {
         while tx.undo.len() > tx.stmt_undo_mark {
             let op = tx.undo.pop().unwrap();
             self.apply_undo(op);
@@ -530,17 +696,39 @@ impl Storage {
         tx.redo.truncate(tx.stmt_redo_mark);
     }
 
+    /// Undo tuple-level operations (newest last) under the tables' locks.
+    fn undo_tuples(&self, ops: Vec<UndoOp>) {
+        if ops.is_empty() {
+            return;
+        }
+        let mut oids: Vec<Oid> = ops
+            .iter()
+            .filter_map(|op| match op {
+                UndoOp::Insert { oid, .. } | UndoOp::SetXmax { oid, .. } => Some(*oid),
+                _ => None,
+            })
+            .collect();
+        oids.sort_unstable();
+        oids.dedup();
+        let locks = self.lock_tables(&[], &oids);
+        for op in ops.into_iter().rev() {
+            let oid = match &op {
+                UndoOp::Insert { oid, .. } | UndoOp::SetXmax { oid, .. } => *oid,
+                _ => {
+                    debug_assert!(false, "catalog undo needs exclusive access");
+                    continue;
+                }
+            };
+            let Some(heap) = self.relations.get(&oid).and_then(|r| r.heap_locked(&locks).ok()) else { continue };
+            undo_tuple(heap, op);
+        }
+    }
+
     fn apply_undo(&mut self, op: UndoOp) {
         match op {
-            UndoOp::Insert { oid, tid } => {
+            UndoOp::Insert { oid, .. } | UndoOp::SetXmax { oid, .. } => {
                 if let Some(r) = self.relations.get_mut(&oid) {
-                    r.heap.remove_tuple(tid);
-                }
-            }
-            UndoOp::SetXmax { oid, tid, old_xmax, old_cmax } => {
-                if let Some(t) = self.relations.get_mut(&oid).and_then(|r| r.heap.tuples.get_mut(&tid)) {
-                    t.xmax = old_xmax;
-                    t.cmax = old_cmax;
+                    undo_tuple(r.heap_mut(), op);
                 }
             }
             UndoOp::CreateTable(oid) => {
@@ -554,7 +742,7 @@ impl Storage {
                     self.names.remove(&n);
                 }
                 self.names.insert(def.name.clone(), def.oid);
-                self.relations.insert(def.oid, Relation { def, heap });
+                self.relations.insert(def.oid, Relation::new(def, heap));
             }
             UndoOp::DropSequence(name) => {
                 self.sequences.lock().unwrap().remove(&name);
@@ -565,15 +753,23 @@ impl Storage {
         }
     }
 
-    pub fn commit(&mut self, mut tx: Transaction) -> Result<()> {
+    /// Commit with the storage held exclusively (tests, sequences).
+    pub fn commit(&mut self, tx: Transaction) -> Result<()> {
+        let r = self.commit_shared(tx);
+        self.maintenance();
+        r
+    }
+
+    /// Commit, waiting for the WAL flush in place.
+    pub fn commit_shared(&self, mut tx: Transaction) -> Result<()> {
         match self.commit_start(&mut tx) {
             Err(e) => {
-                self.abort(tx);
+                self.abort_tuples(tx);
                 return Err(e);
             }
             Ok(Some((f, seq))) => {
                 if let Err(e) = f.flush_upto(seq) {
-                    self.abort(tx);
+                    self.abort_tuples(tx);
                     return Err(e);
                 }
             }
@@ -587,7 +783,7 @@ impl Storage {
     /// waiting for it to reach disk). Returns what to flush, if anything.
     /// The transaction stays in progress until `commit_finish`, so nobody
     /// sees its effects before the record is durable.
-    pub fn commit_start(&mut self, tx: &mut Transaction) -> Result<Option<(Arc<WalFlusher>, u64)>> {
+    pub fn commit_start(&self, tx: &mut Transaction) -> Result<Option<(Arc<WalFlusher>, u64)>> {
         // Sequences are non-transactional; log their current state.
         for name in std::mem::take(&mut tx.touched_sequences) {
             if let Some(s) = self.sequences.lock().unwrap().get(&name) {
@@ -608,41 +804,81 @@ impl Storage {
     }
 
     /// Second half of a commit: make the transaction visible.
-    pub fn commit_finish(&mut self, tx: Transaction) {
+    pub fn commit_finish(&self, tx: Transaction) {
         // row locks end with the transaction
-        for (oid, tid) in &tx.locked {
-            if let Some(t) = self.relations.get_mut(oid).and_then(|r| r.heap.tuples.get_mut(tid)) {
-                if t.xmax == tx.xid && t.cmax == LOCK_CMAX {
-                    t.xmax = INVALID_XID;
-                    t.cmax = 0;
+        if !tx.locked.is_empty() {
+            let mut oids: Vec<Oid> = tx.locked.iter().map(|(o, _)| *o).collect();
+            oids.sort_unstable();
+            oids.dedup();
+            let locks = self.lock_tables(&[], &oids);
+            for (oid, tid) in &tx.locked {
+                let Some(heap) = self.relations.get(oid).and_then(|r| r.heap_locked(&locks).ok()) else { continue };
+                if let Some(t) = heap.tuples.get_mut(tid) {
+                    if t.xmax == tx.xid && t.cmax == LOCK_CMAX {
+                        t.xmax = INVALID_XID;
+                        t.cmax = 0;
+                    }
                 }
             }
         }
         self.clog.set(tx.xid, TxStatus::Committed);
-        self.active.remove(&tx.xid);
-        self.waiting.remove(&tx.xid);
-        self.after_xact_end();
+        let mut x = self.xact();
+        x.active.remove(&tx.xid);
+        x.waiting.remove(&tx.xid);
     }
 
+    /// Whether the transaction changed the catalog or sequences (its undo
+    /// then needs exclusive access to the storage).
+    pub fn has_catalog_undo(tx: &Transaction) -> bool {
+        tx.undo.iter().any(|op| !matches!(op, UndoOp::Insert { .. } | UndoOp::SetXmax { .. }))
+    }
+
+    /// Abort with exclusive access (any kind of transaction).
     pub fn abort(&mut self, mut tx: Transaction) {
         while let Some(op) = tx.undo.pop() {
             self.apply_undo(op);
         }
-        self.clog.set(tx.xid, TxStatus::Aborted);
-        self.active.remove(&tx.xid);
-        self.waiting.remove(&tx.xid);
-        self.after_xact_end();
+        self.end_xact(tx.xid, TxStatus::Aborted);
+        self.maintenance();
     }
 
-    fn after_xact_end(&mut self) {
-        if !self.active.is_empty() {
+    /// Abort a transaction that only changed tuples, holding the storage
+    /// in shared mode (see `has_catalog_undo`).
+    pub fn abort_tuples(&self, mut tx: Transaction) {
+        let ops = std::mem::take(&mut tx.undo);
+        self.undo_tuples(ops);
+        self.end_xact(tx.xid, TxStatus::Aborted);
+    }
+
+    fn end_xact(&self, xid: Xid, status: TxStatus) {
+        self.clog.set(xid, status);
+        let mut x = self.xact();
+        x.active.remove(&xid);
+        x.waiting.remove(&xid);
+    }
+
+    /// Whether a checkpoint or vacuum is due and possible now (no
+    /// transaction running); run it with `maintenance`.
+    pub fn needs_maintenance(&self) -> bool {
+        if !self.no_active_xacts() {
+            return false;
+        }
+        let segments = self.flusher.as_ref().map(|f| f.segment_count()).unwrap_or(0);
+        self.wal_size.load(AtomicOrdering::Relaxed) > CHECKPOINT_WAL_SIZE
+            || segments > CHECKPOINT_WAL_SEGMENTS
+            || self.dead_tuples.load(AtomicOrdering::Relaxed) > 10_000
+    }
+
+    /// Checkpoint or vacuum if due (PostgreSQL's checkpointer and autovacuum).
+    pub fn maintenance(&mut self) {
+        if !self.xact.get_mut().unwrap_or_else(|p| p.into_inner()).active.is_empty() {
             return;
         }
         let segments = self.flusher.as_ref().map(|f| f.segment_count()).unwrap_or(0);
-        if self.wal_size > CHECKPOINT_WAL_SIZE || segments > CHECKPOINT_WAL_SEGMENTS {
+        if *self.wal_size.get_mut() > CHECKPOINT_WAL_SIZE || segments > CHECKPOINT_WAL_SEGMENTS {
             // A failed checkpoint is not fatal: the WAL still has everything.
             let _ = self.checkpoint();
-        } else if self.dead_tuples > 10_000 {
+        } else if *self.dead_tuples.get_mut() > 10_000 {
             self.vacuum();
         }
     }
@@ -652,10 +888,11 @@ impl Storage {
     }
 
     /// Register that `me` waits for `other`; detects simple deadlock cycles.
-    pub fn set_waiting(&mut self, me: Xid, other: Xid) -> Result<()> {
+    pub fn set_waiting(&self, me: Xid, other: Xid) -> Result<()> {
+        let mut x = self.xact();
         let mut cur = other;
         let mut seen = HashSet::new();
-        while let Some(&next) = self.waiting.get(&cur) {
+        while let Some(&next) = x.waiting.get(&cur) {
             if next == me {
                 return Err(PgError::new("40P01", "deadlock detected").with_detail(format!(
                     "Process waiting for transaction {other}, which is waiting for this transaction."
@@ -666,12 +903,12 @@ impl Storage {
             }
             cur = next;
         }
-        self.waiting.insert(me, other);
+        x.waiting.insert(me, other);
         Ok(())
     }
 
-    pub fn clear_waiting(&mut self, me: Xid) {
-        self.waiting.remove(&me);
+    pub fn clear_waiting(&self, me: Xid) {
+        self.xact().waiting.remove(&me);
     }
 
     // ------------------------------------------------------------ tuple access
@@ -683,9 +920,10 @@ impl Storage {
         snap: &'a Snapshot,
     ) -> Result<impl Iterator<Item = (Tid, &'a [Value])> + 'a> {
         let rel = self.rel(oid)?;
+        self.debug_check_locked(rel);
         let clog = &self.clog;
         Ok(rel
-            .heap
+            .heap()
             .tuples
             .iter()
             .filter(move |(_, t)| snap.visible(t, clog))
@@ -694,15 +932,18 @@ impl Storage {
 
     /// Slot range of a table's heap (see `scan_slots`).
     pub fn scan_bounds(&self, oid: Oid) -> Result<(usize, usize)> {
-        Ok(self.rel(oid)?.heap.tuples.slot_bounds())
+        let rel = self.rel(oid)?;
+        self.debug_check_locked(rel);
+        Ok(rel.heap().tuples.slot_bounds())
     }
 
     /// Visible tuples in heap slots `lo..hi`, in physical order. Scanning
     /// consecutive ranges yields the same rows as `scan`.
     pub fn scan_slots<'a>(&'a self, oid: Oid, snap: &'a Snapshot, lo: usize, hi: usize) -> Result<impl Iterator<Item = &'a [Value]> + 'a> {
         let rel = self.rel(oid)?;
+        self.debug_check_locked(rel);
         let clog = &self.clog;
-        Ok(rel.heap.tuples.slot_range(lo, hi).filter(move |t| snap.visible(t, clog)).map(|t| t.values.as_slice()))
+        Ok(rel.heap().tuples.slot_range(lo, hi).filter(move |t| snap.visible(t, clog)).map(|t| t.values.as_slice()))
     }
 
     /// Like `scan_slots`, with each tuple's tid.
@@ -714,14 +955,16 @@ impl Storage {
         hi: usize,
     ) -> Result<impl Iterator<Item = (Tid, &'a [Value])> + 'a> {
         let rel = self.rel(oid)?;
+        self.debug_check_locked(rel);
         let clog = &self.clog;
-        Ok(rel.heap.tuples.slot_range_tid(lo, hi).filter(move |(_, t)| snap.visible(t, clog)).map(|(tid, t)| (tid, t.values.as_slice())))
+        Ok(rel.heap().tuples.slot_range_tid(lo, hi).filter(move |(_, t)| snap.visible(t, clog)).map(|(tid, t)| (tid, t.values.as_slice())))
     }
 
     /// All visible tuples, borrowed from the heap.
     pub fn scan_rows<'a>(&'a self, oid: Oid, snap: &Snapshot) -> Result<Vec<&'a [Value]>> {
         let rel = self.rel(oid)?;
-        Ok(rel.heap.tuples.values().filter(|t| snap.visible(t, &self.clog)).map(|t| t.values.as_slice()).collect())
+        self.debug_check_locked(rel);
+        Ok(rel.heap().tuples.values().filter(|t| snap.visible(t, &self.clog)).map(|t| t.values.as_slice()).collect())
     }
 
     /// Visible tuples matching an index key.
@@ -733,9 +976,10 @@ impl Storage {
         snap: &Snapshot,
     ) -> Result<Vec<(Tid, Vec<Value>)>> {
         let rel = self.rel(oid)?;
+        self.debug_check_locked(rel);
         let mut out = Vec::new();
-        for tid in rel.heap.indexes[index_no].lookup(key) {
-            if let Some(t) = rel.heap.tuples.get(tid) {
+        for tid in rel.heap().indexes[index_no].lookup(key) {
+            if let Some(t) = rel.heap().tuples.get(tid) {
                 if snap.visible(t, &self.clog) {
                     out.push((*tid, t.values.clone()));
                 }
@@ -749,7 +993,10 @@ impl Storage {
     /// key span (a uniform-distribution estimate, as no statistics exist).
     pub fn index_range_selective(&self, oid: Oid, index_no: usize, lo: Option<i64>, hi: Option<i64>) -> bool {
         let Ok(rel) = self.rel(oid) else { return false };
-        let Some(idx) = rel.heap.indexes.get(index_no) else { return false };
+        // planning runs before the statement locks its tables
+        debug_assert_eq!(LOCKS_HELD.with(|h| h.get()), 0, "planner ran while holding table locks");
+        let _g = rel.lock.read().unwrap_or_else(|p| p.into_inner());
+        let Some(idx) = rel.heap().indexes.get(index_no) else { return false };
         if idx.len() <= 1000 {
             return true;
         }
@@ -764,7 +1011,8 @@ impl Storage {
     /// integer index key is in `list`, or within `lo..=hi`.
     pub fn index_range_tids(&self, oid: Oid, index_no: usize, list: Option<&[i64]>, lo: Option<i64>, hi: Option<i64>) -> Result<Option<Vec<Tid>>> {
         let rel = self.rel(oid)?;
-        let idx = &rel.heap.indexes[index_no];
+        self.debug_check_locked(rel);
+        let idx = &rel.heap().indexes[index_no];
         let mut tids: Vec<Tid> = Vec::new();
         match list {
             Some(list) => {
@@ -799,12 +1047,13 @@ impl Storage {
     /// walk: (index number, whether it holds a NULL key, live tuple count).
     pub fn int_order_index(&self, oid: Oid, col: usize) -> Option<(usize, bool, usize)> {
         let rel = self.rel(oid).ok()?;
+        self.debug_check_locked(rel);
         if !matches!(rel.def.columns.get(col)?.ty, crate::types::DataType::Int2 | crate::types::DataType::Int4 | crate::types::DataType::Int8) {
             return None;
         }
-        let ii = rel.heap.indexes.iter().position(|i| i.columns.len() == 1 && i.columns[0] == col)?;
-        let has_null = rel.heap.indexes[ii].has_null();
-        Some((ii, has_null, rel.heap.tuples.len()))
+        let ii = rel.heap().indexes.iter().position(|i| i.columns.len() == 1 && i.columns[0] == col)?;
+        let has_null = rel.heap().indexes[ii].has_null();
+        Some((ii, has_null, rel.heap().tuples.len()))
     }
 
     /// Visible tuples of a single integer index in key order (descending
@@ -822,7 +1071,8 @@ impl Storage {
         snap: &'s Snapshot,
     ) -> Result<Box<dyn Iterator<Item = (Tid, &'s [Value])> + 's>> {
         let rel = self.rel(oid)?;
-        let idx = &rel.heap.indexes[index_no];
+        self.debug_check_locked(rel);
+        let idx = &rel.heap().indexes[index_no];
         if let (Some(l), Some(h)) = (lo, hi) {
             if l > h {
                 return Ok(Box::new(std::iter::empty()));
@@ -835,7 +1085,7 @@ impl Storage {
         let keys: Box<dyn Iterator<Item = &heap::TidList>> =
             if desc { Box::new(nulls.rev().chain(ints.rev())) } else { Box::new(ints.chain(nulls)) };
         let clog = &self.clog;
-        let tuples = &rel.heap.tuples;
+        let tuples = &rel.heap().tuples;
         Ok(Box::new(keys.flat_map(move |t| {
             let s = t.as_slice();
             let sorted = s.is_sorted();
@@ -857,28 +1107,30 @@ impl Storage {
     /// Visible tuples with the given tids (skipping any that are gone).
     pub fn fetch_visible<'a>(&'a self, oid: Oid, tids: &'a [Tid], snap: &'a Snapshot) -> Result<impl Iterator<Item = (Tid, &'a [Value])> + 'a> {
         let rel = self.rel(oid)?;
+        self.debug_check_locked(rel);
         let clog = &self.clog;
         Ok(tids.iter().filter_map(move |tid| {
-            let t = rel.heap.tuples.get(tid)?;
+            let t = rel.heap().tuples.get(tid)?;
             snap.visible(t, clog).then_some((*tid, t.values.as_slice()))
         }))
     }
 
     fn check_unique(&self, tx: &Transaction, oid: Oid, values: &[Value], skip: Option<Tid>) -> Result<()> {
         let rel = self.rel(oid)?;
+        self.debug_check_locked(rel);
         for (i, idx) in rel.def.indexes.iter().enumerate() {
             if !idx.unique {
                 continue;
             }
-            let key = rel.heap.indexes[i].key_of(values);
+            let key = rel.heap().indexes[i].key_of(values);
             if key.0.iter().any(|v| v.is_null()) {
                 continue; // NULLs are distinct
             }
-            for tid in rel.heap.indexes[i].lookup(&key) {
+            for tid in rel.heap().indexes[i].lookup(&key) {
                 if Some(*tid) == skip {
                     continue;
                 }
-                let t = &rel.heap.tuples[tid];
+                let t = &rel.heap().tuples[tid];
                 match mvcc::live_or_pending(t, tx.xid, &self.clog) {
                     None => {}
                     Some(INVALID_XID) => {
@@ -918,14 +1170,15 @@ impl Storage {
         Ok(())
     }
 
-    pub fn insert(&mut self, tx: &mut Transaction, oid: Oid, values: Vec<Value>) -> Result<Tid> {
+    /// Insert a tuple; `locks` must hold the table exclusively.
+    pub fn insert(&self, locks: &TableLocks<'_>, tx: &mut Transaction, oid: Oid, values: Vec<Value>) -> Result<Tid> {
         Self::check_not_null(&self.rel(oid)?.def, &values)?;
         self.check_unique(tx, oid, &values, None)?;
         let logged = self.flusher.is_some();
-        let rel = self.rel_mut(oid)?;
-        let tid = rel.heap.alloc_tid();
+        let heap = self.rel(oid)?.heap_locked(locks)?;
+        let tid = heap.alloc_tid();
         let redo = if logged { Some(values.clone()) } else { None };
-        rel.heap.insert_tuple(tid, Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values });
+        heap.insert_tuple(tid, Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values });
         tx.undo.push(UndoOp::Insert { oid, tid });
         if let Some(values) = redo {
             tx.redo.push(WalOp::Insert { oid, tid, values });
@@ -935,10 +1188,10 @@ impl Storage {
     }
 
     /// Mark a tuple deleted by `tx` (heap_delete). Handles write conflicts.
-    pub fn delete(&mut self, tx: &mut Transaction, oid: Oid, tid: Tid) -> Result<()> {
+    pub fn delete(&self, locks: &TableLocks<'_>, tx: &mut Transaction, oid: Oid, tid: Tid) -> Result<()> {
+        let heap = self.rel(oid)?.heap_locked(locks)?;
         let status = {
-            let rel = self.rel(oid)?;
-            let t = rel.heap.tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
+            let t = heap.tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
             if t.xmax == INVALID_XID || t.xmax == tx.xid {
                 None
             } else {
@@ -952,8 +1205,7 @@ impl Storage {
         }
         let cid = tx.cid;
         let xid = tx.xid;
-        let rel = self.rel_mut(oid)?;
-        let t = rel.heap.tuples.get_mut(&tid).unwrap();
+        let t = heap.tuples.get_mut(&tid).unwrap();
         if t.xmax == xid && t.cmax != LOCK_CMAX {
             // already deleted by this transaction in an earlier command
             return Ok(());
@@ -965,16 +1217,16 @@ impl Storage {
             tx.redo.push(WalOp::Delete { oid, tid });
         }
         tx.wrote = true;
-        self.dead_tuples += 1;
+        self.dead_tuples.fetch_add(1, AtomicOrdering::Relaxed);
         Ok(())
     }
 
     /// SELECT ... FOR UPDATE: lock a row until the end of the transaction.
     /// Other writers (and lockers) of the row wait for this transaction.
-    pub fn lock_row(&mut self, tx: &mut Transaction, oid: Oid, tid: Tid) -> Result<()> {
+    pub fn lock_row(&self, locks: &TableLocks<'_>, tx: &mut Transaction, oid: Oid, tid: Tid) -> Result<()> {
+        let heap = self.rel(oid)?.heap_locked(locks)?;
         let status = {
-            let rel = self.rel(oid)?;
-            let t = rel.heap.tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
+            let t = heap.tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
             if t.xmax == INVALID_XID || t.xmax == tx.xid {
                 None
             } else {
@@ -987,8 +1239,7 @@ impl Storage {
             _ => {}
         }
         let xid = tx.xid;
-        let rel = self.rel_mut(oid)?;
-        let t = rel.heap.tuples.get_mut(&tid).unwrap();
+        let t = heap.tuples.get_mut(&tid).unwrap();
         if t.xmax == xid {
             return Ok(());
         }
@@ -1013,27 +1264,30 @@ impl Storage {
     }
 
     /// heap_update: delete the old version and insert the new one.
-    pub fn update(&mut self, tx: &mut Transaction, oid: Oid, tid: Tid, values: Vec<Value>) -> Result<Tid> {
+    pub fn update(&self, locks: &TableLocks<'_>, tx: &mut Transaction, oid: Oid, tid: Tid, values: Vec<Value>) -> Result<Tid> {
         Self::check_not_null(&self.rel(oid)?.def, &values)?;
+        if !locks.writes(oid) {
+            return Err(PgError::internal("table is not locked for writing"));
+        }
         // Like a HOT update, a new version whose unique keys equal the old
         // version's cannot introduce a duplicate: the old version already
         // held those keys.
         let keys_unchanged = {
             let rel = self.rel(oid)?;
-            let old = rel.heap.tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
-            rel.def.indexes.iter().zip(&rel.heap.indexes).filter(|(d, _)| d.unique).all(|(_, idx)| {
+            let old = rel.heap().tuples.get(&tid).ok_or_else(|| PgError::internal("tuple vanished"))?;
+            rel.def.indexes.iter().zip(&rel.heap().indexes).filter(|(d, _)| d.unique).all(|(_, idx)| {
                 idx.columns.iter().all(|&c| old.values[c].sort_cmp(&values[c]) == std::cmp::Ordering::Equal)
             })
         };
-        self.delete(tx, oid, tid)?;
+        self.delete(locks, tx, oid, tid)?;
         if !keys_unchanged {
             self.check_unique(tx, oid, &values, Some(tid))?;
         }
         let logged = self.flusher.is_some();
-        let rel = self.rel_mut(oid)?;
-        let ntid = rel.heap.alloc_tid();
+        let heap = self.rel(oid)?.heap_locked(locks)?;
+        let ntid = heap.alloc_tid();
         let redo = if logged { Some(values.clone()) } else { None };
-        rel.heap.insert_tuple(ntid, Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values });
+        heap.insert_tuple(ntid, Tuple { xmin: tx.xid, xmax: INVALID_XID, cmin: tx.cid, cmax: 0, values });
         tx.undo.push(UndoOp::Insert { oid, tid: ntid });
         if let Some(values) = redo {
             tx.redo.push(WalOp::Insert { oid, tid: ntid, values });
@@ -1057,16 +1311,16 @@ impl Storage {
         self.names.insert(def.name.clone(), def.oid);
         tx.undo.push(UndoOp::CreateTable(def.oid));
         tx.redo.push(WalOp::CreateTable(def.clone()));
-        self.relations.insert(def.oid, Relation { def, heap });
+        self.relations.insert(def.oid, Relation::new(def, heap));
         tx.wrote = true;
         Ok(())
     }
 
     pub fn drop_table(&mut self, tx: &mut Transaction, oid: Oid) -> Result<()> {
-        let rel = self.relations.remove(&oid).ok_or_else(|| PgError::internal("no such table"))?;
-        self.names.remove(&rel.def.name);
+        let (def, heap) = self.relations.remove(&oid).ok_or_else(|| PgError::internal("no such table"))?.into_parts();
+        self.names.remove(&def.name);
         // drop owned sequences (serial columns)
-        let prefix = format!("{}_", rel.def.name);
+        let prefix = format!("{}_", def.name);
         let owned: Vec<String> = self
             .sequences
             .lock()
@@ -1074,7 +1328,7 @@ impl Storage {
             .keys()
             .filter(|n| n.starts_with(&prefix) && n.ends_with("_seq"))
             .filter(|n| {
-                rel.def.columns.iter().any(|c| {
+                def.columns.iter().any(|c| {
                     c.default.as_deref() == Some(&format!("nextval('{n}')"))
                 })
             })
@@ -1087,7 +1341,7 @@ impl Storage {
             }
         }
         tx.redo.push(WalOp::DropTable(oid));
-        tx.undo.push(UndoOp::RestoreTable { def: rel.def, heap: rel.heap });
+        tx.undo.push(UndoOp::RestoreTable { def, heap });
         tx.wrote = true;
         Ok(())
     }
@@ -1102,17 +1356,18 @@ impl Storage {
             self.relations.insert(oid, old);
             return Err(PgError::new("42P07", format!("relation \"{name}\" already exists")));
         }
-        let mut heap = old.heap.clone();
+        let (old_def, old_heap) = old.into_parts();
+        let mut heap = old_heap.clone();
         apply_rewrite(&mut heap, &rewrite);
         heap.indexes.clear();
         for idx in &def.indexes {
             heap.add_index(idx.columns.clone());
         }
-        self.names.remove(&old.def.name);
+        self.names.remove(&old_def.name);
         self.names.insert(def.name.clone(), oid);
-        tx.undo.push(UndoOp::RestoreTable { def: old.def, heap: old.heap });
+        tx.undo.push(UndoOp::RestoreTable { def: old_def, heap: old_heap });
         tx.redo.push(WalOp::AlterTable { def: def.clone(), rewrite });
-        self.relations.insert(oid, Relation { def, heap });
+        self.relations.insert(oid, Relation::new(def, heap));
         tx.wrote = true;
         Ok(())
     }
@@ -1121,7 +1376,7 @@ impl Storage {
     pub fn check_unique_buildable(&self, oid: Oid, cols: &[usize], name: &str) -> Result<()> {
         let rel = self.rel(oid)?;
         let mut seen: BTreeMap<Key, ()> = BTreeMap::new();
-        for t in rel.heap.tuples.values() {
+        for t in rel.heap().tuples.values() {
             if mvcc::dead_for_all(t, &self.clog) {
                 continue;
             }
@@ -1145,8 +1400,8 @@ impl Storage {
         for idx in &rel.def.indexes {
             new_heap.add_index(idx.columns.clone());
         }
-        new_heap.next_tid = rel.heap.next_tid;
-        let old_heap = std::mem::replace(&mut rel.heap, new_heap);
+        new_heap.next_tid = rel.heap_mut().next_tid;
+        let old_heap = std::mem::replace(rel.heap_mut(), new_heap);
         let def = rel.def.clone();
         tx.undo.push(UndoOp::RestoreTable { def, heap: old_heap });
         tx.redo.push(WalOp::Truncate(oid));
@@ -1201,32 +1456,32 @@ impl Storage {
     /// Remove tuple versions that are dead for every transaction.
     /// Only safe when no transaction is running.
     pub fn vacuum(&mut self) {
-        if !self.active.is_empty() {
+        if !self.xact.get_mut().unwrap_or_else(|p| p.into_inner()).active.is_empty() {
             return;
         }
         for rel in self.relations.values_mut() {
+            let rel = rel.heap_mut();
             let dead: Vec<Tid> = rel
-                .heap
                 .tuples
                 .iter()
                 .filter(|(_, t)| mvcc::dead_for_all(t, &self.clog))
                 .map(|(tid, _)| tid)
                 .collect();
-            rel.heap.remove_tuples(&dead);
+            rel.remove_tuples(&dead);
             // freeze survivors
-            for t in rel.heap.tuples.values_mut() {
+            for t in rel.tuples.values_mut() {
                 t.xmin = FROZEN_XID;
                 t.xmax = INVALID_XID;
             }
             // Without a WAL nothing refers to tids once every transaction
             // has ended, so the empty slots can be reclaimed here; with a
             // WAL this is done at checkpoint.
-            if self.store.is_none() && rel.heap.tuples.holes() > rel.heap.tuples.len() + 1024 {
-                rel.heap.compact();
+            if self.store.is_none() && rel.tuples.holes() > rel.tuples.len() + 1024 {
+                rel.compact();
             }
         }
         self.clog.forget_all_finished();
-        self.dead_tuples = 0;
+        *self.dead_tuples.get_mut() = 0;
     }
 
     /// Write a consistent image of the database and truncate the WAL.
@@ -1234,7 +1489,7 @@ impl Storage {
         let (Some(store), Some(flusher)) = (self.store.clone(), self.flusher.clone()) else {
             return Ok(()); // in memory, or a replica
         };
-        if !self.active.is_empty() {
+        if !self.xact.get_mut().unwrap_or_else(|p| p.into_inner()).active.is_empty() {
             return Err(PgError::new("55000", "cannot checkpoint while transactions are running"));
         }
         flusher.flush_all()?;
@@ -1247,15 +1502,17 @@ impl Storage {
         // same way once the new control file is in place.
         let generation = self.checkpoint_gen + 1;
         let base = format!("{BASE_PREFIX}{generation}-{:016x}", unique_id());
-        let mut heaps = Vec::with_capacity(self.relations.len());
-        for rel in self.relations.values() {
-            // The image is written with tids renumbered 0..n (reclaiming the
-            // slots of removed versions); the in-memory heaps are renumbered
-            // the same way once the control record is in place.
-            let data = Heap::encode_pages(rel.heap.tuples.values().enumerate().map(|(i, t)| (i as Tid, t.values.as_slice())))?;
-            heaps.push((format!("{base}/{}", rel.def.oid), data));
+        let mut rels: Vec<&Relation> = self.relations.values().collect();
+        rels.sort_by_key(|r| r.def.oid);
+        let segments = encode_heaps(&rels)?;
+        let mut heaps: Vec<(String, &[u8])> = Vec::new();
+        for (rel, segs) in rels.iter().zip(&segments) {
+            for (n, data) in segs.iter().enumerate() {
+                heaps.push((segment_key(&base, rel.def.oid, n), data));
+            }
         }
         put_many(store.as_ref(), &heaps)?;
+        let written: Vec<String> = heaps.into_iter().map(|(k, _)| k).collect();
         let redo_lsn = flusher.last_lsn();
         // control record: magic, version, generation, redo lsn, next oid,
         // base location, catalog, sequences, crc
@@ -1266,13 +1523,13 @@ impl Storage {
         e.u64(redo_lsn);
         e.u32(self.next_oid);
         e.str(&base);
-        let mut rels: Vec<&Relation> = self.relations.values().collect();
-        rels.sort_by_key(|r| r.def.oid);
         e.u32(rels.len() as u32);
-        for r in rels {
+        for (r, segs) in rels.iter().zip(&segments) {
             r.def.encode(&mut e);
-            e.u64(r.heap.tuples.len() as u64);
+            e.u64(r.heap().tuples.len() as u64);
+            e.u32(segs.len() as u32);
         }
+        drop(segments);
         e.u32(self.sequences.lock().unwrap().len() as u32);
         for (n, s) in self.sequences.lock().unwrap().iter() {
             e.str(n);
@@ -1283,7 +1540,7 @@ impl Storage {
         e.u32(crc);
         if !put_new_checked(store.as_ref(), &control_key(generation), &e.buf)? {
             // another server checkpointed this generation: it is the primary now
-            for (key, _) in &heaps {
+            for key in &written {
                 let _ = store.delete(key);
             }
             flusher.fence();
@@ -1292,15 +1549,16 @@ impl Storage {
         // WAL records from here on must use the tids of the new image.
         // (Replicas therefore reload whenever a new checkpoint appears.)
         for rel in self.relations.values_mut() {
-            if rel.heap.tuples.holes() > 0 || rel.heap.next_tid != rel.heap.tuples.len() as Tid {
-                rel.heap.compact();
+            let heap = rel.heap_mut();
+            if heap.tuples.holes() > 0 || heap.next_tid != heap.tuples.len() as Tid {
+                heap.compact();
             }
         }
         self.checkpoint_gen = generation;
         self.applied_lsn = redo_lsn;
         // Everything up to redo_lsn is now in the checkpoint.
         flusher.truncate(redo_lsn)?;
-        self.wal_size = 0;
+        *self.wal_size.get_mut() = 0;
         // Older generations are no longer needed. (A replica still loading
         // one notices the missing objects and starts over.)
         for key in store.list(CONTROL_PREFIX)? {
@@ -1333,22 +1591,12 @@ impl Storage {
         for _ in 0..n {
             let def = TableDef::decode(&mut d)?;
             let next_tid = d.u64()?;
-            defs.push((def, next_tid));
+            let segments = if version >= 3 { d.u32()? as usize } else { 1 };
+            defs.push((def, next_tid, segments));
         }
-        let keys: Vec<String> = defs.iter().map(|(def, _)| format!("{base}/{}", def.oid)).collect();
-        let heaps = get_many(self.store.as_ref().unwrap().as_ref(), &keys)?;
-        for (((def, next_tid), key), data) in defs.into_iter().zip(&keys).zip(heaps) {
-            let data = data.ok_or_else(|| PgError::new("XX001", format!("could not read heap \"{key}\": not found")))?;
-            let mut heap = Heap::default();
-            for idx in &def.indexes {
-                heap.indexes.push(heap::BTreeIndex::new(idx.columns.clone()));
-            }
-            for (tid, values) in Heap::decode_pages(&data, key)? {
-                heap.insert_tuple(tid, frozen(values));
-            }
-            heap.next_tid = heap.next_tid.max(next_tid);
+        for (def, heap) in load_heaps(self.store.as_ref().unwrap().as_ref(), &base, defs)? {
             self.names.insert(def.name.clone(), def.oid);
-            self.relations.insert(def.oid, Relation { def, heap });
+            self.relations.insert(def.oid, Relation::new(def, heap));
         }
         let ns = d.u32()?;
         for _ in 0..ns {
@@ -1365,12 +1613,12 @@ impl Storage {
     // ------------------------------------------------------------ WAL
 
     /// Queue a WAL record (not yet durable); returns its flush ticket.
-    fn write_wal(&mut self, ops: &[WalOp]) -> Result<Option<(Arc<WalFlusher>, u64)>> {
+    fn write_wal(&self, ops: &[WalOp]) -> Result<Option<(Arc<WalFlusher>, u64)>> {
         let Some(f) = self.flusher.as_ref() else {
             return Ok(None);
         };
         let payload = encode_payload(ops);
-        self.wal_size += payload.len() as u64 + 16;
+        self.wal_size.fetch_add(payload.len() as u64 + 16, AtomicOrdering::Relaxed);
         let seq = f.append(payload);
         Ok(Some((f.clone(), seq)))
     }
@@ -1379,13 +1627,13 @@ impl Storage {
         match op {
             WalOp::Insert { oid, tid, values } => {
                 if let Some(r) = self.relations.get_mut(&oid) {
-                    r.heap.remove_tuple(tid);
-                    r.heap.insert_tuple(tid, frozen(values));
+                    r.heap_mut().remove_tuple(tid);
+                    r.heap_mut().insert_tuple(tid, frozen(values));
                 }
             }
             WalOp::Delete { oid, tid } => {
                 if let Some(r) = self.relations.get_mut(&oid) {
-                    r.heap.remove_tuple(tid);
+                    r.heap_mut().remove_tuple(tid);
                 }
             }
             WalOp::CreateTable(def) => {
@@ -1398,7 +1646,7 @@ impl Storage {
                     self.next_oid = self.next_oid.max(i.oid + 1);
                 }
                 self.names.insert(def.name.clone(), def.oid);
-                self.relations.insert(def.oid, Relation { def, heap });
+                self.relations.insert(def.oid, Relation::new(def, heap));
             }
             WalOp::DropTable(oid) => {
                 if let Some(r) = self.relations.remove(&oid) {
@@ -1408,10 +1656,10 @@ impl Storage {
             WalOp::AlterTable { def, rewrite } => {
                 if let Some(mut r) = self.relations.remove(&def.oid) {
                     self.names.remove(&r.def.name);
-                    apply_rewrite(&mut r.heap, &rewrite);
-                    r.heap.indexes.clear();
+                    apply_rewrite(r.heap_mut(), &rewrite);
+                    r.heap_mut().indexes.clear();
                     for idx in &def.indexes {
-                        r.heap.add_index(idx.columns.clone());
+                        r.heap_mut().add_index(idx.columns.clone());
                         self.next_oid = self.next_oid.max(idx.oid + 1);
                     }
                     self.names.insert(def.name.clone(), def.oid);
@@ -1421,13 +1669,13 @@ impl Storage {
             }
             WalOp::Truncate(oid) => {
                 if let Some(r) = self.relations.get_mut(&oid) {
-                    let next = r.heap.next_tid;
+                    let next = r.heap_mut().next_tid;
                     let mut h = Heap::default();
                     for idx in &r.def.indexes {
                         h.add_index(idx.columns.clone());
                     }
                     h.next_tid = next;
-                    r.heap = h;
+                    *r.heap_mut() = h;
                 }
             }
             WalOp::SetSequence { name, last_value, is_called } => {
@@ -1441,6 +1689,21 @@ impl Storage {
 
     pub fn new_index_def(&mut self, name: String, columns: Vec<usize>, unique: bool, primary: bool, constraint: bool) -> IndexDef {
         IndexDef { oid: self.alloc_oid(), name, columns, unique, primary, constraint }
+    }
+}
+
+fn undo_tuple(heap: &mut Heap, op: UndoOp) {
+    match op {
+        UndoOp::Insert { tid, .. } => {
+            heap.remove_tuple(tid);
+        }
+        UndoOp::SetXmax { tid, old_xmax, old_cmax, .. } => {
+            if let Some(t) = heap.tuples.get_mut(&tid) {
+                t.xmax = old_xmax;
+                t.cmax = old_cmax;
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1464,6 +1727,98 @@ fn apply_rewrite(heap: &mut Heap, rw: &Rewrite) {
             }
         }
     }
+}
+
+/// Encode the heap images of a checkpoint (tids renumbered 0..n, as the
+/// in-memory heaps are renumbered once the control record is in place):
+/// the segments of each relation, at least one even for an empty table.
+/// Pieces of `SEGMENT_TUPLES` tuples are encoded on all CPUs, which keeps
+/// the stop-the-world pause of a checkpoint short.
+fn encode_heaps(rels: &[&Relation]) -> Result<Vec<Vec<Vec<u8>>>> {
+    let rows: Vec<Vec<&[Value]>> = rels.iter().map(|r| r.heap().tuples.values().map(|t| t.values.as_slice()).collect()).collect();
+    let mut jobs = Vec::new();
+    for (r, rows) in rows.iter().enumerate() {
+        let pieces = rows.len().div_ceil(SEGMENT_TUPLES).max(1);
+        for p in 0..pieces {
+            let lo = p * SEGMENT_TUPLES;
+            jobs.push((r, lo, (lo + SEGMENT_TUPLES).min(rows.len())));
+        }
+    }
+    let encoded = par::map(jobs, |(r, lo, hi)| {
+        let data = Heap::encode_pages(rows[r][lo..hi].iter().enumerate().map(|(i, v)| ((lo + i) as Tid, *v)))?;
+        Ok::<_, PgError>((r, data))
+    });
+    let mut out: Vec<Vec<Vec<u8>>> = vec![Vec::new(); rels.len()];
+    for piece in encoded {
+        let (r, data) = piece?;
+        if data.len() <= SEGMENT_BYTES {
+            out[r].push(data);
+        } else {
+            // pages are self-contained, so a piece splits at any page boundary
+            out[r].extend(data.chunks(SEGMENT_BYTES).map(|c| c.to_vec()));
+        }
+    }
+    Ok(out)
+}
+
+/// Fetch and rebuild the heaps of a checkpoint: every segment object is
+/// fetched concurrently, decoded on all CPUs, and each index is bulk-built
+/// on its own thread. This is most of what a new server (a replica being
+/// added, or a primary taking over) does before it can serve.
+fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize)>) -> Result<Vec<(TableDef, Heap)>> {
+    let mut keys = Vec::new();
+    let mut owner = Vec::new();
+    for (r, (def, _, segments)) in defs.iter().enumerate() {
+        for n in 0..*segments {
+            keys.push(segment_key(base, def.oid, n));
+            owner.push(r);
+        }
+    }
+    let fetched = get_many(store, &keys)?;
+    let jobs: Vec<(usize, &String, Option<Vec<u8>>)> = owner.iter().copied().zip(&keys).zip(fetched).map(|((r, k), d)| (r, k, d)).collect();
+    let decoded = par::map(jobs, |(r, key, data)| {
+        let data = data.ok_or_else(|| PgError::new("XX001", format!("could not read heap \"{key}\": not found")))?;
+        let tuples: Vec<(Tid, Tuple)> = Heap::decode_pages(&data, key)?.into_iter().map(|(tid, v)| (tid, frozen(v))).collect();
+        Ok::<_, PgError>((r, tuples))
+    });
+    let mut per_rel: Vec<Vec<Vec<(Tid, Tuple)>>> = (0..defs.len()).map(|_| Vec::new()).collect();
+    for d in decoded {
+        let (r, tuples) = d?;
+        per_rel[r].push(tuples);
+    }
+    let mut heaps: Vec<Heap> = par::map(per_rel, |segs| {
+        let n = segs.iter().map(|s| s.len()).sum();
+        // checkpoints write tuples in tid order, segment after segment
+        let tids = segs.iter().flatten().map(|(tid, _)| *tid);
+        let tuples = if tids.clone().zip(tids.skip(1)).all(|(a, b)| a < b) {
+            heap::TupleMap::from_sorted(segs.into_iter().flatten(), n)
+        } else {
+            let mut all: Vec<(Tid, Tuple)> = segs.into_iter().flatten().collect();
+            all.sort_by_key(|(tid, _)| *tid);
+            all.dedup_by_key(|(tid, _)| *tid);
+            heap::TupleMap::from_sorted(all.into_iter(), n)
+        };
+        Heap { tuples, ..Default::default() }
+    });
+    let index_jobs: Vec<(usize, Vec<usize>)> =
+        defs.iter().enumerate().flat_map(|(r, (def, ..))| def.indexes.iter().map(move |idx| (r, idx.columns.clone()))).collect();
+    let built = {
+        let heaps = &heaps;
+        par::map(index_jobs, |(r, columns)| {
+            (r, heap::BTreeIndex::build(columns, heaps[r].tuples.iter().map(|(tid, t)| (tid, t.values.as_slice()))))
+        })
+    };
+    for (r, idx) in built {
+        heaps[r].indexes.push(idx); // in index order: jobs were listed in that order
+    }
+    Ok(defs
+        .into_iter()
+        .zip(heaps)
+        .map(|((def, next_tid, _), mut heap)| {
+            heap.next_tid = (heap.tuples.slot_bounds().1 as Tid).max(next_tid);
+            (def, heap)
+        })
+        .collect())
 }
 
 /// Generation and key of the newest control record (one LIST).
@@ -1496,7 +1851,7 @@ fn find_control(store: &dyn BlobStore) -> Result<Option<Control>> {
     }
     let mut d = Dec::new(&body[4..]);
     let version = d.u32()?;
-    if version != 1 && version != FORMAT_VERSION {
+    if !(1..=FORMAT_VERSION).contains(&version) {
         return Err(PgError::new("XX001", format!("unsupported data format version {version}")));
     }
     let generation = d.u64()?;
@@ -1688,5 +2043,92 @@ fn conflict_error(tx: &Transaction) -> PgError {
         PgError::new("40001", "could not serialize access due to concurrent update")
     } else {
         PgError::retry()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::{Engine, Session};
+    use blob::MemStore;
+
+    fn rows(s: &mut Session, sql: &str) -> Vec<String> {
+        let r = s.execute(sql).pop().unwrap().unwrap();
+        r.rows.iter().map(|row| row.iter().map(|v| v.to_text()).collect::<Vec<_>>().join("|")).collect()
+    }
+
+    /// Rewrite the newest control record in format 2 (one heap object per
+    /// table, no segment counts), as servers before format 3 wrote it.
+    fn downgrade_to_v2(store: &dyn BlobStore) {
+        let (_, key) = newest_control(store).unwrap().unwrap();
+        let data = store.get(&key).unwrap().unwrap();
+        let body = &data[4..data.len() - 4];
+        let mut d = Dec::new(body);
+        let mut e = Enc::new();
+        e.buf.extend_from_slice(MAGIC);
+        assert_eq!(d.u32().unwrap(), 3);
+        e.u32(2);
+        e.u64(d.u64().unwrap());
+        e.u64(d.u64().unwrap());
+        e.u32(d.u32().unwrap());
+        e.str(&d.str().unwrap());
+        let n = d.u32().unwrap();
+        e.u32(n);
+        for _ in 0..n {
+            TableDef::decode(&mut d).unwrap().encode(&mut e);
+            e.u64(d.u64().unwrap());
+            assert_eq!(d.u32().unwrap(), 1, "a table small enough for one object");
+        }
+        let rest = &body[body.len() - d.remaining()..];
+        e.buf.extend_from_slice(rest);
+        let crc = crc32(&e.buf);
+        e.u32(crc);
+        store.put(&key, &e.buf).unwrap();
+    }
+
+    #[test]
+    fn reads_format_2_checkpoints() {
+        let store: Arc<dyn BlobStore> = Arc::new(MemStore::default());
+        let primary = Engine::open_store(store.clone()).unwrap();
+        let mut s = Session::new(primary.clone());
+        for r in s.execute(
+            "create table t (id serial primary key, v text); create index t_v on t (v);
+             insert into t (v) values ('a'), ('b'), (null), ('b'); delete from t where id = 2",
+        ) {
+            r.unwrap();
+        }
+        drop(s);
+        primary.checkpoint().unwrap();
+        drop(primary);
+        downgrade_to_v2(store.as_ref());
+        let replica = Engine::open_replica(store.clone(), None).unwrap();
+        let mut r = Session::new(replica);
+        assert_eq!(rows(&mut r, "select id, v from t where v = 'b'"), vec!["4|b"]);
+        let primary = Engine::open_store(store.clone()).unwrap();
+        let mut s = Session::new(primary);
+        assert_eq!(rows(&mut s, "select id, v from t order by id"), vec!["1|a", "3|", "4|b"]);
+        assert_eq!(rows(&mut s, "insert into t (v) values ('c') returning id"), vec!["5"]);
+    }
+
+    #[test]
+    fn bulk_built_index_matches_inserts() {
+        let tuples: Vec<Vec<Value>> = (0..5000)
+            .map(|i| {
+                let k = match i % 7 {
+                    0 => Value::Null,
+                    1 => Value::Text(format!("t{}", i % 13)),
+                    _ => Value::Int(i % 101),
+                };
+                vec![k, Value::Int(i % 3)]
+            })
+            .collect();
+        for cols in [vec![0], vec![1, 0], vec![0, 1]] {
+            let mut one = heap::BTreeIndex::new(cols.clone());
+            for (tid, v) in tuples.iter().enumerate() {
+                one.insert(v, tid as Tid);
+            }
+            let bulk = heap::BTreeIndex::build(cols.clone(), tuples.iter().enumerate().map(|(t, v)| (t as Tid, v.as_slice())));
+            assert_eq!(format!("{one:?}"), format!("{bulk:?}"), "{cols:?}");
+        }
     }
 }

@@ -121,6 +121,27 @@ impl BTreeIndex {
     pub fn new(columns: Vec<usize>) -> Self {
         BTreeIndex { columns, ints: BTreeMap::new(), map: BTreeMap::new() }
     }
+    /// Build an index over tuples given in increasing tid order, all at
+    /// once: the keys are sorted and the trees bulk-built, which is several
+    /// times faster than inserting them one by one (startup, CREATE INDEX).
+    pub fn build<'a>(columns: Vec<usize>, tuples: impl Iterator<Item = (Tid, &'a [Value])>) -> Self {
+        let mut idx = BTreeIndex::new(columns);
+        let mut ints: Vec<(i64, Tid)> = Vec::new();
+        let mut others: Vec<(Key, Tid)> = Vec::new();
+        for (tid, values) in tuples {
+            match idx.int_key_of(values) {
+                Some(k) => ints.push((k, tid)),
+                None => others.push((idx.key_of(values), tid)),
+            }
+        }
+        // (key, tid) order: equal keys keep their tids ascending, as
+        // inserting in tid order would
+        ints.sort_unstable();
+        others.sort_by(|a, b| a.0.cmp(&b.0)); // stable: tids stay in order
+        idx.ints = group_sorted(ints);
+        idx.map = group_sorted(others);
+        idx
+    }
     pub fn key_of(&self, values: &[Value]) -> Key {
         Key(self.columns.iter().map(|&c| values[c].clone()).collect())
     }
@@ -243,6 +264,19 @@ impl BTreeIndex {
     }
 }
 
+/// Collapse sorted (key, tid) pairs into a tree of tid lists (the tree is
+/// built bottom-up from the already sorted keys).
+fn group_sorted<K: Ord + PartialEq>(pairs: Vec<(K, Tid)>) -> BTreeMap<K, TidList> {
+    let mut grouped: Vec<(K, TidList)> = Vec::with_capacity(pairs.len());
+    for (k, tid) in pairs {
+        match grouped.last_mut() {
+            Some((last, list)) if *last == k => list.push(tid),
+            _ => grouped.push((k, TidList::One(tid))),
+        }
+    }
+    grouped.into_iter().collect()
+}
+
 /// Tuple versions indexed directly by tid (tids are allocated in increasing
 /// order and never reused, so a slot array keeps physical order and makes
 /// scans a linear walk instead of a tree traversal).
@@ -322,6 +356,20 @@ impl TupleMap {
 }
 
 impl TupleMap {
+    /// A map of tuples given in increasing tid order.
+    pub fn from_sorted(tuples: impl Iterator<Item = (Tid, Tuple)>, capacity: usize) -> TupleMap {
+        let mut slots: Vec<Option<Tuple>> = Vec::with_capacity(capacity);
+        let mut len = 0;
+        for (tid, t) in tuples {
+            let i = tid as usize;
+            assert!(i >= slots.len(), "tuples out of tid order");
+            slots.resize_with(i, || None);
+            slots.push(Some(t));
+            len += 1;
+        }
+        let start = slots.iter().position(|t| t.is_some()).unwrap_or(0);
+        TupleMap { slots, len, start }
+    }
     /// Slots left empty by removed versions.
     pub fn holes(&self) -> usize {
         self.slots.len() - self.len
@@ -414,11 +462,8 @@ impl Heap {
     }
 
     pub fn rebuild_index(&mut self, i: usize) {
-        let mut idx = BTreeIndex::new(self.indexes[i].columns.clone());
-        for (tid, t) in self.tuples.iter() {
-            idx.insert(&t.values, tid);
-        }
-        self.indexes[i] = idx;
+        let columns = self.indexes[i].columns.clone();
+        self.indexes[i] = BTreeIndex::build(columns, self.tuples.iter().map(|(tid, t)| (tid, t.values.as_slice())));
     }
 
     pub fn add_index(&mut self, columns: Vec<usize>) {
