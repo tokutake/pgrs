@@ -69,7 +69,12 @@ struct FlushState {
     file_len: u64,
     /// Length of the local file, records plus the zeroed tail.
     alloc_len: u64,
+    /// WAL objects after the last checkpoint.
     segments: Vec<Segment>,
+    /// Objects the last checkpoint covered. They are kept for one more
+    /// checkpoint so a replica that was a little behind can still continue
+    /// through it with the WAL instead of reloading the whole database.
+    retained: Vec<Segment>,
 }
 
 pub struct WalFlusher {
@@ -149,7 +154,10 @@ fn preallocate(f: &File, io: &mut FlushState, end: u64) -> std::io::Result<()> {
 }
 
 impl WalFlusher {
-    pub fn new(sink: WalSink, next_lsn: u64, file_len: u64, segments: Vec<Segment>) -> WalFlusher {
+    /// `segments` are the WAL objects found; those ending at or before
+    /// `redo_lsn` (the checkpoint loaded) are only kept for replicas.
+    pub fn new(sink: WalSink, next_lsn: u64, file_len: u64, segments: Vec<Segment>, redo_lsn: u64) -> WalFlusher {
+        let (retained, segments): (Vec<Segment>, Vec<Segment>) = segments.into_iter().partition(|s| s.last <= redo_lsn);
         let alloc_len = match &sink {
             WalSink::File(f) => f.metadata().map(|m| m.len()).unwrap_or(file_len).max(file_len),
             WalSink::Objects(_) => 0,
@@ -161,7 +169,7 @@ impl WalFlusher {
             fenced: AtomicBool::new(false),
             last_lsn: AtomicU64::new(next_lsn - 1),
             segment_count: AtomicUsize::new(segments.len()),
-            io: Mutex::new(FlushState { resolved: 0, failed: Vec::new(), next_lsn, file_len, alloc_len, segments }),
+            io: Mutex::new(FlushState { resolved: 0, failed: Vec::new(), next_lsn, file_len, alloc_len, segments, retained }),
         }
     }
 
@@ -264,7 +272,10 @@ impl WalFlusher {
         self.fenced.store(true, Ordering::SeqCst);
     }
 
-    /// Drop WAL that a checkpoint at `redo_lsn` made unnecessary.
+    /// Drop WAL that a checkpoint at `redo_lsn` made unnecessary. With an
+    /// object store, what it covers is deleted at the following checkpoint
+    /// (replicas follow the WAL across checkpoints); a local file is cut at
+    /// once.
     pub fn truncate(&self, redo_lsn: u64) -> Result<()> {
         let mut io = lock(&self.io);
         match &self.sink {
@@ -282,7 +293,8 @@ impl WalFlusher {
                 let (done, keep): (Vec<Segment>, Vec<Segment>) = io.segments.drain(..).partition(|s| s.last <= redo_lsn);
                 io.segments = keep;
                 self.segment_count.store(io.segments.len(), Ordering::SeqCst);
-                for s in done {
+                let old = std::mem::replace(&mut io.retained, done);
+                for s in old {
                     store.delete(&s.key)?;
                 }
             }

@@ -56,7 +56,10 @@ const BASE_PREFIX: &str = "base/";
 const WAL_FILE: &str = "pg_wal";
 const MAGIC: &[u8; 4] = b"PGRS";
 /// 3: a heap image may be split into several segment objects.
-const FORMAT_VERSION: u32 = 3;
+/// 4: images keep the tuple ids of memory (holes included) unless the
+///    checkpoint renumbered them, which bumps the "tid epoch"; each table
+///    also records its number of live tuples.
+const FORMAT_VERSION: u32 = 4;
 /// A checkpoint encodes each heap in pieces of this many tuples, in
 /// parallel, ...
 const SEGMENT_TUPLES: usize = 65_536;
@@ -116,6 +119,8 @@ struct WalRead {
     segments: Vec<Segment>,
     /// Valid length of the WAL file (local directories).
     file_len: u64,
+    /// The LSN the WAL was read after.
+    redo_lsn: u64,
 }
 
 /// What a replica has to do to catch up with the primary.
@@ -123,7 +128,10 @@ pub enum ReplicaUpdate {
     /// Nothing new.
     None,
     /// Apply these WAL records; the newest checkpoint is `generation`.
-    Apply { records: Vec<(u64, Vec<WalOp>)>, generation: u64 },
+    /// When they cross into a newer checkpoint (one that kept the tuple
+    /// ids), `checkpoint` describes it so the replica can verify that it
+    /// reached the same state.
+    Apply { records: Vec<(u64, Vec<WalOp>)>, generation: u64, checkpoint: Option<Box<CheckpointInfo>> },
     /// The replica fell behind a checkpoint: replace it with a fresh copy.
     Reload(Box<Storage>),
 }
@@ -132,8 +140,74 @@ pub enum ReplicaUpdate {
 pub struct ReplicaPosition {
     store: Arc<dyn BlobStore>,
     generation: u64,
+    tid_epoch: u64,
     applied_lsn: u64,
 }
+
+impl ReplicaPosition {
+    pub fn store(&self) -> &Arc<dyn BlobStore> {
+        &self.store
+    }
+}
+
+/// What a control record says, short of the heap images.
+pub struct CheckpointInfo {
+    generation: u64,
+    redo_lsn: u64,
+    next_oid: Oid,
+    base: String,
+    /// Changes whenever a checkpoint renumbers tuple ids (format 4).
+    tid_epoch: Option<u64>,
+    /// Per table: definition, next tid, segment objects, live tuples
+    /// (format 4).
+    tables: Vec<(TableDef, u64, usize, Option<u64>)>,
+    sequences: Vec<(String, Sequence)>,
+}
+
+impl CheckpointInfo {
+    fn parse(control: &Control) -> Result<CheckpointInfo> {
+        let data = &control.data;
+        if data.len() < 12 || &data[..4] != MAGIC {
+            return Err(PgError::new("XX001", "invalid control file"));
+        }
+        let (body, crc) = data.split_at(data.len() - 4);
+        if crc32(body) != u32::from_le_bytes(crc.try_into().unwrap()) {
+            return Err(PgError::new("XX001", "incorrect checksum in control file"));
+        }
+        let mut d = Dec::new(&body[4..]);
+        let version = d.u32()?;
+        if !(1..=FORMAT_VERSION).contains(&version) {
+            return Err(PgError::new("XX001", format!("unsupported data format version {version}")));
+        }
+        let _generation = d.u64()?;
+        let redo_lsn = d.u64()?;
+        let next_oid = d.u32()?;
+        let base = if version >= 2 { d.str()? } else { format!("{BASE_PREFIX}{}", control.generation) };
+        let tid_epoch = if version >= 4 { Some(d.u64()?) } else { None };
+        let n = d.u32()?;
+        let mut tables = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            let def = TableDef::decode(&mut d)?;
+            let next_tid = d.u64()?;
+            let segments = if version >= 3 { d.u32()? as usize } else { 1 };
+            let live = if version >= 4 { Some(d.u64()?) } else { None };
+            tables.push((def, next_tid, segments, live));
+        }
+        let ns = d.u32()?;
+        let mut sequences = Vec::with_capacity(ns as usize);
+        for _ in 0..ns {
+            let name = d.str()?;
+            let last_value = d.i64()?;
+            let is_called = d.u8()? != 0;
+            sequences.push((name, Sequence { last_value, is_called }));
+        }
+        Ok(CheckpointInfo { generation: control.generation, redo_lsn, next_oid, base, tid_epoch, tables, sequences })
+    }
+}
+
+/// A replica that has no known tid epoch (it was a primary): it reloads at
+/// the next checkpoint, as before format 4.
+const UNKNOWN_EPOCH: u64 = u64::MAX;
 
 #[derive(Debug, Clone)]
 pub struct Sequence {
@@ -331,6 +405,8 @@ pub struct Storage {
     /// Last WAL record reflected in memory (recovery / replica position).
     applied_lsn: u64,
     checkpoint_gen: u64,
+    /// Bumped by a checkpoint that renumbers tuple ids.
+    tid_epoch: u64,
     dead_tuples: AtomicUsize,
     /// A replica (or a primary that was superseded): no writes.
     read_only: bool,
@@ -350,6 +426,7 @@ impl Storage {
             wal_size: AtomicU64::new(0),
             applied_lsn: 0,
             checkpoint_gen: 0,
+            tid_epoch: 0,
             dead_tuples: AtomicUsize::new(0),
             read_only: false,
         }
@@ -371,7 +448,7 @@ impl Storage {
                 None => WalSink::Objects(store.clone()),
             };
             *s.wal_size.get_mut() = wal.file_len;
-            let flusher = Arc::new(WalFlusher::new(sink, s.applied_lsn + 1, wal.file_len, wal.segments));
+            let flusher = Arc::new(WalFlusher::new(sink, s.applied_lsn + 1, wal.file_len, wal.segments, wal.redo_lsn));
             s.flusher = Some(flusher.clone());
             if store.local_dir().is_none() {
                 // Claim the next LSN with an empty record. A previous primary
@@ -469,51 +546,113 @@ impl Storage {
             self.applied_lsn = f.last_lsn();
         }
         self.read_only = true;
+        self.tid_epoch = UNKNOWN_EPOCH;
     }
 
     pub fn replica_position(&self) -> Option<ReplicaPosition> {
         if !self.is_replica() {
             return None;
         }
-        Some(ReplicaPosition { store: self.store.clone()?, generation: self.checkpoint_gen, applied_lsn: self.applied_lsn })
+        Some(ReplicaPosition {
+            store: self.store.clone()?,
+            generation: self.checkpoint_gen,
+            tid_epoch: self.tid_epoch,
+            applied_lsn: self.applied_lsn,
+        })
     }
 
     /// Find out (without holding the storage lock) what a replica at `pos`
     /// is missing.
+    ///
+    /// A new checkpoint does not make a replica start over unless it
+    /// renumbered tuple ids (a new tid epoch, which only happens once
+    /// removed versions leave many empty slots): the replica keeps its
+    /// memory and continues with the WAL, so adding replicas does not
+    /// multiply full reloads of the database at every checkpoint. The WAL a
+    /// checkpoint covers is kept until the next one for replicas that were
+    /// a little behind.
     pub fn fetch_replica_update(pos: &ReplicaPosition) -> Result<ReplicaUpdate> {
         let store = pos.store.as_ref();
         let reload = || -> Result<ReplicaUpdate> { Ok(ReplicaUpdate::Reload(Box::new(Storage::open_replica(pos.store.clone())?))) };
-        let current = |store: &dyn BlobStore| -> Result<u64> { Ok(newest_control(store)?.map(|(g, _)| g).unwrap_or(0)) };
-        // A checkpoint renumbers tuple ids, and the WAL after it uses the
-        // new numbers (it may also have deleted WAL we have not applied):
-        // a replica starts over from every new checkpoint.
-        if current(store)? != pos.generation {
-            return reload();
+        for _ in 0..3 {
+            let newest = newest_control(store)?;
+            let generation = newest.as_ref().map(|(g, _)| *g).unwrap_or(0);
+            let checkpoint = match &newest {
+                Some((g, key)) if *g != pos.generation => {
+                    let Some(data) = store.get(key)? else { continue };
+                    let info = CheckpointInfo::parse(&Control { generation: *g, data })?;
+                    if pos.tid_epoch == UNKNOWN_EPOCH || info.tid_epoch != Some(pos.tid_epoch) {
+                        // tuple ids were renumbered (or we cannot tell)
+                        return reload();
+                    }
+                    Some(Box::new(info))
+                }
+                Some(_) => None,
+                None if pos.generation != 0 => return reload(),
+                None => None,
+            };
+            let wal = read_wal(store, pos.applied_lsn, false)?;
+            // WAL written after a new checkpoint is only listed once its
+            // control record exists, so if the newest checkpoint is still the
+            // one we looked at, what we just read cannot belong to a later
+            // one that might have renumbered tuple ids.
+            if newest_control(store)?.map(|(g, _)| g).unwrap_or(0) != generation {
+                continue;
+            }
+            let continues = match wal.records.first() {
+                Some((lsn, _)) => *lsn == pos.applied_lsn + 1,
+                // nothing new: fine unless the checkpoint covers WAL we
+                // never saw (it has been deleted)
+                None => checkpoint.as_ref().is_none_or(|c| c.redo_lsn <= pos.applied_lsn),
+            };
+            if !continues {
+                return reload();
+            }
+            if wal.records.is_empty() && checkpoint.is_none() {
+                return Ok(ReplicaUpdate::None);
+            }
+            return Ok(ReplicaUpdate::Apply { records: wal.records, generation, checkpoint });
         }
-        let wal = read_wal(store, pos.applied_lsn, false)?;
-        // WAL written after a new checkpoint is only listed once its control
-        // record exists, so checking again tells us whether what we just
-        // read still belongs to our generation.
-        if current(store)? != pos.generation || wal.records.first().is_some_and(|(lsn, _)| *lsn != pos.applied_lsn + 1) {
-            return reload();
-        }
-        if wal.records.is_empty() {
-            return Ok(ReplicaUpdate::None);
-        }
-        Ok(ReplicaUpdate::Apply { records: wal.records, generation: pos.generation })
+        reload()
     }
 
-    /// Apply what `fetch_replica_update` found. Returns false (and changes
-    /// nothing) if the records do not continue where this replica is.
-    pub fn apply_replica_update(&mut self, records: &[(u64, Vec<WalOp>)], generation: u64) -> bool {
+    /// Apply what `fetch_replica_update` found. Returns false if the
+    /// records do not continue where this replica is (nothing is changed)
+    /// or if, on reaching the new checkpoint, this replica does not hold
+    /// what the checkpoint holds; the caller must then reload.
+    pub fn apply_replica_update(&mut self, records: &[(u64, Vec<WalOp>)], generation: u64, checkpoint: Option<&CheckpointInfo>) -> bool {
         if records.first().is_some_and(|(lsn, _)| *lsn != self.applied_lsn + 1) {
             return false;
         }
-        if self.apply_records(records).is_err() {
+        if let Some(c) = checkpoint {
+            let upto = records.partition_point(|(lsn, _)| *lsn <= c.redo_lsn);
+            if self.apply_records(&records[..upto]).is_err() {
+                return false;
+            }
+            if self.applied_lsn == c.redo_lsn && !self.matches_checkpoint(c) {
+                return false;
+            }
+            if self.apply_records(&records[upto..]).is_err() {
+                return false;
+            }
+        } else if self.apply_records(records).is_err() {
             return false;
         }
         self.checkpoint_gen = generation;
         true
+    }
+
+    /// Whether memory holds the tables (and row counts) of a checkpoint.
+    fn matches_checkpoint(&self, c: &CheckpointInfo) -> bool {
+        c.tables.len() == self.relations.len()
+            && c.tables.iter().all(|(def, _, _, live)| {
+                self.relations.get(&def.oid).is_some_and(|r| {
+                    r.def.name == def.name
+                        && r.def.columns.len() == def.columns.len()
+                        && r.def.indexes.len() == def.indexes.len()
+                        && live.is_none_or(|n| r.heap().tuples.len() as u64 == n)
+                })
+            })
     }
 
     /// LSN of the last WAL record this server has applied or written.
@@ -1497,14 +1636,22 @@ impl Storage {
             return Err(fenced_error());
         }
         self.vacuum();
-        // The image is written with tids renumbered 0..n (reclaiming the
-        // slots of removed versions); the in-memory heaps are renumbered the
-        // same way once the new control file is in place.
+        // Tuple ids normally stay as they are, so replicas can continue
+        // through this checkpoint with the WAL. Once removed versions leave
+        // many empty slots, the image is written with tids renumbered 0..n
+        // (the in-memory heaps are renumbered the same way once the new
+        // control record is in place) and the tid epoch changes, which makes
+        // replicas reload.
+        let renumber = self.relations.values().any(|r| {
+            let t = &r.heap().tuples;
+            t.holes() > t.len().max(SEGMENT_TUPLES)
+        });
+        let tid_epoch = if renumber { self.tid_epoch.wrapping_add(1) % UNKNOWN_EPOCH } else { self.tid_epoch };
         let generation = self.checkpoint_gen + 1;
         let base = format!("{BASE_PREFIX}{generation}-{:016x}", unique_id());
         let mut rels: Vec<&Relation> = self.relations.values().collect();
         rels.sort_by_key(|r| r.def.oid);
-        let segments = encode_heaps(&rels)?;
+        let segments = encode_heaps(&rels, renumber)?;
         let mut heaps: Vec<(String, &[u8])> = Vec::new();
         for (rel, segs) in rels.iter().zip(&segments) {
             for (n, data) in segs.iter().enumerate() {
@@ -1515,7 +1662,7 @@ impl Storage {
         let written: Vec<String> = heaps.into_iter().map(|(k, _)| k).collect();
         let redo_lsn = flusher.last_lsn();
         // control record: magic, version, generation, redo lsn, next oid,
-        // base location, catalog, sequences, crc
+        // base location, tid epoch, catalog, sequences, crc
         let mut e = Enc::new();
         e.buf.extend_from_slice(MAGIC);
         e.u32(FORMAT_VERSION);
@@ -1523,11 +1670,14 @@ impl Storage {
         e.u64(redo_lsn);
         e.u32(self.next_oid);
         e.str(&base);
+        e.u64(tid_epoch);
         e.u32(rels.len() as u32);
         for (r, segs) in rels.iter().zip(&segments) {
             r.def.encode(&mut e);
-            e.u64(r.heap().tuples.len() as u64);
+            let heap = r.heap();
+            e.u64(if renumber { heap.tuples.len() as u64 } else { heap.next_tid });
             e.u32(segs.len() as u32);
+            e.u64(heap.tuples.len() as u64);
         }
         drop(segments);
         e.u32(self.sequences.lock().unwrap().len() as u32);
@@ -1547,13 +1697,16 @@ impl Storage {
             return Err(fenced_error());
         }
         // WAL records from here on must use the tids of the new image.
-        // (Replicas therefore reload whenever a new checkpoint appears.)
-        for rel in self.relations.values_mut() {
-            let heap = rel.heap_mut();
-            if heap.tuples.holes() > 0 || heap.next_tid != heap.tuples.len() as Tid {
-                heap.compact();
+        // (Replicas therefore reload when the tid epoch changes.)
+        if renumber {
+            for rel in self.relations.values_mut() {
+                let heap = rel.heap_mut();
+                if heap.tuples.holes() > 0 || heap.next_tid != heap.tuples.len() as Tid {
+                    heap.compact();
+                }
             }
         }
+        self.tid_epoch = tid_epoch;
         self.checkpoint_gen = generation;
         self.applied_lsn = redo_lsn;
         // Everything up to redo_lsn is now in the checkpoint.
@@ -1578,35 +1731,23 @@ impl Storage {
     }
 
     fn load_checkpoint(&mut self, control: &Control) -> Result<()> {
-        let data = &control.data;
-        let (body, _) = data.split_at(data.len() - 4);
-        let mut d = Dec::new(&body[4..]);
-        let version = d.u32()?;
-        let _generation = d.u64()?;
-        let redo_lsn = d.u64()?;
-        self.next_oid = d.u32()?;
-        let base = if version >= 2 { d.str()? } else { format!("{BASE_PREFIX}{}", control.generation) };
-        let n = d.u32()?;
-        let mut defs = Vec::with_capacity(n as usize);
-        for _ in 0..n {
-            let def = TableDef::decode(&mut d)?;
-            let next_tid = d.u64()?;
-            let segments = if version >= 3 { d.u32()? as usize } else { 1 };
-            defs.push((def, next_tid, segments));
-        }
-        for (def, heap) in load_heaps(self.store.as_ref().unwrap().as_ref(), &base, defs)? {
+        let c = CheckpointInfo::parse(control)?;
+        self.next_oid = c.next_oid;
+        let defs = c.tables.into_iter().map(|(def, next_tid, segments, _)| (def, next_tid, segments)).collect();
+        for (def, heap) in load_heaps(self.store.as_ref().unwrap().as_ref(), &c.base, defs)? {
             self.names.insert(def.name.clone(), def.oid);
             self.relations.insert(def.oid, Relation::new(def, heap));
         }
-        let ns = d.u32()?;
-        for _ in 0..ns {
-            let name = d.str()?;
-            let last_value = d.i64()?;
-            let is_called = d.u8()? != 0;
-            self.sequences.lock().unwrap().insert(name, Sequence { last_value, is_called });
+        let mut seqs = self.sequences.lock().unwrap();
+        for (name, seq) in c.sequences {
+            seqs.insert(name, seq);
         }
-        self.checkpoint_gen = control.generation;
-        self.applied_lsn = redo_lsn;
+        drop(seqs);
+        // Images before format 4 were always renumbered: one loaded from
+        // such a checkpoint matches its tids, so epoch 0 is right for it.
+        self.tid_epoch = c.tid_epoch.unwrap_or(0);
+        self.checkpoint_gen = c.generation;
+        self.applied_lsn = c.redo_lsn;
         Ok(())
     }
 
@@ -1734,8 +1875,20 @@ fn apply_rewrite(heap: &mut Heap, rw: &Rewrite) {
 /// the segments of each relation, at least one even for an empty table.
 /// Pieces of `SEGMENT_TUPLES` tuples are encoded on all CPUs, which keeps
 /// the stop-the-world pause of a checkpoint short.
-fn encode_heaps(rels: &[&Relation]) -> Result<Vec<Vec<Vec<u8>>>> {
-    let rows: Vec<Vec<&[Value]>> = rels.iter().map(|r| r.heap().tuples.values().map(|t| t.values.as_slice()).collect()).collect();
+/// Encode every heap as segment images, with tids as in memory or, with
+/// `renumber`, renumbered 0..n in tid order (what `Heap::compact` does).
+fn encode_heaps(rels: &[&Relation], renumber: bool) -> Result<Vec<Vec<Vec<u8>>>> {
+    let rows: Vec<Vec<(Tid, &[Value])>> = rels
+        .iter()
+        .map(|r| {
+            let tuples = r.heap().tuples.iter();
+            if renumber {
+                tuples.enumerate().map(|(i, (_, t))| (i as Tid, t.values.as_slice())).collect()
+            } else {
+                tuples.map(|(tid, t)| (tid, t.values.as_slice())).collect()
+            }
+        })
+        .collect();
     let mut jobs = Vec::new();
     for (r, rows) in rows.iter().enumerate() {
         let pieces = rows.len().div_ceil(SEGMENT_TUPLES).max(1);
@@ -1745,7 +1898,7 @@ fn encode_heaps(rels: &[&Relation]) -> Result<Vec<Vec<Vec<u8>>>> {
         }
     }
     let encoded = par::map(jobs, |(r, lo, hi)| {
-        let data = Heap::encode_pages(rows[r][lo..hi].iter().enumerate().map(|(i, v)| ((lo + i) as Tid, *v)))?;
+        let data = Heap::encode_pages(rows[r][lo..hi].iter().copied())?;
         Ok::<_, PgError>((r, data))
     });
     let mut out: Vec<Vec<Vec<u8>>> = vec![Vec::new(); rels.len()];
@@ -1862,7 +2015,7 @@ fn find_control(store: &dyn BlobStore) -> Result<Option<Control>> {
 /// `repair`, a torn record at the end of the file (a crash mid-write; that
 /// transaction never committed) is cut off.
 fn read_wal(store: &dyn BlobStore, after_lsn: u64, repair: bool) -> Result<WalRead> {
-    let mut out = WalRead { records: Vec::new(), segments: Vec::new(), file_len: 0 };
+    let mut out = WalRead { records: Vec::new(), segments: Vec::new(), file_len: 0, redo_lsn: after_lsn };
     let push = |out: &mut WalRead, lsn: u64, payload: &[u8]| -> Result<()> {
         if lsn > after_lsn {
             out.records.push((lsn, decode_payload(payload)?));
@@ -2066,18 +2219,20 @@ mod tests {
         let mut d = Dec::new(body);
         let mut e = Enc::new();
         e.buf.extend_from_slice(MAGIC);
-        assert_eq!(d.u32().unwrap(), 3);
+        assert_eq!(d.u32().unwrap(), 4);
         e.u32(2);
         e.u64(d.u64().unwrap());
         e.u64(d.u64().unwrap());
         e.u32(d.u32().unwrap());
         e.str(&d.str().unwrap());
+        d.u64().unwrap(); // tid epoch (format 4)
         let n = d.u32().unwrap();
         e.u32(n);
         for _ in 0..n {
             TableDef::decode(&mut d).unwrap().encode(&mut e);
             e.u64(d.u64().unwrap());
             assert_eq!(d.u32().unwrap(), 1, "a table small enough for one object");
+            d.u64().unwrap(); // live tuples (format 4)
         }
         let rest = &body[body.len() - d.remaining()..];
         e.buf.extend_from_slice(rest);
