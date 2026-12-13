@@ -7,6 +7,7 @@ mod common;
 use common::*;
 use pgrs::engine::{Engine, Session};
 use pgrs::storage::blob::{BlobStore, FsStore, MemStore};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,8 +39,12 @@ fn object_store_survives_restart() {
     assert_eq!(flat(&mut s, "select id, v from t order by id"), vec!["1|a", "2|B"]);
     exec(&mut s, "insert into t (v) values ('d')");
     assert_eq!(err(&mut s, "insert into t values (1, 'dup')").code, "23505");
-    // checkpoint: WAL objects it covers and older generations are removed
+    // checkpoint: older generations are removed; the WAL objects it covers
+    // are kept for replicas until the next checkpoint
     drop(s);
+    engine.checkpoint().unwrap();
+    let covered = keys(&store, "wal/");
+    assert!(!covered.is_empty());
     engine.checkpoint().unwrap();
     assert_eq!(keys(&store, "wal/"), Vec::<String>::new());
     assert_eq!(keys(&store, "control/").len(), 1);
@@ -102,8 +107,9 @@ fn replica_catches_up_across_checkpoints() {
     let replica = Engine::open_replica(store.clone(), None).unwrap();
     let mut r = Session::new(replica.clone());
 
-    // the replica misses WAL that a checkpoint then deletes
+    // the replica misses WAL that checkpoints then delete
     exec(&mut p, "insert into t values (1), (2)");
+    primary.checkpoint().unwrap();
     primary.checkpoint().unwrap();
     assert!(keys(&store, "wal/").is_empty());
     assert!(replica.refresh().unwrap());
@@ -377,4 +383,127 @@ fn segmented_checkpoint_loads_the_same_data() {
     assert_eq!(err(&mut n, "insert into big values (5, 1, 'x', 1)").code, "23505");
     exec(&mut n, "insert into big values (3, 1, 'x', 1)"); // deleted before the checkpoint
     assert_eq!(val(&mut n, "select count(*) from big"), (rows - rows / 10 + 2).to_string());
+}
+
+/// Counts the GETs of heap images (what a full reload fetches).
+struct CountingStore {
+    inner: MemStore,
+    heap_gets: AtomicUsize,
+}
+
+impl BlobStore for CountingStore {
+    fn get(&self, key: &str) -> pgrs::error::Result<Option<Vec<u8>>> {
+        if key.starts_with("base/") {
+            self.heap_gets.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, data: &[u8]) -> pgrs::error::Result<()> {
+        self.inner.put(key, data)
+    }
+    fn put_new(&self, key: &str, data: &[u8]) -> pgrs::error::Result<bool> {
+        self.inner.put_new(key, data)
+    }
+    fn delete(&self, key: &str) -> pgrs::error::Result<()> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> pgrs::error::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+    fn describe(&self) -> String {
+        "counting://".into()
+    }
+}
+
+fn counting() -> (Arc<CountingStore>, Arc<dyn BlobStore>) {
+    let c = Arc::new(CountingStore { inner: MemStore::default(), heap_gets: AtomicUsize::new(0) });
+    (c.clone(), c)
+}
+
+/// Adding replicas must not multiply full reloads: a checkpoint that keeps
+/// tuple ids lets every replica continue with the WAL, even one that had
+/// not yet seen the last commits before it.
+#[test]
+fn replicas_follow_checkpoints_without_reloading() {
+    let (counter, store) = counting();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id int primary key, v int, s text)");
+    exec(&mut p, "create index t_v on t (v)");
+    let values: Vec<String> = (1..=2000).map(|i| format!("({i}, {}, 's{i}')", i % 17)).collect();
+    exec(&mut p, &format!("insert into t values {}", values.join(", ")));
+    primary.checkpoint().unwrap();
+    let replicas: Vec<Arc<Engine>> = (0..10).map(|_| Engine::open_replica(store.clone(), None).unwrap()).collect();
+    let loaded = counter.heap_gets.load(Ordering::SeqCst);
+    assert!(loaded >= 10);
+
+    let all = "select id, v, s from t order by id";
+    for round in 0..4 {
+        // holes from updates and deletes, a new table, a sequence
+        exec(&mut p, &format!("update t set v = v + 1 where id % 5 = {round}"));
+        exec(&mut p, &format!("delete from t where id % 97 = {round}"));
+        exec(&mut p, &format!("create table u{round} (x serial, y text); insert into u{round} (y) values ('a'), ('b')"));
+        // half of the replicas see these commits before the checkpoint
+        for r in replicas.iter().step_by(2) {
+            r.refresh().unwrap();
+        }
+        primary.checkpoint().unwrap();
+        exec(&mut p, &format!("insert into t values ({}, 1, 'new'); update t set s = 'x' where id = {}", 10_000 + round, 50 + round));
+        for r in &replicas {
+            assert!(r.refresh().unwrap());
+            let mut s = Session::new(r.clone());
+            assert_eq!(flat(&mut s, all), flat(&mut p, all), "round {round}");
+            assert_eq!(flat(&mut s, "select id from t where v = 3 order by id"), flat(&mut p, "select id from t where v = 3 order by id"));
+            assert_eq!(flat(&mut s, &format!("select x, y from u{round} order by x")), vec!["1|a", "2|b"]);
+        }
+    }
+    assert_eq!(counter.heap_gets.load(Ordering::SeqCst), loaded, "no replica reloaded the database");
+
+    // a replica that missed more than one checkpoint's WAL reloads, and is right
+    let late = &replicas[0];
+    exec(&mut p, "insert into t values (20000, 2, 'late')");
+    primary.checkpoint().unwrap();
+    exec(&mut p, "insert into t values (20001, 2, 'later')");
+    primary.checkpoint().unwrap();
+    late.refresh().unwrap();
+    assert!(counter.heap_gets.load(Ordering::SeqCst) > loaded);
+    let mut s = Session::new(late.clone());
+    assert_eq!(flat(&mut s, all), flat(&mut p, all));
+}
+
+/// Once removed versions leave many empty slots, a checkpoint renumbers
+/// tuple ids; replicas notice the new tid epoch and reload.
+#[test]
+fn renumbering_checkpoint_makes_replicas_reload() {
+    let (counter, store) = counting();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id int primary key, v int)");
+    for lo in (0..70_000).step_by(10_000) {
+        let vals: Vec<String> = (lo..lo + 10_000).map(|i| format!("({i}, 0)")).collect();
+        exec(&mut p, &format!("insert into t values {}", vals.join(",")));
+    }
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    let mut r = Session::new(replica.clone());
+    // two updates of every row: more empty slots than live rows
+    exec(&mut p, "update t set v = v + 1");
+    exec(&mut p, "update t set v = v + 1");
+    replica.refresh().unwrap();
+    let before = counter.heap_gets.load(Ordering::SeqCst);
+    primary.checkpoint().unwrap();
+    // WAL after the checkpoint names tuples by their new tids
+    exec(&mut p, "delete from t where id < 10; update t set v = -1 where id = 40000");
+    replica.refresh().unwrap();
+    assert!(counter.heap_gets.load(Ordering::SeqCst) > before, "the replica reloaded");
+    let q = "select count(*), sum(v), min(id) from t";
+    assert_eq!(flat(&mut r, q), flat(&mut p, q));
+    assert_eq!(val(&mut r, "select v from t where id = 40000"), "-1");
+    // ... and follows the next checkpoint (no renumbering) without reloading
+    let before = counter.heap_gets.load(Ordering::SeqCst);
+    exec(&mut p, "insert into t values (-5, 7)");
+    primary.checkpoint().unwrap();
+    exec(&mut p, "update t set v = 8 where id = -5");
+    replica.refresh().unwrap();
+    assert_eq!(counter.heap_gets.load(Ordering::SeqCst), before);
+    assert_eq!(flat(&mut r, q), flat(&mut p, q));
 }

@@ -180,7 +180,15 @@ impl Engine {
         // network I/O happens without the lock; only applying takes it
         match Storage::fetch_replica_update(&pos)? {
             ReplicaUpdate::None => Ok(false),
-            ReplicaUpdate::Apply { records, generation } => Ok(self.lock().apply_replica_update(&records, generation)),
+            ReplicaUpdate::Apply { records, generation, checkpoint } => {
+                if self.lock().apply_replica_update(&records, generation, checkpoint.as_deref()) {
+                    return Ok(true);
+                }
+                // not where the primary was: start over from the checkpoint
+                let fresh = Storage::open_replica(pos.store().clone())?;
+                *self.lock() = fresh;
+                Ok(true)
+            }
             ReplicaUpdate::Reload(fresh) => {
                 *self.lock() = *fresh;
                 Ok(true)

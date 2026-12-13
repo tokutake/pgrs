@@ -2,15 +2,22 @@
 //! usage: cargo run --release --example coldstart [ROWS] [TABLES] [s3]
 //! With `s3`, every request to the store takes 20 ms plus the transfer at
 //! 100 MB/s per stream, roughly what one S3 GET gets within a region.
+//! It then measures what an existing replica does when the primary writes
+//! a checkpoint: how long its refresh takes and how many bytes it fetches.
 use pgrs::engine::{Engine, Session};
 use pgrs::storage::blob::{BlobStore, MemStore};
 use std::sync::Arc;
 use std::time::Instant;
 
-struct SlowStore(MemStore);
+struct SlowStore(MemStore, bool);
+
+static FETCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl SlowStore {
-    fn wait(bytes: usize) {
+    fn wait(&self, bytes: usize) {
+        if !self.1 {
+            return;
+        }
         std::thread::sleep(std::time::Duration::from_micros(20_000 + bytes as u64 / 100));
     }
 }
@@ -18,22 +25,24 @@ impl SlowStore {
 impl BlobStore for SlowStore {
     fn get(&self, key: &str) -> pgrs::error::Result<Option<Vec<u8>>> {
         let r = self.0.get(key)?;
-        Self::wait(r.as_ref().map_or(0, |d| d.len()));
+        let n = r.as_ref().map_or(0, |d| d.len());
+        FETCHED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        self.wait(n);
         Ok(r)
     }
     fn put(&self, key: &str, data: &[u8]) -> pgrs::error::Result<()> {
-        Self::wait(data.len());
+        self.wait(data.len());
         self.0.put(key, data)
     }
     fn put_new(&self, key: &str, data: &[u8]) -> pgrs::error::Result<bool> {
-        Self::wait(data.len());
+        self.wait(data.len());
         self.0.put_new(key, data)
     }
     fn delete(&self, key: &str) -> pgrs::error::Result<()> {
         self.0.delete(key)
     }
     fn list(&self, prefix: &str) -> pgrs::error::Result<Vec<String>> {
-        Self::wait(0);
+        self.wait(0);
         self.0.list(prefix)
     }
     fn describe(&self) -> String {
@@ -44,11 +53,8 @@ impl BlobStore for SlowStore {
 fn main() {
     let rows: usize = std::env::args().nth(1).and_then(|v| v.parse().ok()).unwrap_or(1_000_000);
     let tables: usize = std::env::args().nth(2).and_then(|v| v.parse().ok()).unwrap_or(4);
-    let store: Arc<dyn BlobStore> = if std::env::args().nth(3).as_deref() == Some("s3") {
-        Arc::new(SlowStore(MemStore::default()))
-    } else {
-        Arc::new(MemStore::default())
-    };
+    let slow = std::env::args().nth(3).as_deref() == Some("s3");
+    let store: Arc<dyn BlobStore> = Arc::new(SlowStore(MemStore::default(), slow));
     let primary = Engine::open_store(store.clone()).unwrap();
     let mut s = Session::new(primary.clone());
     for t in 0..tables {
@@ -72,5 +78,22 @@ fn main() {
         let r = Engine::open_replica(store.clone(), None).unwrap();
         println!("replica ready in {:?}", t0.elapsed());
         drop(r);
+    }
+    // an existing replica follows the primary through a checkpoint
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    let mut s = Session::new(primary.clone());
+    for round in 0..3 {
+        for r in s.execute(&format!("update t0 set k = k + 1 where id % 1000 = {round}; insert into t0 values ({}, 1, 'new')", rows + round)) {
+            r.unwrap();
+        }
+        primary.checkpoint().unwrap();
+        FETCHED.store(0, std::sync::atomic::Ordering::Relaxed);
+        let t0 = Instant::now();
+        replica.refresh().unwrap();
+        println!(
+            "replica followed a checkpoint in {:?}, fetching {} KB",
+            t0.elapsed(),
+            FETCHED.load(std::sync::atomic::Ordering::Relaxed) / 1024
+        );
     }
 }
