@@ -233,11 +233,30 @@ impl BlobStore for S3Store {
     }
 
     fn list(&self, prefix: &str) -> Result<Vec<String>> {
+        self.list_from(prefix, None)
+    }
+
+    fn list_after(&self, prefix: &str, start_after: &str) -> Result<Vec<String>> {
+        self.list_from(prefix, Some(start_after))
+    }
+
+    fn describe(&self) -> String {
+        self.describe_key(None)
+    }
+}
+
+impl S3Store {
+    /// ListObjectsV2 of `prefix`, optionally only the keys after
+    /// `start_after` (one short page for a replica that is up to date).
+    fn list_from(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>> {
         let full = format!("{}{prefix}", self.cfg.prefix);
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
             let mut q = vec![("list-type", "2".to_string()), ("prefix", full.clone())];
+            if let Some(a) = start_after {
+                q.push(("start-after", format!("{}{a}", self.cfg.prefix)));
+            }
             if let Some(t) = &token {
                 q.push(("continuation-token", t.clone()));
             }
@@ -259,10 +278,6 @@ impl BlobStore for S3Store {
         }
         out.sort();
         Ok(out)
-    }
-
-    fn describe(&self) -> String {
-        self.describe_key(None)
     }
 }
 

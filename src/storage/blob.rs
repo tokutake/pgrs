@@ -32,6 +32,13 @@ pub trait BlobStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<()>;
     /// All keys starting with `prefix`, sorted.
     fn list(&self, prefix: &str) -> Result<Vec<String>>;
+    /// Keys starting with `prefix` that sort after `start_after`, sorted.
+    /// Object stores answer this without listing the earlier keys (S3's
+    /// `start-after`), so a replica asking for the newest WAL objects gets
+    /// a short answer however many older ones are kept.
+    fn list_after(&self, prefix: &str, start_after: &str) -> Result<Vec<String>> {
+        Ok(self.list(prefix)?.into_iter().filter(|k| k.as_str() > start_after).collect())
+    }
     /// For messages: where the data lives.
     fn describe(&self) -> String;
     /// A local directory, if this store is one. The WAL is then kept as a
@@ -320,6 +327,13 @@ impl BlobStore for MemStore {
         Ok(self.blobs.lock().unwrap().range(prefix.to_string()..).map(|(k, _)| k).take_while(|k| k.starts_with(prefix)).cloned().collect())
     }
 
+    fn list_after(&self, prefix: &str, start_after: &str) -> Result<Vec<String>> {
+        use std::ops::Bound;
+        let b = self.blobs.lock().unwrap();
+        let from = if start_after >= prefix { Bound::Excluded(start_after.to_string()) } else { Bound::Included(prefix.to_string()) };
+        Ok(b.range((from, Bound::Unbounded)).map(|(k, _)| k).take_while(|k| k.starts_with(prefix)).cloned().collect())
+    }
+
     fn describe(&self) -> String {
         "memory://".into()
     }
@@ -348,6 +362,9 @@ mod tests {
         store.put("walrus", b"").unwrap();
         assert_eq!(store.list("wal/").unwrap(), vec!["wal/001", "wal/002"]);
         assert_eq!(store.list("a/").unwrap(), vec!["a/b"]);
+        assert_eq!(store.list_after("wal/", "wal/001").unwrap(), vec!["wal/002"]);
+        assert_eq!(store.list_after("wal/", "wal/002").unwrap(), Vec::<String>::new());
+        assert_eq!(store.list_after("wal/", "a").unwrap(), vec!["wal/001", "wal/002"]);
         store.delete("wal/001").unwrap();
         store.delete("wal/001").unwrap();
         assert_eq!(store.list("wal/").unwrap(), vec!["wal/002"]);
