@@ -46,7 +46,8 @@ fn object_store_survives_restart() {
     let covered = keys(&store, "wal/");
     assert!(!covered.is_empty());
     engine.checkpoint().unwrap();
-    assert_eq!(keys(&store, "wal/"), Vec::<String>::new());
+    // only the marks written right after the last two checkpoints are left
+    assert_eq!(keys(&store, "wal/").len(), 2);
     assert_eq!(keys(&store, "control/").len(), 1);
     let bases: std::collections::BTreeSet<String> =
         keys(&store, "base/").iter().map(|k| k.split('/').nth(1).unwrap().to_string()).collect();
@@ -111,7 +112,7 @@ fn replica_catches_up_across_checkpoints() {
     exec(&mut p, "insert into t values (1), (2)");
     primary.checkpoint().unwrap();
     primary.checkpoint().unwrap();
-    assert!(keys(&store, "wal/").is_empty());
+    assert_eq!(keys(&store, "wal/").len(), 2, "only the marks of the two checkpoints");
     assert!(replica.refresh().unwrap());
     assert_eq!(val(&mut r, "select sum(x) from t"), "3");
 
@@ -385,10 +386,19 @@ fn segmented_checkpoint_loads_the_same_data() {
     assert_eq!(val(&mut n, "select count(*) from big"), (rows - rows / 10 + 2).to_string());
 }
 
-/// Counts the GETs of heap images (what a full reload fetches).
+/// Counts the GETs of heap images (what a full reload fetches), all GETs
+/// and all LISTs.
 struct CountingStore {
     inner: MemStore,
     heap_gets: AtomicUsize,
+    gets: AtomicUsize,
+    lists: AtomicUsize,
+}
+
+impl CountingStore {
+    fn requests(&self) -> (usize, usize) {
+        (self.gets.load(Ordering::SeqCst), self.lists.load(Ordering::SeqCst))
+    }
 }
 
 impl BlobStore for CountingStore {
@@ -396,6 +406,7 @@ impl BlobStore for CountingStore {
         if key.starts_with("base/") {
             self.heap_gets.fetch_add(1, Ordering::SeqCst);
         }
+        self.gets.fetch_add(1, Ordering::SeqCst);
         self.inner.get(key)
     }
     fn put(&self, key: &str, data: &[u8]) -> pgrs::error::Result<()> {
@@ -408,7 +419,12 @@ impl BlobStore for CountingStore {
         self.inner.delete(key)
     }
     fn list(&self, prefix: &str) -> pgrs::error::Result<Vec<String>> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         self.inner.list(prefix)
+    }
+    fn list_after(&self, prefix: &str, start_after: &str) -> pgrs::error::Result<Vec<String>> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        self.inner.list_after(prefix, start_after)
     }
     fn describe(&self) -> String {
         "counting://".into()
@@ -416,7 +432,12 @@ impl BlobStore for CountingStore {
 }
 
 fn counting() -> (Arc<CountingStore>, Arc<dyn BlobStore>) {
-    let c = Arc::new(CountingStore { inner: MemStore::default(), heap_gets: AtomicUsize::new(0) });
+    let c = Arc::new(CountingStore {
+        inner: MemStore::default(),
+        heap_gets: AtomicUsize::new(0),
+        gets: AtomicUsize::new(0),
+        lists: AtomicUsize::new(0),
+    });
     (c.clone(), c)
 }
 
@@ -506,4 +527,98 @@ fn renumbering_checkpoint_makes_replicas_reload() {
     replica.refresh().unwrap();
     assert_eq!(counter.heap_gets.load(Ordering::SeqCst), before);
     assert_eq!(flat(&mut r, q), flat(&mut p, q));
+}
+
+/// Polling must stay cheap as replicas are added: an idle replica asks the
+/// store with two GETs and no LIST (LISTs cost over ten times as much as
+/// GETs on S3 and grow with the number of WAL objects kept), and one that
+/// has something to read uses a single LIST of the newer keys.
+#[test]
+fn replica_polls_without_listing() {
+    let (counter, store) = counting();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id int primary key, v int)");
+    exec(&mut p, "insert into t values (1, 1), (2, 2)");
+    primary.checkpoint().unwrap();
+    // many WAL objects kept (one per commit)
+    for i in 3..300 {
+        exec(&mut p, &format!("insert into t values ({i}, {i})"));
+    }
+    let replicas: Vec<Arc<Engine>> = (0..10).map(|_| Engine::open_replica(store.clone(), None).unwrap()).collect();
+    let q = "select count(*), sum(v) from t";
+
+    // idle: no LIST, two GETs per replica
+    let before = counter.requests();
+    for r in &replicas {
+        assert!(!r.refresh().unwrap());
+    }
+    let after = counter.requests();
+    assert_eq!(after.1 - before.1, 0, "no LIST while idle");
+    assert_eq!(after.0 - before.0, 2 * replicas.len());
+
+    // new commits: one LIST per replica, of the newer keys only
+    for i in 300..305 {
+        exec(&mut p, &format!("insert into t values ({i}, {i})"));
+    }
+    let before = counter.requests();
+    for r in &replicas {
+        assert!(r.refresh().unwrap());
+        assert_eq!(flat(&mut Session::new(r.clone()), q), flat(&mut p, q));
+    }
+    let after = counter.requests();
+    assert_eq!(after.1 - before.1, replicas.len());
+    assert_eq!(after.0 - before.0, 5 * replicas.len(), "one GET per new WAL object");
+
+    // checkpoints (without renumbering) are followed through their marks
+    let heap_gets = counter.heap_gets.load(Ordering::SeqCst);
+    for round in 0..3 {
+        exec(&mut p, &format!("update t set v = v + 1 where id % 7 = {round}"));
+        primary.checkpoint().unwrap();
+        exec(&mut p, &format!("delete from t where id = {}", 10 + round));
+        let before = counter.requests();
+        for r in &replicas {
+            assert!(r.refresh().unwrap());
+            assert!(!r.refresh().unwrap());
+            assert_eq!(flat(&mut Session::new(r.clone()), q), flat(&mut p, q), "round {round}");
+        }
+        assert_eq!(counter.requests().1 - before.1, replicas.len(), "round {round}");
+    }
+    assert_eq!(counter.heap_gets.load(Ordering::SeqCst), heap_gets, "no replica reloaded");
+
+    // a replica whose WAL was deleted by later checkpoints notices and reloads
+    let late = &replicas[0];
+    exec(&mut p, "insert into t values (1000, 1)");
+    primary.checkpoint().unwrap();
+    exec(&mut p, "insert into t values (1001, 1)");
+    primary.checkpoint().unwrap();
+    exec(&mut p, "insert into t values (1002, 1)");
+    late.refresh().unwrap();
+    assert!(counter.heap_gets.load(Ordering::SeqCst) > heap_gets);
+    assert_eq!(flat(&mut Session::new(late.clone()), q), flat(&mut p, q));
+    // ... and polls cheaply again
+    let before = counter.requests();
+    assert!(!late.refresh().unwrap());
+    assert_eq!(counter.requests().1, before.1);
+}
+
+/// A new primary marks where it takes over; a replica that follows the
+/// WAL object by object passes the mark and keeps going.
+#[test]
+fn replica_follows_a_new_primary() {
+    let store = mem();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id int primary key, v int)");
+    exec(&mut p, "insert into t values (1, 1)");
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    exec(&mut p, "insert into t values (2, 2)");
+    std::mem::forget(p);
+    std::mem::forget(primary); // crash
+    let next = Engine::open_store(store.clone()).unwrap();
+    let mut n = Session::new(next);
+    exec(&mut n, "insert into t values (3, 3); update t set v = 10 where id = 1");
+    replica.refresh().unwrap();
+    let q = "select id, v from t order by id";
+    assert_eq!(flat(&mut Session::new(replica.clone()), q), vec!["1|10", "2|2", "3|3"]);
 }

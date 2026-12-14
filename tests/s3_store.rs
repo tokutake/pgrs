@@ -138,7 +138,8 @@ impl FakeS3 {
                 .collect();
             assert_eq!(q["list-type"], "2");
             let prefix = q.get("prefix").cloned().unwrap_or_default();
-            let after = q.get("continuation-token").cloned();
+            // continue after the token, or else after start-after
+            let after = q.get("continuation-token").or(q.get("start-after")).cloned();
             // two keys per page, to exercise continuation
             let page: Vec<&String> = objects
                 .keys()
@@ -210,6 +211,9 @@ fn blob_operations() {
     s.put("odd key & more", b"").unwrap();
     // pages of two
     assert_eq!(s.list("wal/").unwrap(), vec!["wal/001", "wal/002", "wal/003", "wal/004", "wal/005", "wal/006"]);
+    // start-after, across pages
+    assert_eq!(s.list_after("wal/", "wal/002").unwrap(), vec!["wal/003", "wal/004", "wal/005", "wal/006"]);
+    assert_eq!(s.list_after("wal/", "wal/006").unwrap(), Vec::<String>::new());
     assert_eq!(s.list("odd").unwrap(), vec!["odd key & more"]);
     assert_eq!(s.get("odd key & more").unwrap().as_deref(), Some(&b""[..]));
     s.delete("wal/001").unwrap();

@@ -37,7 +37,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use blob::{get_many, put_many, put_new_checked, BlobStore, FsStore};
-use wal::{fenced_error, parse_frames, wal_key_lsn, Segment, WalFlusher, WalSink, WAL_PREFIX};
+use wal::{fenced_error, parse_frames, wal_key, wal_key_lsn, Segment, WalFlusher, WalSink, WAL_PREFIX};
 
 use catalog::{Column, IndexDef, Oid, TableDef, FIRST_NORMAL_OID};
 use codec::{crc32, Dec, Enc};
@@ -59,7 +59,11 @@ const MAGIC: &[u8; 4] = b"PGRS";
 /// 4: images keep the tuple ids of memory (holes included) unless the
 ///    checkpoint renumbered them, which bumps the "tid epoch"; each table
 ///    also records its number of live tuples.
-const FORMAT_VERSION: u32 = 4;
+/// 5: (same layout) the WAL of an object store has a mark record right
+///    after each checkpoint and where a new primary takes over, so replicas
+///    can follow the WAL object by object without listing the store.
+///    Servers that do not write marks cannot open such data.
+const FORMAT_VERSION: u32 = 5;
 /// A checkpoint encodes each heap in pieces of this many tuples, in
 /// parallel, ...
 const SEGMENT_TUPLES: usize = 65_536;
@@ -127,11 +131,12 @@ struct WalRead {
 pub enum ReplicaUpdate {
     /// Nothing new.
     None,
-    /// Apply these WAL records; the newest checkpoint is `generation`.
+    /// Apply these WAL records; the newest checkpoint is `generation` (None:
+    /// whatever the marks among the records say).
     /// When they cross into a newer checkpoint (one that kept the tuple
     /// ids), `checkpoint` describes it so the replica can verify that it
     /// reached the same state.
-    Apply { records: Vec<(u64, Vec<WalOp>)>, generation: u64, checkpoint: Option<Box<CheckpointInfo>> },
+    Apply { records: Vec<(u64, Vec<WalOp>)>, generation: Option<u64>, checkpoint: Option<Box<CheckpointInfo>> },
     /// The replica fell behind a checkpoint: replace it with a fresh copy.
     Reload(Box<Storage>),
 }
@@ -142,6 +147,8 @@ pub struct ReplicaPosition {
     generation: u64,
     tid_epoch: u64,
     applied_lsn: u64,
+    /// The primary writes mark records (format 5).
+    marks: bool,
 }
 
 impl ReplicaPosition {
@@ -158,6 +165,8 @@ pub struct CheckpointInfo {
     base: String,
     /// Changes whenever a checkpoint renumbers tuple ids (format 4).
     tid_epoch: Option<u64>,
+    /// The primary writes mark records to the WAL (format 5).
+    marks: bool,
     /// Per table: definition, next tid, segment objects, live tuples
     /// (format 4).
     tables: Vec<(TableDef, u64, usize, Option<u64>)>,
@@ -201,7 +210,7 @@ impl CheckpointInfo {
             let is_called = d.u8()? != 0;
             sequences.push((name, Sequence { last_value, is_called }));
         }
-        Ok(CheckpointInfo { generation: control.generation, redo_lsn, next_oid, base, tid_epoch, tables, sequences })
+        Ok(CheckpointInfo { generation: control.generation, redo_lsn, next_oid, base, tid_epoch, marks: version >= 5, tables, sequences })
     }
 }
 
@@ -227,6 +236,13 @@ pub enum WalOp {
     Truncate(Oid),
     SetSequence { name: String, last_value: i64, is_called: bool },
     DropSequence(String),
+    /// Changes nothing. Written (object stores) right after each checkpoint
+    /// and when a new primary takes over: the checkpoint generation, the
+    /// tid epoch, and per table (by OID) its number of columns, indexes and
+    /// tuples at this point. A replica that reads the WAL in order meets it
+    /// before any record that uses renumbered tuple ids, checks that it
+    /// holds the same, and otherwise reloads.
+    Mark { generation: u64, tid_epoch: u64, tables: Vec<(Oid, u32, u32, u64)> },
 }
 
 #[derive(Debug, Clone)]
@@ -407,6 +423,8 @@ pub struct Storage {
     checkpoint_gen: u64,
     /// Bumped by a checkpoint that renumbers tuple ids.
     tid_epoch: u64,
+    /// The WAL followed has mark records (see `WalOp::Mark`).
+    wal_marks: bool,
     dead_tuples: AtomicUsize,
     /// A replica (or a primary that was superseded): no writes.
     read_only: bool,
@@ -427,6 +445,7 @@ impl Storage {
             applied_lsn: 0,
             checkpoint_gen: 0,
             tid_epoch: 0,
+            wal_marks: false,
             dead_tuples: AtomicUsize::new(0),
             read_only: false,
         }
@@ -454,7 +473,7 @@ impl Storage {
                 // Claim the next LSN with an empty record. A previous primary
                 // that is still running now fails its next write instead of
                 // ours. If someone wrote there first, recover again.
-                let seq = flusher.append(encode_payload(&[]));
+                let seq = flusher.append(encode_payload(&[s.wal_mark()]));
                 if let Err(e) = flusher.flush_upto(seq) {
                     if flusher.is_fenced() && attempt < 5 {
                         continue;
@@ -515,6 +534,17 @@ impl Storage {
                 ));
             }
             for op in ops {
+                if let WalOp::Mark { generation, tid_epoch, tables } = op {
+                    // a primary replaying its own WAL has nothing to check
+                    if self.read_only {
+                        if *tid_epoch != self.tid_epoch || !self.matches_mark(tables) {
+                            return Err(PgError::new("XX001", format!("replica does not match the primary at WAL record {lsn}")));
+                        }
+                        self.checkpoint_gen = *generation;
+                        self.wal_marks = true;
+                    }
+                    continue;
+                }
                 self.redo(op.clone());
             }
             self.applied_lsn = *lsn;
@@ -558,7 +588,31 @@ impl Storage {
             generation: self.checkpoint_gen,
             tid_epoch: self.tid_epoch,
             applied_lsn: self.applied_lsn,
+            marks: self.wal_marks,
         })
+    }
+
+    /// The mark record for this point of the WAL (see `WalOp::Mark`).
+    fn wal_mark(&self) -> WalOp {
+        let mut tables: Vec<(Oid, u32, u32, u64)> = self
+            .relations
+            .values()
+            .map(|r| (r.def.oid, r.def.columns.len() as u32, r.def.indexes.len() as u32, r.heap().tuples.len() as u64))
+            .collect();
+        tables.sort_unstable();
+        WalOp::Mark { generation: self.checkpoint_gen, tid_epoch: self.tid_epoch, tables }
+    }
+
+    /// Whether memory holds what a mark record says the primary held.
+    fn matches_mark(&self, tables: &[(Oid, u32, u32, u64)]) -> bool {
+        tables.len() == self.relations.len()
+            && tables.iter().all(|&(oid, columns, indexes, tuples)| {
+                self.relations.get(&oid).is_some_and(|r| {
+                    r.def.columns.len() as u32 == columns
+                        && r.def.indexes.len() as u32 == indexes
+                        && r.heap().tuples.len() as u64 == tuples
+                })
+            })
     }
 
     /// Find out (without holding the storage lock) what a replica at `pos`
@@ -572,6 +626,9 @@ impl Storage {
     /// checkpoint covers is kept until the next one for replicas that were
     /// a little behind.
     pub fn fetch_replica_update(pos: &ReplicaPosition) -> Result<ReplicaUpdate> {
+        if let Some(update) = Storage::follow_wal(pos)? {
+            return Ok(update);
+        }
         let store = pos.store.as_ref();
         let reload = || -> Result<ReplicaUpdate> { Ok(ReplicaUpdate::Reload(Box::new(Storage::open_replica(pos.store.clone())?))) };
         for _ in 0..3 {
@@ -611,16 +668,65 @@ impl Storage {
             if wal.records.is_empty() && checkpoint.is_none() {
                 return Ok(ReplicaUpdate::None);
             }
-            return Ok(ReplicaUpdate::Apply { records: wal.records, generation, checkpoint });
+            return Ok(ReplicaUpdate::Apply { records: wal.records, generation: Some(generation), checkpoint });
         }
         reload()
+    }
+
+    /// The cheap way to poll (object stores whose primary writes marks):
+    /// the next WAL object has a known name, so one GET answers "anything
+    /// new?" — no LIST, whose price and size grow with the number of WAL
+    /// objects kept. If it exists, one LIST of the keys after it finds the
+    /// rest, fetched in parallel. Tuple ids need no separate check: a
+    /// checkpoint that renumbers them writes a mark first, which makes the
+    /// replica reload when it gets there. When nothing is new, a GET of the
+    /// replica's control record tells whether the WAL it needs is still
+    /// there (that record is removed when a later checkpoint is done, at
+    /// the same time as the WAL the replica is waiting for). None: use
+    /// the listing path.
+    fn follow_wal(pos: &ReplicaPosition) -> Result<Option<ReplicaUpdate>> {
+        let store = pos.store.as_ref();
+        if !pos.marks || pos.tid_epoch == UNKNOWN_EPOCH || pos.generation == 0 || store.local_dir().is_some() {
+            return Ok(None);
+        }
+        let first = wal_key(pos.applied_lsn + 1);
+        let Some(data) = store.get(&first)? else {
+            return Ok(match store.get(&control_key(pos.generation))? {
+                Some(_) => Some(ReplicaUpdate::None),
+                None => None,
+            });
+        };
+        let mut objects = vec![(first.clone(), Some(data))];
+        let later: Vec<String> = store.list_after(WAL_PREFIX, &first)?.into_iter().filter(|k| wal_key_lsn(k).is_some()).collect();
+        objects.extend(later.iter().cloned().zip(get_many(store, &later)?));
+        let mut records = Vec::new();
+        let mut next = pos.applied_lsn + 1;
+        for (key, data) in objects {
+            // stop at a gap: whatever follows is read on the next poll
+            let Some(data) = data else { break };
+            if wal_key_lsn(&key) != Some(next) {
+                break;
+            }
+            let (frames, valid_end) = parse_frames(&data);
+            if valid_end != data.len() || frames.first().is_none_or(|f| f.0 != next) {
+                return Err(PgError::new("XX001", format!("invalid WAL object \"{key}\"")));
+            }
+            for (lsn, payload) in frames {
+                if lsn != next {
+                    return Err(PgError::new("XX001", format!("invalid WAL object \"{key}\"")));
+                }
+                records.push((lsn, decode_payload(payload)?));
+                next += 1;
+            }
+        }
+        Ok(Some(ReplicaUpdate::Apply { records, generation: None, checkpoint: None }))
     }
 
     /// Apply what `fetch_replica_update` found. Returns false if the
     /// records do not continue where this replica is (nothing is changed)
     /// or if, on reaching the new checkpoint, this replica does not hold
     /// what the checkpoint holds; the caller must then reload.
-    pub fn apply_replica_update(&mut self, records: &[(u64, Vec<WalOp>)], generation: u64, checkpoint: Option<&CheckpointInfo>) -> bool {
+    pub fn apply_replica_update(&mut self, records: &[(u64, Vec<WalOp>)], generation: Option<u64>, checkpoint: Option<&CheckpointInfo>) -> bool {
         if records.first().is_some_and(|(lsn, _)| *lsn != self.applied_lsn + 1) {
             return false;
         }
@@ -638,7 +744,12 @@ impl Storage {
         } else if self.apply_records(records).is_err() {
             return false;
         }
-        self.checkpoint_gen = generation;
+        if let Some(g) = generation {
+            self.checkpoint_gen = g;
+        }
+        if checkpoint.is_some_and(|c| c.marks) {
+            self.wal_marks = true;
+        }
         true
     }
 
@@ -1712,6 +1823,14 @@ impl Storage {
         // Everything up to redo_lsn is now in the checkpoint.
         flusher.truncate(redo_lsn)?;
         *self.wal_size.get_mut() = 0;
+        if store.local_dir().is_none() {
+            // Mark the checkpoint in the WAL before anything else is
+            // written (we hold the storage exclusively), so replicas that
+            // follow the WAL object by object see a new tid epoch in time.
+            let seq = flusher.append(encode_payload(&[self.wal_mark()]));
+            flusher.flush_upto(seq)?;
+            self.wal_marks = true;
+        }
         // Older generations are no longer needed. (A replica still loading
         // one notices the missing objects and starts over.)
         for key in store.list(CONTROL_PREFIX)? {
@@ -1746,6 +1865,7 @@ impl Storage {
         // Images before format 4 were always renumbered: one loaded from
         // such a checkpoint matches its tids, so epoch 0 is right for it.
         self.tid_epoch = c.tid_epoch.unwrap_or(0);
+        self.wal_marks = c.marks;
         self.checkpoint_gen = c.generation;
         self.applied_lsn = c.redo_lsn;
         Ok(())
@@ -1825,6 +1945,7 @@ impl Storage {
             WalOp::DropSequence(name) => {
                 self.sequences.lock().unwrap().remove(&name);
             }
+            WalOp::Mark { .. } => {}
         }
     }
 
@@ -2139,6 +2260,18 @@ fn encode_op(e: &mut Enc, op: &WalOp) {
             e.u8(8);
             e.str(name);
         }
+        WalOp::Mark { generation, tid_epoch, tables } => {
+            e.u8(9);
+            e.u64(*generation);
+            e.u64(*tid_epoch);
+            e.u32(tables.len() as u32);
+            for &(oid, columns, indexes, tuples) in tables {
+                e.u32(oid);
+                e.u32(columns);
+                e.u32(indexes);
+                e.u64(tuples);
+            }
+        }
     }
 }
 
@@ -2161,6 +2294,16 @@ fn decode_op(d: &mut Dec) -> Result<WalOp> {
         6 => WalOp::Truncate(d.u32()?),
         7 => WalOp::SetSequence { name: d.str()?, last_value: d.i64()?, is_called: d.u8()? != 0 },
         8 => WalOp::DropSequence(d.str()?),
+        9 => {
+            let generation = d.u64()?;
+            let tid_epoch = d.u64()?;
+            let n = d.u32()?;
+            let mut tables = Vec::with_capacity(n.min(1 << 16) as usize);
+            for _ in 0..n {
+                tables.push((d.u32()?, d.u32()?, d.u32()?, d.u64()?));
+            }
+            WalOp::Mark { generation, tid_epoch, tables }
+        }
         _ => return Err(PgError::new("XX001", "invalid WAL record")),
     })
 }
@@ -2219,7 +2362,7 @@ mod tests {
         let mut d = Dec::new(body);
         let mut e = Enc::new();
         e.buf.extend_from_slice(MAGIC);
-        assert_eq!(d.u32().unwrap(), 4);
+        assert_eq!(d.u32().unwrap(), FORMAT_VERSION);
         e.u32(2);
         e.u64(d.u64().unwrap());
         e.u64(d.u64().unwrap());
