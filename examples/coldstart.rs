@@ -96,4 +96,23 @@ fn main() {
             FETCHED.load(std::sync::atomic::Ordering::Relaxed) / 1024
         );
     }
+    // a new replica that starts while the primary has written WAL since its
+    // last checkpoint (on average half of the 500 objects that trigger one)
+    let wal_objects: usize = std::env::var("WAL_OBJECTS").ok().and_then(|v| v.parse().ok()).unwrap_or(250);
+    primary.checkpoint().unwrap();
+    for i in 0..wal_objects {
+        for r in s.execute(&format!("update t{} set k = k + 1 where id % 2000 = {}", i % tables, i % 2000)) {
+            r.unwrap();
+        }
+    }
+    println!("wrote {} WAL objects ({} KB) after the checkpoint", store.list("wal/").unwrap().len(), {
+        let keys = store.list("wal/").unwrap();
+        keys.iter().map(|k| store.get(k).unwrap().map_or(0, |d| d.len())).sum::<usize>() / 1024
+    });
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let r = Engine::open_replica(store.clone(), None).unwrap();
+        println!("replica with a WAL tail ready in {:?}", t0.elapsed());
+        drop(r);
+    }
 }

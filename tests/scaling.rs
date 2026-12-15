@@ -622,3 +622,75 @@ fn replica_follows_a_new_primary() {
     let q = "select id, v from t order by id";
     assert_eq!(flat(&mut Session::new(replica.clone()), q), vec!["1|10", "2|2", "3|3"]);
 }
+
+/// Heap GETs that wait until the WAL has been listed: a server that only
+/// fetches the WAL after its heaps are in would never see the LIST.
+struct WalFirstStore {
+    inner: MemStore,
+    gate: std::sync::Mutex<bool>,
+    listed: std::sync::Condvar,
+    armed: std::sync::atomic::AtomicBool,
+    overlapped: std::sync::atomic::AtomicBool,
+}
+
+impl BlobStore for WalFirstStore {
+    fn get(&self, key: &str) -> pgrs::error::Result<Option<Vec<u8>>> {
+        if key.starts_with("base/") && self.armed.load(Ordering::SeqCst) {
+            let g = self.gate.lock().unwrap();
+            let (g, _) = self.listed.wait_timeout_while(g, Duration::from_secs(5), |listed| !*listed).unwrap();
+            if *g {
+                self.overlapped.store(true, Ordering::SeqCst);
+            }
+        }
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, data: &[u8]) -> pgrs::error::Result<()> {
+        self.inner.put(key, data)
+    }
+    fn put_new(&self, key: &str, data: &[u8]) -> pgrs::error::Result<bool> {
+        self.inner.put_new(key, data)
+    }
+    fn delete(&self, key: &str) -> pgrs::error::Result<()> {
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> pgrs::error::Result<Vec<String>> {
+        if prefix == "wal/" {
+            *self.gate.lock().unwrap() = true;
+            self.listed.notify_all();
+        }
+        self.inner.list(prefix)
+    }
+    fn describe(&self) -> String {
+        "walfirst://".into()
+    }
+}
+
+/// A new replica fetches the WAL after the checkpoint while it loads the
+/// heap images, not after: with hundreds of WAL objects that is most of
+/// the extra cold-start time. The result is the same as the primary's.
+#[test]
+fn replica_fetches_wal_while_loading_heaps() {
+    let w = Arc::new(WalFirstStore {
+        inner: MemStore::default(),
+        gate: std::sync::Mutex::new(false),
+        listed: std::sync::Condvar::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        overlapped: std::sync::atomic::AtomicBool::new(false),
+    });
+    let store: Arc<dyn BlobStore> = w.clone();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id int primary key, v int)");
+    exec(&mut p, "insert into t select g, g from generate_series(1, 1000) g");
+    primary.checkpoint().unwrap();
+    for i in 0..20 {
+        exec(&mut p, &format!("update t set v = v + 1 where id % 20 = {i}"));
+    }
+    exec(&mut p, "insert into t values (1001, 0)");
+    *w.gate.lock().unwrap() = false; // the primary has listed the WAL before
+    w.armed.store(true, Ordering::SeqCst);
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    assert!(w.overlapped.load(Ordering::SeqCst), "the WAL was listed before the heaps finished loading");
+    let q = "select count(*), sum(v) from t";
+    assert_eq!(flat(&mut Session::new(replica), q), flat(&mut p, q));
+}

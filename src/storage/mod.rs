@@ -515,10 +515,24 @@ impl Storage {
         s.read_only = replica;
         let control = find_control(store.as_ref())?;
         let had_control = control.is_some();
-        if let Some(c) = &control {
-            s.load_checkpoint(c)?;
-        }
-        let wal = read_wal(store.as_ref(), s.applied_lsn, !replica)?;
+        let info = control.as_ref().map(CheckpointInfo::parse).transpose()?;
+        // The control record names where the WAL to replay starts, so fetch
+        // the WAL while the heap images load instead of after them: on an
+        // object store a new replica otherwise waits for the LIST and the
+        // GETs of up to hundreds of WAL objects once the heaps are in.
+        // Objects after the newest checkpoint's redo LSN are kept until the
+        // checkpoint after next, so they cannot vanish while we read.
+        let after_lsn = info.as_ref().map_or(s.applied_lsn, |c| c.redo_lsn);
+        let (loaded, wal) = std::thread::scope(|scope| {
+            let wal = scope.spawn(|| read_wal(store.as_ref(), after_lsn, !replica));
+            let loaded = match info {
+                Some(c) => s.load_checkpoint(c),
+                None => Ok(()),
+            };
+            (loaded, wal.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+        });
+        loaded?;
+        let wal = wal?;
         let replayed = wal.records.len();
         s.apply_records(&wal.records)?;
         Ok((s, WalRead { records: Vec::new(), ..wal }, replayed, had_control))
@@ -1849,8 +1863,7 @@ impl Storage {
         Ok(())
     }
 
-    fn load_checkpoint(&mut self, control: &Control) -> Result<()> {
-        let c = CheckpointInfo::parse(control)?;
+    fn load_checkpoint(&mut self, c: CheckpointInfo) -> Result<()> {
         self.next_oid = c.next_oid;
         let defs = c.tables.into_iter().map(|(def, next_tid, segments, _)| (def, next_tid, segments)).collect();
         for (def, heap) in load_heaps(self.store.as_ref().unwrap().as_ref(), &c.base, defs)? {
