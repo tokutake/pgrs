@@ -117,6 +117,36 @@ pub struct BTreeIndex {
     map: BTreeMap<Key, TidList>,
 }
 
+/// The (key, tid) pairs of an index over some tuples, sorted by key and
+/// then tid: the expensive half of a bulk build, done per heap segment.
+#[derive(Debug, Default)]
+pub struct IndexPart {
+    ints: Vec<(i64, Tid)>,
+    others: Vec<(Key, Tid)>,
+}
+
+impl IndexPart {
+    /// `tuples` must be in increasing tid order.
+    pub fn sorted<'a>(columns: &[usize], tuples: impl Iterator<Item = (Tid, &'a [Value])>) -> IndexPart {
+        let mut ints: Vec<(i64, Tid)> = Vec::new();
+        let mut others: Vec<(Key, Tid)> = Vec::new();
+        for (tid, values) in tuples {
+            match columns {
+                [c] if matches!(values[*c], Value::Int(_)) => {
+                    let Value::Int(k) = values[*c] else { unreachable!() };
+                    ints.push((k, tid));
+                }
+                _ => others.push((Key(columns.iter().map(|&c| values[c].clone()).collect()), tid)),
+            }
+        }
+        // (key, tid) order: equal keys keep their tids ascending, as
+        // inserting in tid order would
+        ints.sort_unstable();
+        others.sort_by(|a, b| a.0.cmp(&b.0)); // stable: tids stay in order
+        IndexPart { ints, others }
+    }
+}
+
 impl BTreeIndex {
     pub fn new(columns: Vec<usize>) -> Self {
         BTreeIndex { columns, ints: BTreeMap::new(), map: BTreeMap::new() }
@@ -125,21 +155,30 @@ impl BTreeIndex {
     /// once: the keys are sorted and the trees bulk-built, which is several
     /// times faster than inserting them one by one (startup, CREATE INDEX).
     pub fn build<'a>(columns: Vec<usize>, tuples: impl Iterator<Item = (Tid, &'a [Value])>) -> Self {
+        let part = IndexPart::sorted(&columns, tuples);
+        BTreeIndex::from_parts(columns, vec![part])
+    }
+    /// Build an index from the sorted keys of consecutive tid ranges (given
+    /// in tid order), each sorted on its own thread while the heap loads.
+    pub fn from_parts(columns: Vec<usize>, parts: Vec<IndexPart>) -> Self {
         let mut idx = BTreeIndex::new(columns);
-        let mut ints: Vec<(i64, Tid)> = Vec::new();
-        let mut others: Vec<(Key, Tid)> = Vec::new();
-        for (tid, values) in tuples {
-            match idx.int_key_of(values) {
-                Some(k) => ints.push((k, tid)),
-                None => others.push((idx.key_of(values), tid)),
+        let (mut ints, mut others) = if parts.len() == 1 {
+            let p = parts.into_iter().next().unwrap();
+            (p.ints, p.others)
+        } else {
+            let mut ints = Vec::with_capacity(parts.iter().map(|p| p.ints.len()).sum());
+            let mut others = Vec::with_capacity(parts.iter().map(|p| p.others.len()).sum());
+            for mut p in parts {
+                ints.append(&mut p.ints);
+                others.append(&mut p.others);
             }
-        }
-        // (key, tid) order: equal keys keep their tids ascending, as
-        // inserting in tid order would
-        ints.sort_unstable();
-        others.sort_by(|a, b| a.0.cmp(&b.0)); // stable: tids stay in order
-        idx.ints = group_sorted(ints);
-        idx.map = group_sorted(others);
+            // the stable sort finds the sorted runs and only merges them
+            ints.sort();
+            others.sort_by(|a, b| a.0.cmp(&b.0)); // ranges are in tid order
+            (ints, others)
+        };
+        idx.ints = group_sorted(std::mem::take(&mut ints));
+        idx.map = group_sorted(std::mem::take(&mut others));
         idx
     }
     pub fn key_of(&self, values: &[Value]) -> Key {
@@ -370,6 +409,30 @@ impl TupleMap {
         let start = slots.iter().position(|t| t.is_some()).unwrap_or(0);
         TupleMap { slots, len, start }
     }
+    /// A map assembled from runs of consecutive slots, each starting at its
+    /// tid (`(first tid, slots, live tuples)`); runs must not overlap once
+    /// sorted by their first tid. Returns `None` if they do. Moving whole
+    /// runs avoids touching each tuple again after the parallel decode.
+    pub fn from_runs(mut runs: Vec<(Tid, Vec<Option<Tuple>>, usize)>) -> Option<TupleMap> {
+        runs.sort_by_key(|r| r.0);
+        let total = runs.last().map_or(0, |r| r.0 as usize + r.1.len());
+        let mut slots: Vec<Option<Tuple>> = Vec::with_capacity(total);
+        let mut len = 0;
+        for (first, mut run, live) in runs {
+            if (first as usize) < slots.len() {
+                return None;
+            }
+            slots.resize_with(first as usize, || None);
+            slots.append(&mut run);
+            len += live;
+        }
+        let start = slots.iter().position(|t| t.is_some()).unwrap_or(0);
+        Some(TupleMap { slots, len, start })
+    }
+    /// All tuples with their tids, in tid order.
+    pub fn into_entries(self) -> impl Iterator<Item = (Tid, Tuple)> {
+        self.slots.into_iter().enumerate().filter_map(|(i, t)| t.map(|t| (i as Tid, t)))
+    }
     /// Slots left empty by removed versions.
     pub fn holes(&self) -> usize {
         self.slots.len() - self.len
@@ -506,8 +569,7 @@ impl Heap {
         }
         let mut out = Vec::new();
         for chunk in data.chunks(BLCKSZ) {
-            let page = Page { data: chunk.to_vec() };
-            for item in page.items()? {
+            for item in page_items(chunk)? {
                 let mut d = Dec::new(item);
                 let tid = d.u64()?;
                 out.push((tid, d.values()?));
@@ -562,24 +624,26 @@ impl Page {
         self.data[14..16].copy_from_slice(&nu.to_le_bytes());
         true
     }
-    fn items(&self) -> Result<Vec<&[u8]>> {
-        let lower = self.lower();
-        if !(PAGE_HEADER..=BLCKSZ).contains(&lower) {
-            return Err(PgError::new("XX001", "invalid page header"));
-        }
-        let mut out = Vec::new();
-        let mut p = PAGE_HEADER;
-        while p < lower {
-            let off = u16::from_le_bytes([self.data[p], self.data[p + 1]]) as usize;
-            let len = u16::from_le_bytes([self.data[p + 2], self.data[p + 3]]) as usize;
-            if off + len > BLCKSZ {
-                return Err(PgError::new("XX001", "invalid line pointer"));
-            }
-            out.push(&self.data[off..off + len]);
-            p += ITEM_ID;
-        }
-        Ok(out)
+}
+
+/// The tuples of one page image (read in place, without copying the page).
+fn page_items(data: &[u8]) -> Result<Vec<&[u8]>> {
+    let lower = u16::from_le_bytes([data[12], data[13]]) as usize;
+    if !(PAGE_HEADER..=BLCKSZ).contains(&lower) {
+        return Err(PgError::new("XX001", "invalid page header"));
     }
+    let mut out = Vec::with_capacity((lower - PAGE_HEADER) / ITEM_ID);
+    let mut p = PAGE_HEADER;
+    while p < lower {
+        let off = u16::from_le_bytes([data[p], data[p + 1]]) as usize;
+        let len = u16::from_le_bytes([data[p + 2], data[p + 3]]) as usize;
+        if off + len > BLCKSZ {
+            return Err(PgError::new("XX001", "invalid line pointer"));
+        }
+        out.push(&data[off..off + len]);
+        p += ITEM_ID;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

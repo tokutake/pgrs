@@ -185,7 +185,7 @@ impl Engine {
                     return Ok(true);
                 }
                 // not where the primary was: start over from the checkpoint
-                let fresh = Storage::open_replica(pos.store().clone())?;
+                let fresh = Storage::reload_replica(pos.store().clone())?;
                 *self.lock() = fresh;
                 Ok(true)
             }

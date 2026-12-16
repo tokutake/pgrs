@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::{PgError, Result};
@@ -61,26 +61,36 @@ pub fn put_new_checked(store: &dyn BlobStore, key: &str, data: &[u8]) -> Result<
 /// Fetch many blobs concurrently (cold starts read every heap and WAL
 /// object; over a network that is latency-bound, not bandwidth-bound).
 pub fn get_many(store: &dyn BlobStore, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
+    let out: Vec<Mutex<Option<Result<Option<Vec<u8>>>>>> = (0..keys.len()).map(|_| Mutex::new(None)).collect();
+    get_each(store, keys, &AtomicBool::new(false), |i, r| *out[i].lock().unwrap() = Some(r));
+    out.into_iter().map(|r| r.into_inner().unwrap().expect("every key fetched")).collect()
+}
+
+/// Fetch many blobs concurrently and hand each one to `f` (with its index
+/// in `keys`) as soon as it arrives, so the caller can start working on the
+/// first objects while the rest are still in flight. `f` runs on the
+/// fetching threads and should only queue the work. Setting `stop` makes
+/// the fetchers give up on the keys not yet requested.
+pub fn get_each(store: &dyn BlobStore, keys: &[String], stop: &AtomicBool, f: impl Fn(usize, Result<Option<Vec<u8>>>) + Sync) {
     const PARALLEL: usize = 32;
     if keys.len() <= 1 {
-        return keys.iter().map(|k| store.get(k)).collect();
+        for (i, k) in keys.iter().enumerate() {
+            f(i, store.get(k));
+        }
+        return;
     }
-    let mut out: Vec<Option<Result<Option<Vec<u8>>>>> = (0..keys.len()).map(|_| None).collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let results = Mutex::new(&mut out);
     std::thread::scope(|s| {
         for _ in 0..PARALLEL.min(keys.len()) {
             s.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= keys.len() {
+                if i >= keys.len() || stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let r = store.get(&keys[i]);
-                results.lock().unwrap()[i] = Some(r);
+                f(i, store.get(&keys[i]));
             });
         }
     });
-    out.into_iter().map(|r| r.expect("every key fetched")).collect()
 }
 
 /// Write many blobs concurrently (checkpoints write each heap as one or

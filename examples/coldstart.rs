@@ -83,7 +83,7 @@ fn main() {
     let replica = Engine::open_replica(store.clone(), None).unwrap();
     let mut s = Session::new(primary.clone());
     for round in 0..3 {
-        for r in s.execute(&format!("update t0 set k = k + 1 where id % 1000 = {round}; insert into t0 values ({}, 1, 'new')", rows + round)) {
+        for r in s.execute(&format!("update t0 set k = k + 1 where id % 1000 = {round}; insert into t0 values ({}, 1, 'new')", rows + 1 + round)) {
             r.unwrap();
         }
         primary.checkpoint().unwrap();
