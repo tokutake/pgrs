@@ -51,6 +51,13 @@ use crate::types::Value;
 /// versioned (format 1); still read, replaced by the next checkpoint.
 const LEGACY_CONTROL: &str = "pg_control";
 const CONTROL_PREFIX: &str = "control/";
+/// A copy of the newest control record under a fixed name, so a new
+/// replica finds the checkpoint with one GET instead of a LIST and a GET
+/// (one round trip less before it can start fetching heaps). It is only a
+/// hint: overwritten after each checkpoint is created, used only to start a
+/// new replica, and if it is stale enough that its heaps or WAL are gone the
+/// load fails and is retried from the listing.
+const CONTROL_HINT: &str = "control-latest";
 const BASE_PREFIX: &str = "base/";
 /// The WAL file of a local data directory.
 const WAL_FILE: &str = "pg_wal";
@@ -461,7 +468,7 @@ impl Storage {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            let (mut s, wal, replayed, had_control) = Storage::load(store.clone(), false)?;
+            let (mut s, wal, replayed, had_control) = Storage::load(store.clone(), false, false)?;
             let sink = match store.local_dir() {
                 Some(dir) => WalSink::File(OpenOptions::new().create(true).read(true).write(true).open(dir.join(WAL_FILE))?),
                 None => WalSink::Objects(store.clone()),
@@ -494,14 +501,31 @@ impl Storage {
     /// Open a store as a read-only replica (no WAL is written, nothing is
     /// repaired). Use `fetch_replica_update` to follow the primary.
     pub fn open_replica(store: Arc<dyn BlobStore>) -> Result<Storage> {
+        Storage::open_replica_from(store, true)
+    }
+
+    /// Load a replica again from the newest checkpoint (found by listing,
+    /// never from the hint, so a running replica cannot go back in time).
+    pub fn reload_replica(store: Arc<dyn BlobStore>) -> Result<Storage> {
+        Storage::open_replica_from(store, false)
+    }
+
+    fn open_replica_from(store: Arc<dyn BlobStore>, mut hint: bool) -> Result<Storage> {
         // A checkpoint on the primary can delete what we are reading; retry.
         let mut last = None;
-        for _ in 0..5 {
-            match Storage::load(store.clone(), true) {
+        for attempt in 0..5 {
+            match Storage::load(store.clone(), true, hint) {
                 Ok((s, ..)) => return Ok(s),
                 Err(e) => last = Some(e),
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if hint {
+                // a stale hint: list the control records instead, at once
+                hint = false;
+                continue;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
         }
         Err(last.unwrap())
     }
@@ -509,11 +533,11 @@ impl Storage {
     /// Load the newest checkpoint and replay the WAL after it.
     /// Returns the storage, what was read of the WAL, how many records were
     /// replayed and whether a checkpoint existed.
-    fn load(store: Arc<dyn BlobStore>, replica: bool) -> Result<(Storage, WalRead, usize, bool)> {
+    fn load(store: Arc<dyn BlobStore>, replica: bool, hint: bool) -> Result<(Storage, WalRead, usize, bool)> {
         let mut s = Storage::in_memory();
         s.store = Some(store.clone());
         s.read_only = replica;
-        let control = find_control(store.as_ref())?;
+        let control = find_control(store.as_ref(), hint)?;
         let had_control = control.is_some();
         let info = control.as_ref().map(CheckpointInfo::parse).transpose()?;
         // The control record names where the WAL to replay starts, so fetch
@@ -644,7 +668,7 @@ impl Storage {
             return Ok(update);
         }
         let store = pos.store.as_ref();
-        let reload = || -> Result<ReplicaUpdate> { Ok(ReplicaUpdate::Reload(Box::new(Storage::open_replica(pos.store.clone())?))) };
+        let reload = || -> Result<ReplicaUpdate> { Ok(ReplicaUpdate::Reload(Box::new(Storage::reload_replica(pos.store.clone())?))) };
         for _ in 0..3 {
             let newest = newest_control(store)?;
             let generation = newest.as_ref().map(|(g, _)| *g).unwrap_or(0);
@@ -1821,6 +1845,8 @@ impl Storage {
             flusher.fence();
             return Err(fenced_error());
         }
+        // best effort: without it new replicas list the control records
+        let _ = store.put(CONTROL_HINT, &e.buf);
         // WAL records from here on must use the tids of the new image.
         // (Replicas therefore reload when the tid epoch changes.)
         if renumber {
@@ -2048,11 +2074,46 @@ fn encode_heaps(rels: &[&Relation], renumber: bool) -> Result<Vec<Vec<Vec<u8>>>>
     Ok(out)
 }
 
-/// Fetch and rebuild the heaps of a checkpoint: every segment object is
-/// fetched concurrently, decoded on all CPUs, and each index is bulk-built
-/// on its own thread. This is most of what a new server (a replica being
-/// added, or a primary taking over) does before it can serve.
+/// Fetch and rebuild the heaps of a checkpoint. This is most of what a new
+/// server (a replica being added, or a primary taking over) does before it
+/// can serve, so it runs as one pipeline instead of stage after stage:
+/// segment objects are fetched concurrently, each is decoded on a CPU
+/// worker as soon as it arrives, a table is assembled as soon as its last
+/// segment is decoded, and its indexes are bulk-built (one job each) while
+/// the other tables are still downloading. The time to become ready is then
+/// about the download plus the work on the last table, not the sum of the
+/// download, the decode and the index builds of everything.
 fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize)>) -> Result<Vec<(TableDef, Heap)>> {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Condvar, Mutex};
+
+    /// Tuples decoded from one segment: consecutive slots from a first tid.
+    type Run = (Tid, Vec<Option<Tuple>>, usize);
+    enum Job {
+        Decode(usize, Vec<u8>),
+        /// table, index number, whether to build from the whole table
+        Index(usize, usize, bool),
+    }
+    #[derive(Default)]
+    struct Rel {
+        runs: Vec<Run>,
+        /// Unordered tuples, for a segment whose tids are not increasing
+        /// (not written by current checkpoints; kept for safety).
+        loose: Vec<(Tid, Tuple)>,
+        /// Per index, the sorted keys of each run (by the run's first tid).
+        parts: Vec<Vec<(Tid, heap::IndexPart)>>,
+        segments_left: usize,
+        tuples: Option<Arc<heap::TupleMap>>,
+        indexes: Vec<Option<heap::BTreeIndex>>,
+    }
+    struct Queue {
+        jobs: VecDeque<Job>,
+        /// Jobs not yet finished: one per segment and per index.
+        left: usize,
+        error: Option<PgError>,
+    }
+
     let mut keys = Vec::new();
     let mut owner = Vec::new();
     for (r, (def, _, segments)) in defs.iter().enumerate() {
@@ -2061,47 +2122,187 @@ fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize
             owner.push(r);
         }
     }
-    let fetched = get_many(store, &keys)?;
-    let jobs: Vec<(usize, &String, Option<Vec<u8>>)> = owner.iter().copied().zip(&keys).zip(fetched).map(|((r, k), d)| (r, k, d)).collect();
-    let decoded = par::map(jobs, |(r, key, data)| {
-        let data = data.ok_or_else(|| PgError::new("XX001", format!("could not read heap \"{key}\": not found")))?;
-        let tuples: Vec<(Tid, Tuple)> = Heap::decode_pages(&data, key)?.into_iter().map(|(tid, v)| (tid, frozen(v))).collect();
-        Ok::<_, PgError>((r, tuples))
-    });
-    let mut per_rel: Vec<Vec<Vec<(Tid, Tuple)>>> = (0..defs.len()).map(|_| Vec::new()).collect();
-    for d in decoded {
-        let (r, tuples) = d?;
-        per_rel[r].push(tuples);
-    }
-    let mut heaps: Vec<Heap> = par::map(per_rel, |segs| {
-        let n = segs.iter().map(|s| s.len()).sum();
-        // checkpoints write tuples in tid order, segment after segment
-        let tids = segs.iter().flatten().map(|(tid, _)| *tid);
-        let tuples = if tids.clone().zip(tids.skip(1)).all(|(a, b)| a < b) {
-            heap::TupleMap::from_sorted(segs.into_iter().flatten(), n)
-        } else {
-            let mut all: Vec<(Tid, Tuple)> = segs.into_iter().flatten().collect();
-            all.sort_by_key(|(tid, _)| *tid);
-            all.dedup_by_key(|(tid, _)| *tid);
-            heap::TupleMap::from_sorted(all.into_iter(), n)
-        };
-        Heap { tuples, ..Default::default() }
-    });
-    let index_jobs: Vec<(usize, Vec<usize>)> =
-        defs.iter().enumerate().flat_map(|(r, (def, ..))| def.indexes.iter().map(move |idx| (r, idx.columns.clone()))).collect();
-    let built = {
-        let heaps = &heaps;
-        par::map(index_jobs, |(r, columns)| {
-            (r, heap::BTreeIndex::build(columns, heaps[r].tuples.iter().map(|(tid, t)| (tid, t.values.as_slice()))))
+    let n_indexes: usize = defs.iter().map(|(d, ..)| d.indexes.len()).sum();
+    let rels: Vec<Mutex<Rel>> = defs
+        .iter()
+        .map(|(def, _, segments)| {
+            Mutex::new(Rel {
+                segments_left: *segments,
+                parts: def.indexes.iter().map(|_| Vec::new()).collect(),
+                indexes: def.indexes.iter().map(|_| None).collect(),
+                ..Default::default()
+            })
         })
+        .collect();
+    let queue = Mutex::new(Queue { jobs: VecDeque::new(), left: keys.len() + n_indexes, error: None });
+    let wake = Condvar::new();
+    let stop = AtomicBool::new(false);
+    let fail = |e: PgError| {
+        let mut q = queue.lock().unwrap();
+        q.error.get_or_insert(e);
+        stop.store(true, AtomicOrdering::Relaxed);
+        wake.notify_all();
     };
-    for (r, idx) in built {
-        heaps[r].indexes.push(idx); // in index order: jobs were listed in that order
+
+    // Called once all of a table's segments are decoded (with its lock,
+    // which is released while the tuple map is assembled). Normally each
+    // index is merged from the keys sorted per segment, so its job is queued
+    // first and runs alongside the assembly.
+    let finish = |r: usize, mut rel: std::sync::MutexGuard<'_, Rel>| {
+        let mut runs = std::mem::take(&mut rel.runs);
+        let mut loose = std::mem::take(&mut rel.loose);
+        runs.sort_by_key(|run| run.0);
+        let disjoint = runs.windows(2).all(|w| w[0].0 + w[0].1.len() as Tid <= w[1].0);
+        let whole = !(disjoint && loose.is_empty());
+        let queue_indexes = || {
+            if !defs[r].0.indexes.is_empty() {
+                let mut q = queue.lock().unwrap();
+                q.jobs.extend((0..defs[r].0.indexes.len()).map(|i| Job::Index(r, i, whole)));
+                wake.notify_all();
+            }
+        };
+        if !whole {
+            queue_indexes();
+        }
+        drop(rel);
+        let tuples = if whole {
+            // overlapping or unordered segments (not written by current
+            // checkpoints): sort everything by tid, index the whole table
+            for run in runs {
+                let first = run.0;
+                loose.extend(run.1.into_iter().enumerate().filter_map(|(i, t)| t.map(|t| (first + i as Tid, t))));
+            }
+            loose.sort_by_key(|(tid, _)| *tid);
+            loose.dedup_by_key(|(tid, _)| *tid);
+            let n = loose.len();
+            heap::TupleMap::from_sorted(loose.into_iter(), n)
+        } else {
+            heap::TupleMap::from_runs(runs).expect("runs are disjoint")
+        };
+        rels[r].lock().unwrap().tuples = Some(Arc::new(tuples));
+        if whole {
+            queue_indexes();
+        }
+    };
+    for r in 0..rels.len() {
+        let rel = rels[r].lock().unwrap();
+        if rel.segments_left == 0 {
+            finish(r, rel);
+        }
+    }
+
+    let run_job = |job: Job| -> Result<()> {
+        match job {
+            Job::Decode(k, data) => {
+                let r = owner[k];
+                let decoded = Heap::decode_pages(&data, &keys[k])?;
+                drop(data);
+                // build the run before taking the table's lock
+                let run = if !decoded.is_empty() && decoded.windows(2).all(|w| w[0].0 < w[1].0) {
+                    let first = decoded[0].0;
+                    let live = decoded.len();
+                    let mut slots: Vec<Option<Tuple>> = Vec::with_capacity((decoded[live - 1].0 - first) as usize + 1);
+                    for (tid, v) in decoded {
+                        slots.resize_with((tid - first) as usize, || None);
+                        slots.push(Some(frozen(v)));
+                    }
+                    // sort this run's index keys here too, so that building
+                    // an index is only a merge once the table is complete
+                    let parts: Vec<heap::IndexPart> = defs[r]
+                        .0
+                        .indexes
+                        .iter()
+                        .map(|idx| {
+                            let tuples = slots.iter().enumerate().filter_map(|(i, t)| t.as_ref().map(|t| (first + i as Tid, t.values.as_slice())));
+                            heap::IndexPart::sorted(&idx.columns, tuples)
+                        })
+                        .collect();
+                    Ok(((first, slots, live), parts))
+                } else {
+                    Err(decoded)
+                };
+                let mut rel = rels[r].lock().unwrap();
+                match run {
+                    Ok((run, parts)) => {
+                        let first = run.0;
+                        rel.runs.push(run);
+                        for (i, p) in parts.into_iter().enumerate() {
+                            rel.parts[i].push((first, p));
+                        }
+                    }
+                    Err(decoded) => rel.loose.extend(decoded.into_iter().map(|(tid, v)| (tid, frozen(v)))),
+                }
+                rel.segments_left -= 1;
+                if rel.segments_left == 0 {
+                    finish(r, rel);
+                }
+            }
+            Job::Index(r, i, whole) => {
+                let columns = defs[r].0.indexes[i].columns.clone();
+                let idx = if whole {
+                    let tuples = rels[r].lock().unwrap().tuples.clone().expect("assembled before its indexes");
+                    heap::BTreeIndex::build(columns, tuples.iter().map(|(tid, t)| (tid, t.values.as_slice())))
+                } else {
+                    let mut parts = std::mem::take(&mut rels[r].lock().unwrap().parts[i]);
+                    parts.sort_by_key(|p| p.0);
+                    heap::BTreeIndex::from_parts(columns, parts.into_iter().map(|p| p.1).collect())
+                };
+                rels[r].lock().unwrap().indexes[i] = Some(idx);
+            }
+        }
+        Ok(())
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..par::workers() {
+            scope.spawn(|| loop {
+                let job = {
+                    let mut q = queue.lock().unwrap();
+                    loop {
+                        if q.error.is_some() || q.left == 0 {
+                            return;
+                        }
+                        if let Some(job) = q.jobs.pop_front() {
+                            break job;
+                        }
+                        q = wake.wait(q).unwrap();
+                    }
+                };
+                // a panicking job must not leave the other workers waiting
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(job)))
+                    .unwrap_or_else(|_| Err(PgError::new("XX000", "internal error while loading a checkpoint")));
+                match done {
+                    Ok(()) => {
+                        let mut q = queue.lock().unwrap();
+                        q.left -= 1;
+                        if q.left == 0 {
+                            wake.notify_all();
+                        }
+                    }
+                    Err(e) => fail(e),
+                }
+            });
+        }
+        blob::get_each(store, &keys, &stop, |k, fetched| match fetched {
+            Ok(Some(data)) => {
+                let mut q = queue.lock().unwrap();
+                q.jobs.push_back(Job::Decode(k, data));
+                wake.notify_one();
+            }
+            Ok(None) => fail(PgError::new("XX001", format!("could not read heap \"{}\": not found", keys[k]))),
+            Err(e) => fail(e),
+        });
+    });
+    if let Some(e) = queue.into_inner().unwrap().error {
+        return Err(e);
     }
     Ok(defs
         .into_iter()
-        .zip(heaps)
-        .map(|((def, next_tid, _), mut heap)| {
+        .zip(rels)
+        .map(|((def, next_tid, _), rel)| {
+            let rel = rel.into_inner().unwrap();
+            let tuples = Arc::try_unwrap(rel.tuples.expect("every table assembled")).unwrap_or_else(|_| unreachable!("index builds finished"));
+            let mut heap = Heap { tuples, indexes: rel.indexes.into_iter().map(|i| i.expect("every index built")).collect(), ..Default::default() };
             heap.next_tid = (heap.tuples.slot_bounds().1 as Tid).max(next_tid);
             (def, heap)
         })
@@ -2117,8 +2318,15 @@ fn newest_control(store: &dyn BlobStore) -> Result<Option<(u64, String)>> {
         .max())
 }
 
-/// The newest checkpoint control record, verified.
-fn find_control(store: &dyn BlobStore) -> Result<Option<Control>> {
+/// The newest checkpoint control record, verified. With `hint`, the copy
+/// under `CONTROL_HINT` is tried first (one GET); it may be a little
+/// stale, which a replica tolerates (it follows the WAL from there).
+fn find_control(store: &dyn BlobStore, hint: bool) -> Result<Option<Control>> {
+    if hint {
+        if let Some(c) = store.get(CONTROL_HINT)?.and_then(|data| verify_control(data).ok()) {
+            return Ok(Some(c));
+        }
+    }
     let newest = newest_control(store)?;
     let data = match &newest {
         Some((_, key)) => store
@@ -2129,6 +2337,10 @@ fn find_control(store: &dyn BlobStore) -> Result<Option<Control>> {
             None => return Ok(None),
         },
     };
+    verify_control(data).map(Some)
+}
+
+fn verify_control(data: Vec<u8>) -> Result<Control> {
     if data.len() < 12 || &data[..4] != MAGIC {
         return Err(PgError::new("XX001", "invalid control file"));
     }
@@ -2142,7 +2354,7 @@ fn find_control(store: &dyn BlobStore) -> Result<Option<Control>> {
         return Err(PgError::new("XX001", format!("unsupported data format version {version}")));
     }
     let generation = d.u64()?;
-    Ok(Some(Control { generation, data }))
+    Ok(Control { generation, data })
 }
 
 /// Read the WAL records after `after_lsn`. For a local directory with
@@ -2440,6 +2652,32 @@ mod tests {
             }
             let bulk = heap::BTreeIndex::build(cols.clone(), tuples.iter().enumerate().map(|(t, v)| (t as Tid, v.as_slice())));
             assert_eq!(format!("{one:?}"), format!("{bulk:?}"), "{cols:?}");
+            // a cold start sorts each segment's keys on its own and merges
+            let parts: Vec<heap::IndexPart> = tuples
+                .chunks(613)
+                .enumerate()
+                .map(|(n, chunk)| {
+                    let first = (n * 613) as Tid;
+                    heap::IndexPart::sorted(&cols, chunk.iter().enumerate().map(|(i, v)| (first + i as Tid, v.as_slice())))
+                })
+                .collect();
+            let merged = heap::BTreeIndex::from_parts(cols.clone(), parts);
+            assert_eq!(format!("{one:?}"), format!("{merged:?}"), "{cols:?}");
         }
+    }
+
+    #[test]
+    fn tuple_map_from_runs() {
+        let t = |i: i64| Some(frozen(vec![Value::Int(i)]));
+        // runs out of order, with gaps between and inside them
+        let runs = vec![(10, vec![t(10), None, t(12)], 2), (0, vec![None, t(1)], 1), (5, vec![], 0)];
+        let map = heap::TupleMap::from_runs(runs).unwrap();
+        let got: Vec<(Tid, String)> = map.iter().map(|(tid, t)| (tid, format!("{:?}", t.values))).collect();
+        let want: Vec<(Tid, String)> = [1, 10, 12].iter().map(|&i| (i as Tid, format!("{:?}", vec![Value::Int(i)]))).collect();
+        assert_eq!(got, want);
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.slot_bounds().1, 13);
+        // overlapping runs are refused
+        assert!(heap::TupleMap::from_runs(vec![(0, vec![t(0), t(1)], 2), (1, vec![t(1)], 1)]).is_none());
     }
 }

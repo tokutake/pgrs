@@ -694,3 +694,48 @@ fn replica_fetches_wal_while_loading_heaps() {
     let q = "select count(*), sum(v) from t";
     assert_eq!(flat(&mut Session::new(replica), q), flat(&mut p, q));
 }
+
+/// A new replica finds the checkpoint with one GET of the control record's
+/// copy (no LIST before it can start fetching heaps), and a stale copy only
+/// costs a fallback to the listing, never stale data.
+#[test]
+fn new_replica_starts_without_listing() {
+    let (counter, store) = counting();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table t (id int primary key, v text)");
+    exec(&mut p, "create index t_v on t (v)");
+    exec(&mut p, "insert into t select g, 'v' || (g % 10) from generate_series(1, 1000) g");
+    primary.checkpoint().unwrap();
+    let hint = store.get("control-latest").unwrap().expect("checkpoint writes the copy");
+    exec(&mut p, "insert into t values (1001, 'x')");
+    let q = "select count(*), count(distinct v), max(id) from t";
+    let want = flat(&mut p, q);
+
+    // no WAL LIST either when there is none: count only the control LISTs
+    let lists_before = counter.requests().1;
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    assert_eq!(flat(&mut Session::new(replica.clone()), q), want);
+    let lists = counter.requests().1 - lists_before;
+    assert_eq!(lists, 1, "only the WAL is listed, not the control records");
+
+    // the copy lags (an older checkpoint whose heaps were removed): the
+    // replica notices and loads the newest checkpoint instead
+    exec(&mut p, "update t set v = 'y' where id <= 10");
+    primary.checkpoint().unwrap();
+    exec(&mut p, "delete from t where id > 990");
+    primary.checkpoint().unwrap();
+    store.put("control-latest", &hint).unwrap();
+    let want = flat(&mut p, q);
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    assert_eq!(flat(&mut Session::new(replica.clone()), q), want);
+    // and it keeps following the primary from there
+    exec(&mut p, "insert into t values (2000, 'z')");
+    replica.refresh().unwrap();
+    assert_eq!(flat(&mut Session::new(replica.clone()), q), flat(&mut p, q));
+
+    // a corrupt copy is ignored
+    store.put("control-latest", b"garbage").unwrap();
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    assert_eq!(flat(&mut Session::new(replica.clone()), q), flat(&mut p, q));
+}
