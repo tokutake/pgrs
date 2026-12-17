@@ -3,10 +3,11 @@
 //! Durability model (a simplified version of PostgreSQL's):
 //!  * Every committed transaction appends one WAL record (its redo ops),
 //!    which is durable before the commit is acknowledged (see `wal`).
-//!  * A checkpoint writes every heap as 8 KiB pages into a fresh generation
-//!    (`base/<gen>-<id>/<oid>`, large heaps split into segments `<oid>.1`,
-//!    `<oid>.2`, ...), then creates the control record
-//!    `control/<gen>` that names it and the last WAL LSN it covers.
+//!  * A checkpoint writes the heaps as 8 KiB pages, one segment per range
+//!    of tids, into a fresh generation (`base/<gen>-<id>/<oid>`, `<oid>.1`,
+//!    `<oid>.2`, ...), then creates the control record `control/<gen>`
+//!    that lists the segments and the last WAL LSN it covers. Ranges that
+//!    did not change keep the objects of earlier generations.
 //!  * Recovery loads the newest checkpoint and replays WAL records after it.
 //!
 //! The data lives in a `BlobStore`: a local directory (the WAL is then an
@@ -70,10 +71,13 @@ const MAGIC: &[u8; 4] = b"PGRS";
 ///    after each checkpoint and where a new primary takes over, so replicas
 ///    can follow the WAL object by object without listing the store.
 ///    Servers that do not write marks cannot open such data.
-const FORMAT_VERSION: u32 = 5;
+/// 6: each table lists its segment objects by key. A segment holds one
+///    range of tids, and a checkpoint names the objects of earlier ones for
+///    ranges that did not change, so it writes only what changed.
+const FORMAT_VERSION: u32 = 6;
 /// A checkpoint encodes each heap in pieces of this many tuples, in
 /// parallel, ...
-const SEGMENT_TUPLES: usize = 65_536;
+const SEGMENT_TUPLES: usize = heap::RANGE_TIDS;
 /// ... and stores pieces larger than this as several objects, so a new
 /// server fetches and decodes one table with many requests and threads at
 /// once (object stores serve parallel GETs much faster than one long one).
@@ -169,14 +173,16 @@ pub struct CheckpointInfo {
     generation: u64,
     redo_lsn: u64,
     next_oid: Oid,
-    base: String,
     /// Changes whenever a checkpoint renumbers tuple ids (format 4).
     tid_epoch: Option<u64>,
     /// The primary writes mark records to the WAL (format 5).
     marks: bool,
-    /// Per table: definition, next tid, segment objects, live tuples
-    /// (format 4).
-    tables: Vec<(TableDef, u64, usize, Option<u64>)>,
+    /// Each segment holds one range of tids (format 6).
+    ranged: bool,
+    /// Per table: definition, next tid, segment objects (format 6 names
+    /// them, as a checkpoint may keep objects of an earlier one), live
+    /// tuples (format 4).
+    tables: Vec<(TableDef, u64, Vec<String>, Option<u64>)>,
     sequences: Vec<(String, Sequence)>,
 }
 
@@ -207,7 +213,12 @@ impl CheckpointInfo {
             let next_tid = d.u64()?;
             let segments = if version >= 3 { d.u32()? as usize } else { 1 };
             let live = if version >= 4 { Some(d.u64()?) } else { None };
-            tables.push((def, next_tid, segments, live));
+            let keys = if version >= 6 {
+                (0..segments).map(|_| d.str()).collect::<Result<Vec<_>>>()?
+            } else {
+                (0..segments).map(|n| segment_key(&base, def.oid, n)).collect()
+            };
+            tables.push((def, next_tid, keys, live));
         }
         let ns = d.u32()?;
         let mut sequences = Vec::with_capacity(ns as usize);
@@ -217,7 +228,7 @@ impl CheckpointInfo {
             let is_called = d.u8()? != 0;
             sequences.push((name, Sequence { last_value, is_called }));
         }
-        Ok(CheckpointInfo { generation: control.generation, redo_lsn, next_oid, base, tid_epoch, marks: version >= 5, tables, sequences })
+        Ok(CheckpointInfo { generation: control.generation, redo_lsn, next_oid, tid_epoch, marks: version >= 5, ranged: version >= 6, tables, sequences })
     }
 }
 
@@ -435,6 +446,33 @@ pub struct Storage {
     dead_tuples: AtomicUsize,
     /// A replica (or a primary that was superseded): no writes.
     read_only: bool,
+    /// Per table, the segment objects of the newest checkpoint by tid
+    /// range, with a keyed hash of their bytes (primaries only; a table
+    /// without an entry is written whole). Ranges whose tuples did not
+    /// change since (`TupleMap::range_dirty`) are neither encoded nor
+    /// written again: the next checkpoint names these objects, so its cost
+    /// follows what changed rather than the size of the database.
+    segment_objects: HashMap<Oid, RangeObjects>,
+    segment_hasher: SegmentHasher,
+}
+
+/// Objects of one table by tid range (a range larger than `SEGMENT_BYTES`
+/// has several, in order; an empty range has none and no entry).
+type RangeObjects = BTreeMap<u64, Vec<(u128, String)>>;
+
+/// A 128-bit hash of segment bytes, keyed per process (two SipHash keys)
+/// so rows cannot be crafted to collide with a segment they differ from.
+struct SegmentHasher(std::collections::hash_map::RandomState, std::collections::hash_map::RandomState);
+
+impl SegmentHasher {
+    fn new() -> SegmentHasher {
+        use std::collections::hash_map::RandomState;
+        SegmentHasher(RandomState::new(), RandomState::new())
+    }
+    fn hash(&self, data: &[u8]) -> u128 {
+        use std::hash::BuildHasher;
+        ((self.0.hash_one(data) as u128) << 64) | self.1.hash_one(data) as u128
+    }
 }
 
 impl Storage {
@@ -455,6 +493,8 @@ impl Storage {
             wal_marks: false,
             dead_tuples: AtomicUsize::new(0),
             read_only: false,
+            segment_objects: HashMap::new(),
+            segment_hasher: SegmentHasher::new(),
         }
     }
 
@@ -1800,15 +1840,65 @@ impl Storage {
         let base = format!("{BASE_PREFIX}{generation}-{:016x}", unique_id());
         let mut rels: Vec<&Relation> = self.relations.values().collect();
         rels.sort_by_key(|r| r.def.oid);
-        let segments = encode_heaps(&rels, renumber)?;
+        // Ranges whose tuples did not change since the last checkpoint keep
+        // its objects; only the others are encoded, and of those only the
+        // objects whose bytes differ are written. (Debug builds encode the
+        // clean ranges too, to check that they did not change.)
+        let previous = |r: usize| if renumber { None } else { self.segment_objects.get(&rels[r].def.oid) };
+        let wanted = |r: usize, range: u64| {
+            previous(r).is_none() || cfg!(debug_assertions) || rels[r].heap().tuples.range_dirty(range as usize)
+        };
+        let encoded = encode_heaps(&rels, renumber, &self.segment_hasher, wanted)?;
         let mut heaps: Vec<(String, &[u8])> = Vec::new();
-        for (rel, segs) in rels.iter().zip(&segments) {
-            for (n, data) in segs.iter().enumerate() {
-                heaps.push((segment_key(&base, rel.def.oid, n), data));
+        let mut objects: HashMap<Oid, RangeObjects> = HashMap::new();
+        for (r, (rel, ranges)) in rels.iter().zip(&encoded).enumerate() {
+            let tuples = &rel.heap().tuples;
+            let old = previous(r);
+            let mut table = RangeObjects::new();
+            let mut fresh = 0;
+            for (range, pieces) in ranges {
+                let prev = old.and_then(|o| o.get(range));
+                if old.is_some() && !tuples.range_dirty(*range as usize) {
+                    let hashes = |p: &[(u128, Vec<u8>)]| p.iter().map(|o| o.0).collect::<Vec<_>>();
+                    debug_assert_eq!(
+                        prev.map(|p| p.iter().map(|o| o.0).collect::<Vec<_>>()).unwrap_or_default(),
+                        hashes(pieces),
+                        "tid range {range} of table {} changed without being marked dirty",
+                        rel.def.name
+                    );
+                    continue; // kept below
+                }
+                let mut objs = Vec::with_capacity(pieces.len());
+                for (n, (hash, data)) in pieces.iter().enumerate() {
+                    let key = match prev.and_then(|p| p.get(n)) {
+                        Some((h, key)) if h == hash => key.clone(),
+                        _ => {
+                            let key = segment_key(&base, rel.def.oid, fresh);
+                            fresh += 1;
+                            heaps.push((key.clone(), data));
+                            key
+                        }
+                    };
+                    objs.push((*hash, key));
+                }
+                if !objs.is_empty() {
+                    table.insert(*range, objs);
+                }
             }
+            if let Some(old) = old {
+                for (range, objs) in old {
+                    if !tuples.range_dirty(*range as usize) {
+                        table.insert(*range, objs.clone());
+                    }
+                }
+            }
+            objects.insert(rel.def.oid, table);
         }
+        let table_keys: Vec<Vec<String>> =
+            rels.iter().map(|r| objects[&r.def.oid].values().flatten().map(|(_, key)| key.clone()).collect()).collect();
         put_many(store.as_ref(), &heaps)?;
         let written: Vec<String> = heaps.into_iter().map(|(k, _)| k).collect();
+        drop(encoded);
         let redo_lsn = flusher.last_lsn();
         // control record: magic, version, generation, redo lsn, next oid,
         // base location, tid epoch, catalog, sequences, crc
@@ -1821,14 +1911,16 @@ impl Storage {
         e.str(&base);
         e.u64(tid_epoch);
         e.u32(rels.len() as u32);
-        for (r, segs) in rels.iter().zip(&segments) {
+        for (r, keys) in rels.iter().zip(&table_keys) {
             r.def.encode(&mut e);
             let heap = r.heap();
             e.u64(if renumber { heap.tuples.len() as u64 } else { heap.next_tid });
-            e.u32(segs.len() as u32);
+            e.u32(keys.len() as u32);
             e.u64(heap.tuples.len() as u64);
+            for key in keys {
+                e.str(key);
+            }
         }
-        drop(segments);
         e.u32(self.sequences.lock().unwrap().len() as u32);
         for (n, s) in self.sequences.lock().unwrap().iter() {
             e.str(n);
@@ -1857,8 +1949,13 @@ impl Storage {
                 }
             }
         }
+        // memory now matches the image, range by range
+        for rel in self.relations.values_mut() {
+            rel.heap_mut().tuples.clear_dirty();
+        }
         self.tid_epoch = tid_epoch;
         self.checkpoint_gen = generation;
+        self.segment_objects = objects;
         self.applied_lsn = redo_lsn;
         // Everything up to redo_lsn is now in the checkpoint.
         flusher.truncate(redo_lsn)?;
@@ -1881,8 +1978,10 @@ impl Storage {
         if store.local_dir().is_some() {
             store.delete(LEGACY_CONTROL)?;
         }
+        // (Objects this checkpoint still names stay, whatever their age.)
+        let referenced: HashSet<&str> = table_keys.iter().flatten().map(String::as_str).collect();
         for key in store.list(BASE_PREFIX)? {
-            if base_key_generation(&key).is_some_and(|g| g < generation) {
+            if base_key_generation(&key).is_some_and(|g| g < generation) && !referenced.contains(key.as_str()) {
                 store.delete(&key)?;
             }
         }
@@ -1891,8 +1990,14 @@ impl Storage {
 
     fn load_checkpoint(&mut self, c: CheckpointInfo) -> Result<()> {
         self.next_oid = c.next_oid;
-        let defs = c.tables.into_iter().map(|(def, next_tid, segments, _)| (def, next_tid, segments)).collect();
-        for (def, heap) in load_heaps(self.store.as_ref().unwrap().as_ref(), &c.base, defs)? {
+        let defs = c.tables.into_iter().map(|(def, next_tid, keys, _)| (def, next_tid, keys)).collect();
+        // A primary remembers the image's objects so that its first
+        // checkpoint already writes only what changed (a replica never
+        // checkpoints, and skips hashing on its cold start).
+        let hasher = (!self.read_only && c.ranged).then_some(&self.segment_hasher);
+        let (heaps, objects) = load_heaps(self.store.as_ref().unwrap().as_ref(), defs, hasher)?;
+        self.segment_objects = objects;
+        for (def, heap) in heaps {
             self.names.insert(def.name.clone(), def.oid);
             self.relations.insert(def.oid, Relation::new(def, heap));
         }
@@ -2016,11 +2121,13 @@ fn apply_rewrite(heap: &mut Heap, rw: &Rewrite) {
     match rw {
         Rewrite::None => {}
         Rewrite::AddColumn(v) => {
+            heap.tuples.mark_all_dirty();
             for t in heap.tuples.values_mut() {
                 t.values.push(v.clone());
             }
         }
         Rewrite::DropColumn(i) => {
+            heap.tuples.mark_all_dirty();
             for t in heap.tuples.values_mut() {
                 if *i < t.values.len() {
                     t.values.remove(*i);
@@ -2033,43 +2140,52 @@ fn apply_rewrite(heap: &mut Heap, rw: &Rewrite) {
 /// Encode the heap images of a checkpoint (tids renumbered 0..n, as the
 /// in-memory heaps are renumbered once the control record is in place):
 /// the segments of each relation, at least one even for an empty table.
-/// Pieces of `SEGMENT_TUPLES` tuples are encoded on all CPUs, which keeps
-/// the stop-the-world pause of a checkpoint short.
-/// Encode every heap as segment images, with tids as in memory or, with
-/// `renumber`, renumbered 0..n in tid order (what `Heap::compact` does).
-fn encode_heaps(rels: &[&Relation], renumber: bool) -> Result<Vec<Vec<Vec<u8>>>> {
-    let rows: Vec<Vec<(Tid, &[Value])>> = rels
-        .iter()
-        .map(|r| {
-            let tuples = r.heap().tuples.iter();
-            if renumber {
-                tuples.enumerate().map(|(i, (_, t))| (i as Tid, t.values.as_slice())).collect()
-            } else {
-                tuples.map(|(tid, t)| (tid, t.values.as_slice())).collect()
-            }
-        })
-        .collect();
+/// Encoded tid ranges of one table: (range, objects as (hash, bytes)).
+type EncodedRanges = Vec<(u64, Vec<(u128, Vec<u8>)>)>;
+
+/// Encode the tid ranges of the heaps that `wanted` (table, range) selects
+/// as segment images, with tids as in memory or, with `renumber`,
+/// renumbered 0..n in tid order (what `Heap::compact` does). A segment
+/// holds the tuples of one range of `SEGMENT_TUPLES` tids, so a change
+/// touches only the segments of its tids; ranges are encoded on all CPUs,
+/// which keeps the stop-the-world pause of a checkpoint short. An empty
+/// range has no objects.
+fn encode_heaps(rels: &[&Relation], renumber: bool, hasher: &SegmentHasher, wanted: impl Fn(usize, u64) -> bool) -> Result<Vec<EncodedRanges>> {
+    let renumbered: Vec<Vec<&[Value]>> = if renumber {
+        rels.iter().map(|r| r.heap().tuples.values().map(|t| t.values.as_slice()).collect()).collect()
+    } else {
+        Vec::new()
+    };
     let mut jobs = Vec::new();
-    for (r, rows) in rows.iter().enumerate() {
-        let pieces = rows.len().div_ceil(SEGMENT_TUPLES).max(1);
-        for p in 0..pieces {
-            let lo = p * SEGMENT_TUPLES;
-            jobs.push((r, lo, (lo + SEGMENT_TUPLES).min(rows.len())));
+    for (r, rel) in rels.iter().enumerate() {
+        let (lo, hi) = if renumber { (0, renumbered[r].len()) } else { rel.heap().tuples.slot_bounds() };
+        for range in lo / SEGMENT_TUPLES..hi.div_ceil(SEGMENT_TUPLES) {
+            if wanted(r, range as u64) {
+                jobs.push((r, range));
+            }
         }
     }
-    let encoded = par::map(jobs, |(r, lo, hi)| {
-        let data = Heap::encode_pages(rows[r][lo..hi].iter().copied())?;
-        Ok::<_, PgError>((r, data))
-    });
-    let mut out: Vec<Vec<Vec<u8>>> = vec![Vec::new(); rels.len()];
-    for piece in encoded {
-        let (r, data) = piece?;
-        if data.len() <= SEGMENT_BYTES {
-            out[r].push(data);
+    let encoded = par::map(jobs, |(r, range)| {
+        let lo = range * SEGMENT_TUPLES;
+        let data = if renumber {
+            let rows = &renumbered[r];
+            let hi = (lo + SEGMENT_TUPLES).min(rows.len());
+            Heap::encode_pages(rows[lo..hi].iter().enumerate().map(|(i, v)| ((lo + i) as Tid, *v)))?
         } else {
-            // pages are self-contained, so a piece splits at any page boundary
-            out[r].extend(data.chunks(SEGMENT_BYTES).map(|c| c.to_vec()));
-        }
+            let tuples = rels[r].heap().tuples.slot_range_tid(lo, lo + SEGMENT_TUPLES);
+            Heap::encode_pages(tuples.map(|(tid, t)| (tid, t.values.as_slice())))?
+        };
+        // pages are self-contained, so a big range splits at any page boundary
+        let pieces: Vec<(u128, Vec<u8>)> = data.chunks(SEGMENT_BYTES).map(|c| (hasher.hash(c), c.to_vec())).collect();
+        Ok::<_, PgError>((r, range as u64, pieces))
+    });
+    let mut out: Vec<EncodedRanges> = vec![Vec::new(); rels.len()];
+    for piece in encoded {
+        let (r, range, pieces) = piece?;
+        out[r].push((range, pieces));
+    }
+    for ranges in &mut out {
+        ranges.sort_by_key(|(range, _)| *range);
     }
     Ok(out)
 }
@@ -2083,7 +2199,15 @@ fn encode_heaps(rels: &[&Relation], renumber: bool) -> Result<Vec<Vec<Vec<u8>>>>
 /// the other tables are still downloading. The time to become ready is then
 /// about the download plus the work on the last table, not the sum of the
 /// download, the decode and the index builds of everything.
-fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize)>) -> Result<Vec<(TableDef, Heap)>> {
+/// With `hasher` (a primary loading a format 6 image, whose segments each
+/// hold one tid range), also returns the objects of each table by range,
+/// for `Storage::segment_objects`.
+#[allow(clippy::type_complexity)]
+fn load_heaps(
+    store: &dyn BlobStore,
+    defs: Vec<(TableDef, u64, Vec<String>)>,
+    hasher: Option<&SegmentHasher>,
+) -> Result<(Vec<(TableDef, Heap)>, HashMap<Oid, RangeObjects>)> {
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Condvar, Mutex};
@@ -2116,18 +2240,20 @@ fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize
 
     let mut keys = Vec::new();
     let mut owner = Vec::new();
-    for (r, (def, _, segments)) in defs.iter().enumerate() {
-        for n in 0..*segments {
-            keys.push(segment_key(base, def.oid, n));
+    for (r, (_, _, segments)) in defs.iter().enumerate() {
+        for key in segments {
+            keys.push(key.clone());
             owner.push(r);
         }
     }
+    // (segment number, tid range or None if it spans several, hash)
+    let seen: Mutex<Vec<(usize, Option<u64>, u128)>> = Mutex::new(Vec::new());
     let n_indexes: usize = defs.iter().map(|(d, ..)| d.indexes.len()).sum();
     let rels: Vec<Mutex<Rel>> = defs
         .iter()
         .map(|(def, _, segments)| {
             Mutex::new(Rel {
-                segments_left: *segments,
+                segments_left: segments.len(),
                 parts: def.indexes.iter().map(|_| Vec::new()).collect(),
                 indexes: def.indexes.iter().map(|_| None).collect(),
                 ..Default::default()
@@ -2196,6 +2322,15 @@ fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize
             Job::Decode(k, data) => {
                 let r = owner[k];
                 let decoded = Heap::decode_pages(&data, &keys[k])?;
+                if let Some(h) = hasher {
+                    let hash = h.hash(&data);
+                    let range = |tid: Tid| tid / SEGMENT_TUPLES as Tid;
+                    let r = match (decoded.first(), decoded.last()) {
+                        (Some(a), Some(b)) if range(a.0) == range(b.0) => Some(range(a.0)),
+                        _ => None,
+                    };
+                    seen.lock().unwrap().push((k, r, hash));
+                }
                 drop(data);
                 // build the run before taking the table's lock
                 let run = if !decoded.is_empty() && decoded.windows(2).all(|w| w[0].0 < w[1].0) {
@@ -2296,7 +2431,8 @@ fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize
     if let Some(e) = queue.into_inner().unwrap().error {
         return Err(e);
     }
-    Ok(defs
+    let defs_oid: Vec<Oid> = defs.iter().map(|(def, ..)| def.oid).collect();
+    let heaps = defs
         .into_iter()
         .zip(rels)
         .map(|((def, next_tid, _), rel)| {
@@ -2306,7 +2442,28 @@ fn load_heaps(store: &dyn BlobStore, base: &str, defs: Vec<(TableDef, u64, usize
             heap.next_tid = (heap.tuples.slot_bounds().1 as Tid).max(next_tid);
             (def, heap)
         })
-        .collect())
+        .collect();
+    let mut seen = seen.into_inner().unwrap();
+    seen.sort_by_key(|s| s.0);
+    let mut objects: HashMap<Oid, RangeObjects> = HashMap::new();
+    let mut unusable = HashSet::new();
+    for (k, range, hash) in seen {
+        let oid = defs_oid[owner[k]];
+        match range {
+            Some(range) => objects.entry(oid).or_default().entry(range).or_default().push((hash, keys[k].clone())),
+            None => {
+                unusable.insert(oid);
+            }
+        }
+    }
+    if hasher.is_some() {
+        // a table with no segments at all is empty: nothing to write either
+        for oid in &defs_oid {
+            objects.entry(*oid).or_default();
+        }
+    }
+    objects.retain(|oid, _| !unusable.contains(oid));
+    Ok((heaps, objects))
 }
 
 /// Generation and key of the newest control record (one LIST).
@@ -2601,6 +2758,7 @@ mod tests {
             e.u64(d.u64().unwrap());
             assert_eq!(d.u32().unwrap(), 1, "a table small enough for one object");
             d.u64().unwrap(); // live tuples (format 4)
+            d.str().unwrap(); // segment key (format 6): `<base>/<oid>` here
         }
         let rest = &body[body.len() - d.remaining()..];
         e.buf.extend_from_slice(rest);

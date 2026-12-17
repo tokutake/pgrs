@@ -319,20 +319,64 @@ fn group_sorted<K: Ord + PartialEq>(pairs: Vec<(K, Tid)>) -> BTreeMap<K, TidList
 /// Tuple versions indexed directly by tid (tids are allocated in increasing
 /// order and never reused, so a slot array keeps physical order and makes
 /// scans a linear walk instead of a tree traversal).
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct TupleMap {
     slots: Vec<Option<Tuple>>,
     len: usize,
     /// No live slot below this index (skips the dead prefix left by vacuum).
     start: usize,
+    /// Tid ranges (`RANGE_TIDS` each) where a tuple was added or removed
+    /// since `clear_dirty`, one bit each; with `all_dirty`, every range.
+    /// A checkpoint encodes only these ranges and keeps the objects it
+    /// wrote before for the others.
+    dirty: Vec<u64>,
+    all_dirty: bool,
+}
+
+/// Tids per range tracked by `TupleMap`'s dirty bits (one checkpoint
+/// segment covers one range).
+pub const RANGE_TIDS: usize = 65_536;
+
+impl Default for TupleMap {
+    /// An empty map not loaded from a checkpoint: all of it is new.
+    fn default() -> TupleMap {
+        TupleMap { slots: Vec::new(), len: 0, start: 0, dirty: Vec::new(), all_dirty: true }
+    }
 }
 
 impl TupleMap {
     pub fn len(&self) -> usize {
         self.len
     }
+    #[inline]
+    fn touch(&mut self, i: usize) {
+        if self.all_dirty {
+            return;
+        }
+        let r = i / RANGE_TIDS;
+        if r / 64 >= self.dirty.len() {
+            self.dirty.resize(r / 64 + 1, 0);
+        }
+        self.dirty[r / 64] |= 1 << (r % 64);
+    }
+    /// Whether tuples in tid range `r` were added or removed since the last
+    /// `clear_dirty`.
+    pub fn range_dirty(&self, r: usize) -> bool {
+        self.all_dirty || self.dirty.get(r / 64).is_some_and(|w| w & (1 << (r % 64)) != 0)
+    }
+    /// The values of tuples changed in place (ALTER TABLE): all ranges.
+    pub fn mark_all_dirty(&mut self) {
+        self.all_dirty = true;
+        self.dirty = Vec::new();
+    }
+    /// Memory now matches what the last checkpoint wrote.
+    pub fn clear_dirty(&mut self) {
+        self.all_dirty = false;
+        self.dirty = Vec::new();
+    }
     pub fn insert(&mut self, tid: Tid, t: Tuple) -> Option<Tuple> {
         let i = tid as usize;
+        self.touch(i);
         if i >= self.slots.len() {
             self.slots.resize_with(i + 1, || None);
         }
@@ -346,6 +390,7 @@ impl TupleMap {
     pub fn remove(&mut self, tid: &Tid) -> Option<Tuple> {
         let i = *tid as usize;
         let t = self.slots.get_mut(i)?.take()?;
+        self.touch(i);
         self.len -= 1;
         if self.len == 0 {
             self.slots.clear();
@@ -407,7 +452,7 @@ impl TupleMap {
             len += 1;
         }
         let start = slots.iter().position(|t| t.is_some()).unwrap_or(0);
-        TupleMap { slots, len, start }
+        TupleMap { slots, len, start, dirty: Vec::new(), all_dirty: true }
     }
     /// A map assembled from runs of consecutive slots, each starting at its
     /// tid (`(first tid, slots, live tuples)`); runs must not overlap once
@@ -427,7 +472,8 @@ impl TupleMap {
             len += live;
         }
         let start = slots.iter().position(|t| t.is_some()).unwrap_or(0);
-        Some(TupleMap { slots, len, start })
+        // runs are what a checkpoint load decodes: memory matches it
+        Some(TupleMap { slots, len, start, dirty: Vec::new(), all_dirty: false })
     }
     /// All tuples with their tids, in tid order.
     pub fn into_entries(self) -> impl Iterator<Item = (Tid, Tuple)> {
@@ -511,7 +557,7 @@ impl Heap {
                 slots.push(t);
             }
         }
-        self.tuples = TupleMap { len: slots.len(), slots, start: 0 };
+        self.tuples = TupleMap { len: slots.len(), slots, start: 0, dirty: Vec::new(), all_dirty: true };
         self.next_tid = self.tuples.len() as Tid;
         for idx in &mut self.indexes {
             idx.map_tids(|t| remap[t as usize]);
