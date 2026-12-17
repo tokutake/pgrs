@@ -3,7 +3,8 @@
 //! With `s3`, every request to the store takes 20 ms plus the transfer at
 //! 100 MB/s per stream, roughly what one S3 GET gets within a region.
 //! It then measures what an existing replica does when the primary writes
-//! a checkpoint: how long its refresh takes and how many bytes it fetches.
+//! a checkpoint: how long its refresh takes and how many bytes it fetches,
+//! and how long the primary's checkpoints take and how much they write.
 use pgrs::engine::{Engine, Session};
 use pgrs::storage::blob::{BlobStore, MemStore};
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use std::time::Instant;
 struct SlowStore(MemStore, bool);
 
 static FETCHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl SlowStore {
     fn wait(&self, bytes: usize) {
@@ -31,6 +33,9 @@ impl BlobStore for SlowStore {
         Ok(r)
     }
     fn put(&self, key: &str, data: &[u8]) -> pgrs::error::Result<()> {
+        if key.starts_with("base/") {
+            WRITTEN.fetch_add(data.len(), std::sync::atomic::Ordering::Relaxed);
+        }
         self.wait(data.len());
         self.0.put(key, data)
     }
@@ -86,7 +91,10 @@ fn main() {
         for r in s.execute(&format!("update t0 set k = k + 1 where id % 1000 = {round}; insert into t0 values ({}, 1, 'new')", rows + 1 + round)) {
             r.unwrap();
         }
+        WRITTEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        let t0 = Instant::now();
         primary.checkpoint().unwrap();
+        println!("checkpoint in {:?}, writing {} KB of heap", t0.elapsed(), WRITTEN.load(std::sync::atomic::Ordering::Relaxed) / 1024);
         FETCHED.store(0, std::sync::atomic::Ordering::Relaxed);
         let t0 = Instant::now();
         replica.refresh().unwrap();
@@ -95,6 +103,18 @@ fn main() {
             t0.elapsed(),
             FETCHED.load(std::sync::atomic::Ordering::Relaxed) / 1024
         );
+    }
+    // a checkpoint after writes to a hot range of ids (recent rows), the
+    // usual shape of an OLTP write load
+    for round in 0..3 {
+        let lo = rows / tables - 2000 + round * 500;
+        for r in s.execute(&format!("update t{} set k = k + 1 where id between {lo} and {}", round % tables, lo + 250)) {
+            r.unwrap();
+        }
+        WRITTEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        let t0 = Instant::now();
+        primary.checkpoint().unwrap();
+        println!("checkpoint after 250 hot rows in {:?}, writing {} KB of heap", t0.elapsed(), WRITTEN.load(std::sync::atomic::Ordering::Relaxed) / 1024);
     }
     // a new replica that starts while the primary has written WAL since its
     // last checkpoint (on average half of the 500 objects that trigger one)

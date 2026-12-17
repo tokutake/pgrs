@@ -348,7 +348,8 @@ fn segmented_checkpoint_loads_the_same_data() {
     primary.checkpoint().unwrap();
     // big (the first table) is split into segments; the others have one each
     let objects = keys(&store, "base/");
-    assert_eq!(objects.len(), 3 + 2, "{objects:?}");
+    // (an empty table has no segment object)
+    assert_eq!(objects.len(), 3 + 1, "{objects:?}");
     assert_eq!(objects.iter().filter(|k| k.contains('.')).count(), 2, "{objects:?}");
 
     let queries = [
@@ -391,6 +392,7 @@ fn segmented_checkpoint_loads_the_same_data() {
 struct CountingStore {
     inner: MemStore,
     heap_gets: AtomicUsize,
+    heap_puts: AtomicUsize,
     gets: AtomicUsize,
     lists: AtomicUsize,
 }
@@ -410,6 +412,9 @@ impl BlobStore for CountingStore {
         self.inner.get(key)
     }
     fn put(&self, key: &str, data: &[u8]) -> pgrs::error::Result<()> {
+        if key.starts_with("base/") {
+            self.heap_puts.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.put(key, data)
     }
     fn put_new(&self, key: &str, data: &[u8]) -> pgrs::error::Result<bool> {
@@ -435,6 +440,7 @@ fn counting() -> (Arc<CountingStore>, Arc<dyn BlobStore>) {
     let c = Arc::new(CountingStore {
         inner: MemStore::default(),
         heap_gets: AtomicUsize::new(0),
+        heap_puts: AtomicUsize::new(0),
         gets: AtomicUsize::new(0),
         lists: AtomicUsize::new(0),
     });
@@ -738,4 +744,144 @@ fn new_replica_starts_without_listing() {
     store.put("control-latest", b"garbage").unwrap();
     let replica = Engine::open_replica(store.clone(), None).unwrap();
     assert_eq!(flat(&mut Session::new(replica.clone()), q), flat(&mut p, q));
+}
+
+/// A checkpoint writes only the segments that changed since the last one
+/// and names the earlier objects for the rest, so its cost (and the time it
+/// holds up the primary) follows the writes, not the size of the database.
+/// Replicas, new ones and a primary taking over read the mixed image.
+#[test]
+fn checkpoint_writes_only_changed_segments() {
+    let (counts, store) = counting();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table big (id int primary key, v int)");
+    exec(&mut p, "create table other (id int primary key, v text)");
+    exec(&mut p, "insert into other values (1, 'x')");
+    let rows = 300_000;
+    for lo in (0..rows).step_by(20_000) {
+        let vals: Vec<String> = (lo..lo + 20_000).map(|i| format!("({i}, {})", i % 100)).collect();
+        exec(&mut p, &format!("insert into big values {}", vals.join(",")));
+    }
+    primary.checkpoint().unwrap();
+    let full = counts.heap_puts.load(Ordering::SeqCst);
+    assert!(full >= 6, "{full}"); // 5 segments of big, 1 of other
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+
+    // nothing changed: nothing is written, and the old objects stay
+    counts.heap_puts.store(0, Ordering::SeqCst);
+    primary.checkpoint().unwrap();
+    assert_eq!(counts.heap_puts.load(Ordering::SeqCst), 0);
+
+    // a few rows in one tid range (and an insert at the end): two segments
+    exec(&mut p, "update big set v = -1 where id between 10 and 20");
+    exec(&mut p, "delete from big where id = 30");
+    exec(&mut p, "insert into big values (1000000, 7)");
+    counts.heap_puts.store(0, Ordering::SeqCst);
+    primary.checkpoint().unwrap();
+    let puts = counts.heap_puts.load(Ordering::SeqCst);
+    assert!(puts <= 2, "wrote {puts} of {full} segments");
+    // the objects left are exactly the ones the newest checkpoint names
+    let objects = keys(&store, "base/");
+    assert_eq!(objects.len(), full, "{objects:?}");
+
+    let queries = [
+        "select count(*), sum(id), sum(v) from big",
+        "select id, v from big where id between 8 and 32 order by id",
+        "select v from big where id = 1000000",
+        "select * from other",
+    ];
+    let expected: Vec<Vec<String>> = queries.iter().map(|q| flat(&mut p, q)).collect();
+    replica.refresh().unwrap();
+    let fresh = Engine::open_replica(store.clone(), None).unwrap();
+    for engine in [&replica, &fresh] {
+        let mut r = Session::new(engine.clone());
+        for (q, want) in queries.iter().zip(&expected) {
+            assert_eq!(&flat(&mut r, q), want, "{q}");
+        }
+    }
+    // a primary taking over loads the mixed image and also writes only
+    // what changed at its first checkpoint
+    drop(p);
+    drop(primary);
+    let next = Engine::open_store(store.clone()).unwrap();
+    let mut n = Session::new(next.clone());
+    for (q, want) in queries.iter().zip(&expected) {
+        assert_eq!(&flat(&mut n, q), want, "{q}");
+    }
+    exec(&mut n, "update other set v = 'y'");
+    counts.heap_puts.store(0, Ordering::SeqCst);
+    next.checkpoint().unwrap();
+    assert_eq!(counts.heap_puts.load(Ordering::SeqCst), 1);
+    drop(n);
+    drop(next);
+    let again = Engine::open_store(store.clone()).unwrap();
+    assert_eq!(val(&mut Session::new(again), "select v from other"), "y");
+}
+
+/// Every kind of change between incremental checkpoints ends up in the
+/// image: rolled back inserts, deletes that empty a range or a table,
+/// ALTER TABLE, TRUNCATE, DROP and a renumbering checkpoint. (Debug builds
+/// also check at each checkpoint that every range not marked dirty encodes
+/// to the bytes of the object kept for it.)
+#[test]
+fn incremental_checkpoints_track_every_change() {
+    let store = mem();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table a (id int primary key, v text)");
+    exec(&mut p, "create table b (id int, w int)");
+    exec(&mut p, "create table c (x int)");
+    let vals: Vec<String> = (0..140_000).map(|i| format!("({i}, 'v{i}')")).collect();
+    exec(&mut p, &format!("insert into a values {}", vals.join(",")));
+    exec(&mut p, "insert into b select g, g * 2 from generate_series(1, 1000) g");
+    exec(&mut p, "insert into c values (1), (2)");
+    let check = |p: &mut Session| {
+        primary.checkpoint().unwrap();
+        let queries = [
+            "select count(*), sum(id), max(v) from a",
+            "select count(*), sum(id) from b",
+            "select * from b order by id",
+            "select * from information_schema.columns where table_name = 'b' order by ordinal_position",
+            "select table_name from information_schema.tables order by 1",
+        ];
+        let fresh = Engine::open_replica(store.clone(), None).unwrap();
+        let mut r = Session::new(fresh);
+        for q in queries {
+            assert_eq!(flat(&mut r, q), flat(p, q), "{q}");
+        }
+    };
+    check(&mut p);
+    exec(&mut p, "begin");
+    exec(&mut p, "insert into a values (500000, 'gone')");
+    exec(&mut p, "rollback");
+    exec(&mut p, "delete from a where id < 65536"); // empties the first range
+    check(&mut p);
+    exec(&mut p, "alter table b add column z int default 7");
+    exec(&mut p, "update b set z = 8 where id = 3");
+    check(&mut p);
+    exec(&mut p, "alter table b drop column w");
+    exec(&mut p, "truncate c");
+    check(&mut p);
+    exec(&mut p, "drop table c");
+    exec(&mut p, "delete from b");
+    check(&mut p);
+    // enough holes to renumber the tids, then more changes on top
+    exec(&mut p, "delete from a where id % 3 <> 0");
+    check(&mut p);
+    exec(&mut p, "insert into a values (1000001, 'new'), (1000002, 'newer')");
+    exec(&mut p, "update a set v = 'changed' where id = 99999");
+    check(&mut p);
+    // a primary taking over writes on top of the image it loaded
+    drop(p);
+    drop(primary);
+    let next = Engine::open_store(store.clone()).unwrap();
+    let mut n = Session::new(next.clone());
+    exec(&mut n, "update a set v = 'again' where id = 99999");
+    exec(&mut n, "insert into b values (1, 1)");
+    next.checkpoint().unwrap();
+    let mut r = Session::new(Engine::open_replica(store.clone(), None).unwrap());
+    for q in ["select count(*), sum(id), max(v) from a", "select v from a where id = 99999", "select * from b"] {
+        assert_eq!(flat(&mut r, q), flat(&mut n, q), "{q}");
+    }
 }
