@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -437,12 +437,15 @@ pub struct Storage {
     flusher: Option<Arc<WalFlusher>>,
     wal_size: AtomicU64,
     /// Last WAL record reflected in memory (recovery / replica position).
-    applied_lsn: u64,
-    checkpoint_gen: u64,
+    /// Atomic (like `checkpoint_gen` and `wal_marks`) because a replica
+    /// applies row changes under shared access (`apply_replica_rows`);
+    /// only its one following thread changes them that way.
+    applied_lsn: AtomicU64,
+    checkpoint_gen: AtomicU64,
     /// Bumped by a checkpoint that renumbers tuple ids.
     tid_epoch: u64,
     /// The WAL followed has mark records (see `WalOp::Mark`).
-    wal_marks: bool,
+    wal_marks: AtomicBool,
     dead_tuples: AtomicUsize,
     /// A replica (or a primary that was superseded): no writes.
     read_only: bool,
@@ -487,10 +490,10 @@ impl Storage {
             clog: Clog::default(),
             flusher: None,
             wal_size: AtomicU64::new(0),
-            applied_lsn: 0,
-            checkpoint_gen: 0,
+            applied_lsn: AtomicU64::new(0),
+            checkpoint_gen: AtomicU64::new(0),
             tid_epoch: 0,
-            wal_marks: false,
+            wal_marks: AtomicBool::new(false),
             dead_tuples: AtomicUsize::new(0),
             read_only: false,
             segment_objects: HashMap::new(),
@@ -514,7 +517,7 @@ impl Storage {
                 None => WalSink::Objects(store.clone()),
             };
             *s.wal_size.get_mut() = wal.file_len;
-            let flusher = Arc::new(WalFlusher::new(sink, s.applied_lsn + 1, wal.file_len, wal.segments, wal.redo_lsn));
+            let flusher = Arc::new(WalFlusher::new(sink, s.applied_lsn() + 1, wal.file_len, wal.segments, wal.redo_lsn));
             s.flusher = Some(flusher.clone());
             if store.local_dir().is_none() {
                 // Claim the next LSN with an empty record. A previous primary
@@ -527,7 +530,7 @@ impl Storage {
                     }
                     return Err(e);
                 }
-                s.applied_lsn = flusher.last_lsn();
+                *s.applied_lsn.get_mut() = flusher.last_lsn();
                 if !had_control || flusher.segment_count() > CHECKPOINT_WAL_SEGMENTS / 2 {
                     s.checkpoint()?;
                 }
@@ -586,7 +589,7 @@ impl Storage {
         // GETs of up to hundreds of WAL objects once the heaps are in.
         // Objects after the newest checkpoint's redo LSN are kept until the
         // checkpoint after next, so they cannot vanish while we read.
-        let after_lsn = info.as_ref().map_or(s.applied_lsn, |c| c.redo_lsn);
+        let after_lsn = info.as_ref().map_or(s.applied_lsn(), |c| c.redo_lsn);
         let (loaded, wal) = std::thread::scope(|scope| {
             let wal = scope.spawn(|| read_wal(store.as_ref(), after_lsn, !replica));
             let loaded = match info {
@@ -605,27 +608,89 @@ impl Storage {
     /// Replay WAL records, which must continue exactly where we are.
     fn apply_records(&mut self, records: &[(u64, Vec<WalOp>)]) -> Result<()> {
         for (lsn, ops) in records {
-            if *lsn != self.applied_lsn + 1 {
-                return Err(PgError::new(
-                    "XX001",
-                    format!("WAL is missing records {} to {}", self.applied_lsn + 1, lsn - 1),
-                ));
-            }
+            self.check_next_lsn(*lsn)?;
             for op in ops {
                 if let WalOp::Mark { generation, tid_epoch, tables } = op {
-                    // a primary replaying its own WAL has nothing to check
-                    if self.read_only {
-                        if *tid_epoch != self.tid_epoch || !self.matches_mark(tables) {
-                            return Err(PgError::new("XX001", format!("replica does not match the primary at WAL record {lsn}")));
-                        }
-                        self.checkpoint_gen = *generation;
-                        self.wal_marks = true;
-                    }
+                    self.check_mark(*lsn, *generation, *tid_epoch, tables)?;
                     continue;
                 }
                 self.redo(op.clone());
             }
-            self.applied_lsn = *lsn;
+            *self.applied_lsn.get_mut() = *lsn;
+        }
+        Ok(())
+    }
+
+    /// LSN of the last WAL record reflected in memory.
+    fn applied_lsn(&self) -> u64 {
+        self.applied_lsn.load(AtomicOrdering::Relaxed)
+    }
+
+    fn check_next_lsn(&self, lsn: u64) -> Result<()> {
+        let applied = self.applied_lsn();
+        if lsn != applied + 1 {
+            return Err(PgError::new("XX001", format!("WAL is missing records {} to {}", applied + 1, lsn - 1)));
+        }
+        Ok(())
+    }
+
+    /// A mark record in the WAL: a replica checks that it holds what the
+    /// primary held there (a primary replaying its own WAL has nothing to
+    /// check).
+    fn check_mark(&self, lsn: u64, generation: u64, tid_epoch: u64, tables: &[(Oid, u32, u32, u64)]) -> Result<()> {
+        if self.read_only {
+            if tid_epoch != self.tid_epoch || !self.matches_mark(tables) {
+                return Err(PgError::new("XX001", format!("replica does not match the primary at WAL record {lsn}")));
+            }
+            self.checkpoint_gen.store(generation, AtomicOrdering::Relaxed);
+            self.wal_marks.store(true, AtomicOrdering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// Whether WAL records only change rows and sequences (no DDL), so a
+    /// replica can apply them with `apply_replica_rows` instead of taking
+    /// the whole storage exclusively.
+    pub fn changes_rows_only(records: &[(u64, Vec<WalOp>)]) -> bool {
+        records.iter().flat_map(|(_, ops)| ops).all(|op| {
+            matches!(op, WalOp::Insert { .. } | WalOp::Delete { .. } | WalOp::SetSequence { .. } | WalOp::DropSequence(_) | WalOp::Mark { .. })
+        })
+    }
+
+    /// Replay row-only WAL records (`changes_rows_only`) under shared
+    /// access, holding `locks` (the changed tables, exclusively).
+    fn apply_row_records(&self, locks: &TableLocks<'_>, records: &[(u64, Vec<WalOp>)]) -> Result<()> {
+        for (lsn, ops) in records {
+            self.check_next_lsn(*lsn)?;
+            for op in ops {
+                match op {
+                    WalOp::Insert { oid, tid, values } => {
+                        if let Some(r) = self.relations.get(oid) {
+                            let heap = r.heap_locked(locks)?;
+                            heap.remove_tuple(*tid);
+                            heap.insert_tuple(*tid, frozen(values.clone()));
+                        }
+                    }
+                    WalOp::Delete { oid, tid } => {
+                        if let Some(r) = self.relations.get(oid) {
+                            r.heap_locked(locks)?.remove_tuple(*tid);
+                        }
+                    }
+                    WalOp::SetSequence { name, last_value, is_called } => {
+                        let seq = Sequence { last_value: *last_value, is_called: *is_called };
+                        self.sequences.lock().unwrap_or_else(|p| p.into_inner()).insert(name.clone(), seq);
+                    }
+                    WalOp::DropSequence(name) => {
+                        self.sequences.lock().unwrap_or_else(|p| p.into_inner()).remove(name);
+                    }
+                    // Row counts of tables we do not hold are read without
+                    // their locks: on a replica this thread is the only one
+                    // that changes tuples, and readers only read.
+                    WalOp::Mark { generation, tid_epoch, tables } => self.check_mark(*lsn, *generation, *tid_epoch, tables)?,
+                    _ => return Err(PgError::internal("DDL in a row-only WAL batch")),
+                }
+            }
+            self.applied_lsn.store(*lsn, AtomicOrdering::Relaxed);
         }
         Ok(())
     }
@@ -651,7 +716,7 @@ impl Storage {
     /// a replica from the last record this server wrote.
     pub fn demote(&mut self) {
         if let Some(f) = self.flusher.take() {
-            self.applied_lsn = f.last_lsn();
+            *self.applied_lsn.get_mut() = f.last_lsn();
         }
         self.read_only = true;
         self.tid_epoch = UNKNOWN_EPOCH;
@@ -663,10 +728,10 @@ impl Storage {
         }
         Some(ReplicaPosition {
             store: self.store.clone()?,
-            generation: self.checkpoint_gen,
+            generation: self.checkpoint_gen.load(AtomicOrdering::Relaxed),
             tid_epoch: self.tid_epoch,
-            applied_lsn: self.applied_lsn,
-            marks: self.wal_marks,
+            applied_lsn: self.applied_lsn(),
+            marks: self.wal_marks.load(AtomicOrdering::Relaxed),
         })
     }
 
@@ -678,7 +743,7 @@ impl Storage {
             .map(|r| (r.def.oid, r.def.columns.len() as u32, r.def.indexes.len() as u32, r.heap().tuples.len() as u64))
             .collect();
         tables.sort_unstable();
-        WalOp::Mark { generation: self.checkpoint_gen, tid_epoch: self.tid_epoch, tables }
+        WalOp::Mark { generation: self.checkpoint_gen.load(AtomicOrdering::Relaxed), tid_epoch: self.tid_epoch, tables }
     }
 
     /// Whether memory holds what a mark record says the primary held.
@@ -805,28 +870,70 @@ impl Storage {
     /// or if, on reaching the new checkpoint, this replica does not hold
     /// what the checkpoint holds; the caller must then reload.
     pub fn apply_replica_update(&mut self, records: &[(u64, Vec<WalOp>)], generation: Option<u64>, checkpoint: Option<&CheckpointInfo>) -> bool {
-        if records.first().is_some_and(|(lsn, _)| *lsn != self.applied_lsn + 1) {
+        Storage::follow_update(self, |s| s, |s, r| s.apply_records(r), records, generation, checkpoint)
+    }
+
+    /// `apply_replica_update` for records that only change rows
+    /// (`changes_rows_only`), under shared access to the storage.
+    ///
+    /// Taking the storage exclusively would make every query on the replica
+    /// wait: the lock prefers writers, so new queries queue behind the
+    /// update, which itself waits for the longest query in progress. Under
+    /// a heavy read load (the reason to add replicas) one slow report then
+    /// stalls every short query once per poll. Here only the tables the
+    /// records change are locked (exclusively, all at once in OID order,
+    /// so a transaction that changed several tables still appears whole),
+    /// and queries on the other tables go on as if nothing happened.
+    pub fn apply_replica_rows(&self, records: &[(u64, Vec<WalOp>)], generation: Option<u64>, checkpoint: Option<&CheckpointInfo>) -> bool {
+        debug_assert!(Storage::changes_rows_only(records));
+        let mut changed: Vec<Oid> = records
+            .iter()
+            .flat_map(|(_, ops)| ops)
+            .filter_map(|op| match op {
+                WalOp::Insert { oid, .. } | WalOp::Delete { oid, .. } => Some(*oid),
+                _ => None,
+            })
+            .collect();
+        changed.sort_unstable();
+        changed.dedup();
+        let locks = self.lock_tables(&[], &changed);
+        let mut me = (self, &locks);
+        Storage::follow_update(&mut me, |m| m.0, |m, r| m.0.apply_row_records(m.1, r), records, generation, checkpoint)
+    }
+
+    /// The steps of following the primary, shared by the exclusive and the
+    /// shared way of applying records.
+    fn follow_update<T>(
+        this: &mut T,
+        st: impl Fn(&T) -> &Storage,
+        mut apply: impl FnMut(&mut T, &[(u64, Vec<WalOp>)]) -> Result<()>,
+        records: &[(u64, Vec<WalOp>)],
+        generation: Option<u64>,
+        checkpoint: Option<&CheckpointInfo>,
+    ) -> bool {
+        if records.first().is_some_and(|(lsn, _)| *lsn != st(this).applied_lsn() + 1) {
             return false;
         }
         if let Some(c) = checkpoint {
             let upto = records.partition_point(|(lsn, _)| *lsn <= c.redo_lsn);
-            if self.apply_records(&records[..upto]).is_err() {
+            if apply(this, &records[..upto]).is_err() {
                 return false;
             }
-            if self.applied_lsn == c.redo_lsn && !self.matches_checkpoint(c) {
+            if st(this).applied_lsn() == c.redo_lsn && !st(this).matches_checkpoint(c) {
                 return false;
             }
-            if self.apply_records(&records[upto..]).is_err() {
+            if apply(this, &records[upto..]).is_err() {
                 return false;
             }
-        } else if self.apply_records(records).is_err() {
+        } else if apply(this, records).is_err() {
             return false;
         }
+        let s = st(this);
         if let Some(g) = generation {
-            self.checkpoint_gen = g;
+            s.checkpoint_gen.store(g, AtomicOrdering::Relaxed);
         }
         if checkpoint.is_some_and(|c| c.marks) {
-            self.wal_marks = true;
+            s.wal_marks.store(true, AtomicOrdering::Relaxed);
         }
         true
     }
@@ -848,7 +955,7 @@ impl Storage {
     pub fn last_lsn(&self) -> u64 {
         match &self.flusher {
             Some(f) => f.last_lsn(),
-            None => self.applied_lsn,
+            None => self.applied_lsn(),
         }
     }
 
@@ -1836,7 +1943,7 @@ impl Storage {
             t.holes() > t.len().max(SEGMENT_TUPLES)
         });
         let tid_epoch = if renumber { self.tid_epoch.wrapping_add(1) % UNKNOWN_EPOCH } else { self.tid_epoch };
-        let generation = self.checkpoint_gen + 1;
+        let generation = self.checkpoint_gen.load(AtomicOrdering::Relaxed) + 1;
         let base = format!("{BASE_PREFIX}{generation}-{:016x}", unique_id());
         let mut rels: Vec<&Relation> = self.relations.values().collect();
         rels.sort_by_key(|r| r.def.oid);
@@ -1954,9 +2061,9 @@ impl Storage {
             rel.heap_mut().tuples.clear_dirty();
         }
         self.tid_epoch = tid_epoch;
-        self.checkpoint_gen = generation;
+        *self.checkpoint_gen.get_mut() = generation;
         self.segment_objects = objects;
-        self.applied_lsn = redo_lsn;
+        *self.applied_lsn.get_mut() = redo_lsn;
         // Everything up to redo_lsn is now in the checkpoint.
         flusher.truncate(redo_lsn)?;
         *self.wal_size.get_mut() = 0;
@@ -1966,7 +2073,7 @@ impl Storage {
             // follow the WAL object by object see a new tid epoch in time.
             let seq = flusher.append(encode_payload(&[self.wal_mark()]));
             flusher.flush_upto(seq)?;
-            self.wal_marks = true;
+            *self.wal_marks.get_mut() = true;
         }
         // Older generations are no longer needed. (A replica still loading
         // one notices the missing objects and starts over.)
@@ -2009,9 +2116,9 @@ impl Storage {
         // Images before format 4 were always renumbered: one loaded from
         // such a checkpoint matches its tids, so epoch 0 is right for it.
         self.tid_epoch = c.tid_epoch.unwrap_or(0);
-        self.wal_marks = c.marks;
-        self.checkpoint_gen = c.generation;
-        self.applied_lsn = c.redo_lsn;
+        *self.wal_marks.get_mut() = c.marks;
+        *self.checkpoint_gen.get_mut() = c.generation;
+        *self.applied_lsn.get_mut() = c.redo_lsn;
         Ok(())
     }
 

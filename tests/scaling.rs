@@ -885,3 +885,69 @@ fn incremental_checkpoints_track_every_change() {
         assert_eq!(flat(&mut r, q), flat(&mut n, q), "{q}");
     }
 }
+
+#[test]
+fn replica_applies_rows_without_stalling_queries() {
+    let store = mem();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut p = Session::new(primary.clone());
+    exec(&mut p, "create table a (id int primary key)");
+    exec(&mut p, "create table b (id int primary key, v text)");
+    exec(&mut p, "insert into a values (1); insert into b values (1, 'x')");
+    let replica = Engine::open_replica(store.clone(), None).unwrap();
+    let oid_a = replica.read().table_oid("a").unwrap();
+    assert!(oid_a < replica.read().table_oid("b").unwrap());
+
+    // A long query on "a" (holding its lock) while the primary changes "b":
+    // the replica applies the change at once, and queries on "b" see it
+    // without waiting for the long query.
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let r2 = replica.clone();
+    let long_query = std::thread::spawn(move || {
+        let st = r2.read();
+        let _locks = st.lock_tables(&[oid_a], &[]);
+        held_tx.send(()).unwrap();
+        hold_rx.recv().unwrap();
+    });
+    held_rx.recv().unwrap();
+    exec(&mut p, "insert into b values (2, 'y'); update b set v = 'X' where id = 1; insert into b values (3, 'z')");
+    exec(&mut p, "delete from b where id = 3");
+    let r3 = replica.clone();
+    let refresher = std::thread::spawn(move || r3.refresh().unwrap());
+    let started = Instant::now();
+    while !refresher.is_finished() {
+        assert!(started.elapsed() < Duration::from_secs(10), "refresh waited for a query on another table");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(refresher.join().unwrap());
+    let mut r = Session::new(replica.clone());
+    assert_eq!(flat(&mut r, "select id, v from b order by id"), vec!["1|X", "2|y"]);
+
+    // A change to "a" itself waits for the long query, and then applies
+    // (the transaction touching both tables appears whole).
+    exec(&mut p, "begin; insert into a values (2); insert into b values (4, 'w'); commit");
+    let r4 = replica.clone();
+    let refresher = std::thread::spawn(move || r4.refresh().unwrap());
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!refresher.is_finished(), "a table being read is not changed under the query");
+    // "b" is not changed yet either (the record is applied as a whole), and
+    // can still be read: tables are locked in OID order, "a" first
+    assert_eq!(flat(&mut r, "select count(*) from b"), vec!["2"]);
+    hold_tx.send(()).unwrap();
+    long_query.join().unwrap();
+    assert!(refresher.join().unwrap());
+    assert_eq!(flat(&mut r, "select (select count(*) from a), (select count(*) from b)"), vec!["2|3"]);
+
+    // DDL still goes through exclusive access, and rows after it apply too
+    exec(&mut p, "alter table b add column n int");
+    exec(&mut p, "insert into b values (5, 'v', 7)");
+    assert!(replica.refresh().unwrap());
+    assert_eq!(flat(&mut r, "select id, n from b where n is not null"), vec!["5|7"]);
+    // and across a checkpoint (marks, row counts) the replica stays in step
+    primary.checkpoint().unwrap();
+    exec(&mut p, "insert into a values (3)");
+    assert!(replica.refresh().unwrap());
+    assert_eq!(flat(&mut r, "select count(*) from a"), vec!["3"]);
+    assert_eq!(flat(&mut p, "select count(*) from b"), flat(&mut r, "select count(*) from b"));
+}

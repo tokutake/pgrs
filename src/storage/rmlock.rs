@@ -1,6 +1,7 @@
 //! A reader-writer lock for data that is read far more often than it is
 //! written: the storage as a whole, which every statement takes in shared
-//! mode and only DDL, checkpoints and replica updates take exclusively.
+//! mode and only DDL, checkpoints and replica reloads (and replicated DDL)
+//! take exclusively.
 //!
 //! `std::sync::RwLock` keeps one reader count, so every reader on every
 //! core writes the same cache line: with many sessions reading at once,

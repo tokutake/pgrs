@@ -42,6 +42,9 @@ pub struct Engine {
     following: AtomicBool,
     /// How often a replica polls the store for new WAL.
     poll_interval: Duration,
+    /// Serializes `refresh`: applying row changes under shared access
+    /// relies on one thread at a time doing it.
+    refreshing: std::sync::Mutex<()>,
 }
 
 /// Default interval at which replicas poll the object store.
@@ -54,6 +57,7 @@ impl Engine {
             me: me.clone(),
             following: AtomicBool::new(false),
             poll_interval,
+            refreshing: std::sync::Mutex::new(()),
         })
     }
 
@@ -81,7 +85,7 @@ impl Engine {
         Ok(e)
     }
 
-    /// Exclusive access (DDL, checkpoints, replica updates).
+    /// Exclusive access (DDL, checkpoints, replica reloads and replicated DDL).
     pub fn lock(&self) -> RmWriteGuard<'_, Storage> {
         self.storage.write()
     }
@@ -174,6 +178,7 @@ impl Engine {
     /// Replica: apply what the primary wrote since the last call.
     /// Returns whether anything changed.
     pub fn refresh(&self) -> Result<bool> {
+        let _one_at_a_time = self.refreshing.lock().unwrap_or_else(|p| p.into_inner());
         let Some(pos) = self.read().replica_position() else {
             return Ok(false);
         };
@@ -181,19 +186,35 @@ impl Engine {
         match Storage::fetch_replica_update(&pos)? {
             ReplicaUpdate::None => Ok(false),
             ReplicaUpdate::Apply { records, generation, checkpoint } => {
-                if self.lock().apply_replica_update(&records, generation, checkpoint.as_deref()) {
+                // Row changes (nearly every poll) lock only the tables they
+                // change, so queries on the replica do not wait for them;
+                // DDL takes the storage exclusively.
+                let applied = if Storage::changes_rows_only(&records) {
+                    self.read().apply_replica_rows(&records, generation, checkpoint.as_deref())
+                } else {
+                    self.lock().apply_replica_update(&records, generation, checkpoint.as_deref())
+                };
+                if applied {
                     return Ok(true);
                 }
                 // not where the primary was: start over from the checkpoint
                 let fresh = Storage::reload_replica(pos.store().clone())?;
-                *self.lock() = fresh;
+                self.replace_storage(fresh);
                 Ok(true)
             }
             ReplicaUpdate::Reload(fresh) => {
-                *self.lock() = *fresh;
+                self.replace_storage(*fresh);
                 Ok(true)
             }
         }
+    }
+
+    /// Switch to a freshly loaded copy of the database. The old copy is
+    /// freed after the lock is released: dropping millions of rows takes
+    /// long enough to stall every query if done under it.
+    fn replace_storage(&self, fresh: Storage) {
+        let old = std::mem::replace(&mut *self.lock(), fresh);
+        drop(old);
     }
 
     fn start_following(&self) {
