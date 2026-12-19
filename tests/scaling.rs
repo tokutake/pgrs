@@ -951,3 +951,196 @@ fn replica_applies_rows_without_stalling_queries() {
     assert_eq!(flat(&mut r, "select count(*) from a"), vec!["3"]);
     assert_eq!(flat(&mut p, "select count(*) from b"), flat(&mut r, "select count(*) from b"));
 }
+
+/// A store whose WAL writes take a little while (so concurrent commits
+/// overlap, as over a network) and whose deletes can be held back.
+struct LoadStore {
+    inner: MemStore,
+    wal_delay: Duration,
+    hold_deletes: std::sync::atomic::AtomicBool,
+    checkpoints: AtomicUsize,
+    deletes: AtomicUsize,
+}
+
+impl LoadStore {
+    fn new(wal_delay: Duration) -> Arc<LoadStore> {
+        Arc::new(LoadStore {
+            inner: MemStore::default(),
+            wal_delay,
+            hold_deletes: std::sync::atomic::AtomicBool::new(false),
+            checkpoints: AtomicUsize::new(0),
+            deletes: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl BlobStore for LoadStore {
+    fn get(&self, key: &str) -> pgrs::error::Result<Option<Vec<u8>>> {
+        self.inner.get(key)
+    }
+    fn put(&self, key: &str, data: &[u8]) -> pgrs::error::Result<()> {
+        self.inner.put(key, data)
+    }
+    fn put_new(&self, key: &str, data: &[u8]) -> pgrs::error::Result<bool> {
+        if key.starts_with("wal/") {
+            std::thread::sleep(self.wal_delay);
+        }
+        let created = self.inner.put_new(key, data)?;
+        if created && key.starts_with("control/") {
+            self.checkpoints.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(created)
+    }
+    fn delete(&self, key: &str) -> pgrs::error::Result<()> {
+        while self.hold_deletes.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.deletes.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete(key)
+    }
+    fn list(&self, prefix: &str) -> pgrs::error::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+    fn describe(&self) -> String {
+        "load://".into()
+    }
+}
+
+/// Under a steady stream of overlapping transactions there is never a
+/// moment with none running, which a checkpoint needs. Once one is due,
+/// new transactions wait for the running ones to end, so it still happens
+/// (and the WAL a new replica must replay stays bounded); every commit
+/// makes it into the image or the WAL after it.
+#[test]
+fn checkpoints_run_under_steady_load() {
+    let load = LoadStore::new(Duration::from_millis(5));
+    let store: Arc<dyn BlobStore> = load.clone();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut s = Session::new(primary.clone());
+    exec(&mut s, "create table t (id int primary key, v int)");
+    let vals: Vec<String> = (0..128).map(|i| format!("({i}, 0)")).collect();
+    exec(&mut s, &format!("insert into t values {}", vals.join(",")));
+    primary.checkpoint().unwrap();
+    let before = load.checkpoints.load(Ordering::SeqCst);
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writers: Vec<_> = (0..8)
+        .map(|w| {
+            let (stop, primary) = (stop.clone(), primary.clone());
+            std::thread::spawn(move || {
+                let mut s = Session::new(primary);
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    exec(&mut s, &format!("update t set v = v + 1 where id = {}", w * 16 + n % 16));
+                    n += 1;
+                }
+                n
+            })
+        })
+        .collect();
+    let start = Instant::now();
+    // (before the gate, a run like this saw a checkpoint only when the
+    // writers happened to pause together)
+    while load.checkpoints.load(Ordering::SeqCst) < before + 2 && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    stop.store(true, Ordering::SeqCst);
+    let commits: u64 = writers.into_iter().map(|w| w.join().unwrap()).sum();
+    assert!(load.checkpoints.load(Ordering::SeqCst) >= before + 2, "no checkpoint under load ({commits} commits)");
+    assert!(commits > 500);
+    assert_eq!(val(&mut s, "select sum(v) from t"), commits.to_string());
+    drop(s);
+    drop(primary);
+    let reopened = Engine::open_store(store).unwrap();
+    let mut s = Session::new(reopened);
+    assert_eq!(val(&mut s, "select sum(v) from t"), commits.to_string());
+}
+
+/// A session idle in a transaction keeps a checkpoint from starting; the
+/// others wait for it at most briefly, once, and the checkpoint runs as
+/// soon as that transaction ends.
+#[test]
+fn idle_transaction_does_not_stall_commits() {
+    let load = LoadStore::new(Duration::ZERO);
+    let store: Arc<dyn BlobStore> = load.clone();
+    let primary = Engine::open_store(store).unwrap();
+    let mut s = Session::new(primary.clone());
+    exec(&mut s, "create table t (id int primary key, v int)");
+    exec(&mut s, "insert into t values (1, 0), (2, 0)");
+    primary.checkpoint().unwrap();
+    let before = load.checkpoints.load(Ordering::SeqCst);
+    let mut idle = Session::new(primary.clone());
+    exec(&mut idle, "begin; update t set v = 100 where id = 2");
+    let mut slow = 0;
+    let mut slowest = Duration::ZERO;
+    for _ in 0..700 {
+        let t0 = Instant::now();
+        exec(&mut s, "update t set v = v + 1 where id = 1");
+        let took = t0.elapsed();
+        slowest = slowest.max(took);
+        if took > Duration::from_millis(300) {
+            slow += 1;
+        }
+    }
+    assert!(slow <= 2, "{slow} commits waited for the idle transaction");
+    assert!(slowest < Duration::from_secs(3), "{slowest:?}");
+    assert_eq!(load.checkpoints.load(Ordering::SeqCst), before, "a checkpoint ran inside a transaction");
+    exec(&mut idle, "commit");
+    assert_eq!(load.checkpoints.load(Ordering::SeqCst), before + 1, "the checkpoint runs once it ends");
+    assert_eq!(flat(&mut s, "select v from t order by id"), vec!["700", "100"]);
+}
+
+/// The deletes after a checkpoint (old WAL, control records, heap objects)
+/// run in the background: commits go on while they are slow, and they do
+/// get done.
+#[test]
+fn checkpoint_cleanup_does_not_block_commits() {
+    let load = LoadStore::new(Duration::ZERO);
+    let store: Arc<dyn BlobStore> = load.clone();
+    let primary = Engine::open_store(store.clone()).unwrap();
+    let mut s = Session::new(primary.clone());
+    exec(&mut s, "create table t (id int primary key, v int)");
+    exec(&mut s, "insert into t values (1, 0)");
+    primary.checkpoint().unwrap();
+    let first = load.checkpoints.load(Ordering::SeqCst);
+    load.hold_deletes.store(true, Ordering::SeqCst);
+    // let the cleanup finish even if an assertion fails, so the test ends
+    struct Release(Arc<LoadStore>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.hold_deletes.store(false, Ordering::SeqCst);
+        }
+    }
+    let release = Release(load.clone());
+    let deleted = load.deletes.load(Ordering::SeqCst);
+    let mut n = 0;
+    while load.checkpoints.load(Ordering::SeqCst) == first {
+        exec(&mut s, "update t set v = v + 1 where id = 1");
+        n += 1;
+        assert!(n < 2000, "no automatic checkpoint");
+    }
+    // its cleanup is stuck on a delete; commits are not
+    let t0 = Instant::now();
+    for _ in 0..50 {
+        exec(&mut s, "update t set v = v + 1 where id = 1");
+    }
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert_eq!(load.deletes.load(Ordering::SeqCst), deleted);
+    assert_eq!(keys(&store, "control/").len(), 2, "the old control record waits for the cleanup");
+    drop(release);
+    // a second automatic checkpoint deletes the WAL the first one covered
+    let second = load.checkpoints.load(Ordering::SeqCst);
+    while load.checkpoints.load(Ordering::SeqCst) == second {
+        exec(&mut s, "update t set v = v + 1 where id = 1");
+        n += 1;
+    }
+    let total = n + 50;
+    drop(s);
+    drop(primary); // waits for the cleanups
+    assert_eq!(keys(&store, "control/").len(), 1);
+    let wal = keys(&store, "wal/").len();
+    assert!(wal < total * 2 / 3, "{wal} WAL objects left of {total}");
+    let reopened = Engine::open_store(store).unwrap();
+    let mut s = Session::new(reopened);
+    assert_eq!(val(&mut s, "select v from t"), total.to_string());
+}

@@ -45,6 +45,45 @@ pub struct Engine {
     /// Serializes `refresh`: applying row changes under shared access
     /// relies on one thread at a time doing it.
     refreshing: std::sync::Mutex<()>,
+    /// Lets a due checkpoint start under a steady stream of transactions
+    /// (see `MaintenanceGate`).
+    gate: std::sync::Mutex<MaintenanceGate>,
+    gate_open: std::sync::Condvar,
+}
+
+/// A checkpoint (or vacuum) needs a moment with no transaction running.
+/// Under steady load there may never be one: transactions overlap, so the
+/// WAL grows without bound, and with it the time a new replica or a new
+/// primary spends replaying it, which is what scaling out in an instant
+/// depends on. (With 8 sessions committing as fast as a 20 ms store
+/// allows, a 40 s run saw no checkpoint, against more than 2 due.)
+///
+/// So once one is due while transactions run, new transactions wait at
+/// `begin` for the running ones to end (usually one commit, tens of ms);
+/// the last to end runs the checkpoint and reopens the gate. If they do not
+/// end within `DRAIN_MAX` (a session idle in a transaction, a long report),
+/// the gate opens anyway and is not closed again for a while (doubling up
+/// to a minute), so such a session costs others at most a short pause now
+/// and then, never a stall.
+#[derive(Default)]
+struct MaintenanceGate {
+    closed_at: Option<Instant>,
+    /// Do not close again before this (after a drain that timed out, or a
+    /// checkpoint that failed).
+    quiet_until: Option<Instant>,
+    backoff: Duration,
+}
+
+const DRAIN_MAX: Duration = Duration::from_millis(500);
+const DRAIN_BACKOFF: Duration = Duration::from_secs(5);
+const DRAIN_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+impl MaintenanceGate {
+    fn back_off(&mut self) {
+        self.backoff = if self.backoff.is_zero() { DRAIN_BACKOFF } else { (self.backoff * 2).min(DRAIN_BACKOFF_MAX) };
+        self.quiet_until = Some(Instant::now() + self.backoff);
+        self.closed_at = None;
+    }
 }
 
 /// Default interval at which replicas poll the object store.
@@ -58,6 +97,8 @@ impl Engine {
             following: AtomicBool::new(false),
             poll_interval,
             refreshing: std::sync::Mutex::new(()),
+            gate: std::sync::Mutex::new(MaintenanceGate::default()),
+            gate_open: std::sync::Condvar::new(),
         })
     }
 
@@ -98,7 +139,22 @@ impl Engine {
     }
 
     pub fn begin(&self) -> Transaction {
+        self.pass_gate();
         self.read().begin()
+    }
+
+    /// Wait while a due checkpoint drains the running transactions.
+    fn pass_gate(&self) {
+        let mut g = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+        while let Some(closed) = g.closed_at {
+            let waited = closed.elapsed();
+            if waited >= DRAIN_MAX {
+                g.back_off();
+                self.gate_open.notify_all();
+                break;
+            }
+            g = self.gate_open.wait_timeout(g, DRAIN_MAX - waited).unwrap_or_else(|p| p.into_inner()).0;
+        }
     }
 
     /// Roll back `tx`. Transactions that changed the catalog need exclusive
@@ -113,11 +169,34 @@ impl Engine {
         }
     }
 
-    /// Run a due checkpoint or vacuum (needs exclusive access).
+    /// Run a due checkpoint or vacuum (needs exclusive access), or, if
+    /// transactions are running, hold new ones back until they end.
     fn after_xact_end(&self, st: RmReadGuard<'_, Storage>) {
-        if st.needs_maintenance() {
+        if !st.maintenance_due() {
+            return;
+        }
+        if st.no_active_xacts() {
             drop(st);
-            self.lock().maintenance();
+            let mut st = self.lock();
+            st.maintenance();
+            let done = !st.maintenance_due();
+            drop(st);
+            let mut g = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+            if done {
+                g.backoff = Duration::ZERO;
+                g.closed_at = None;
+            } else if g.closed_at.is_some() {
+                // it failed (or a transaction slipped in): do not keep
+                // holding everyone back for it
+                g.back_off();
+            }
+            self.gate_open.notify_all();
+        } else if !st.is_read_only() {
+            drop(st);
+            let mut g = self.gate.lock().unwrap_or_else(|p| p.into_inner());
+            if g.closed_at.is_none() && g.quiet_until.is_none_or(|t| Instant::now() >= t) {
+                g.closed_at = Some(Instant::now());
+            }
         }
     }
 
@@ -170,9 +249,19 @@ impl Engine {
         result
     }
 
-    /// Write a checkpoint (used at shutdown).
+    /// Write a checkpoint (used at shutdown). Returns
+    /// once its cleanup is done too, but runs that without holding the
+    /// storage, so other sessions go on meanwhile.
     pub fn checkpoint(&self) -> Result<()> {
-        self.lock().checkpoint()
+        let pending = self.read().take_cleanups();
+        for h in pending {
+            let _ = h.join();
+        }
+        let cleanup = self.lock().checkpoint_deferred()?;
+        if let Some(c) = cleanup {
+            c.run();
+        }
+        Ok(())
     }
 
     /// Replica: apply what the primary wrote since the last call.

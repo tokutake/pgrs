@@ -27,7 +27,7 @@
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use super::blob::{put_new_checked, BlobStore};
 use super::codec::{crc32, Enc};
@@ -63,8 +63,6 @@ pub enum WalSink {
 struct FlushState {
     /// Every record with seq <= resolved was written or failed.
     resolved: u64,
-    /// Seq ranges whose batch failed, with the error (most recent last).
-    failed: Vec<(u64, u64, PgError)>,
     next_lsn: u64,
     file_len: u64,
     /// Length of the local file, records plus the zeroed tail.
@@ -84,6 +82,16 @@ pub struct WalFlusher {
     /// Number of payloads handed in so far (the last seq).
     written: AtomicU64,
     io: Mutex<FlushState>,
+    /// `FlushState::resolved`, readable without `io`: a committer whose
+    /// record went out in someone else's batch learns it here instead of
+    /// queueing for `io` behind the next upload.
+    resolved: AtomicU64,
+    /// Seq ranges whose batch failed, with the error (most recent last).
+    failed: Mutex<Vec<(u64, u64, PgError)>>,
+    /// Group commit: whether some committer is writing a batch (the
+    /// leader); the others wait on `flushed` for it.
+    leader: Mutex<bool>,
+    flushed: Condvar,
     // Readable without `io`, which is held during fsync / uploads: callers
     // that hold the storage lock must never wait for I/O.
     fenced: AtomicBool,
@@ -169,7 +177,11 @@ impl WalFlusher {
             fenced: AtomicBool::new(false),
             last_lsn: AtomicU64::new(next_lsn - 1),
             segment_count: AtomicUsize::new(segments.len()),
-            io: Mutex::new(FlushState { resolved: 0, failed: Vec::new(), next_lsn, file_len, alloc_len, segments, retained }),
+            io: Mutex::new(FlushState { resolved: 0, next_lsn, file_len, alloc_len, segments, retained }),
+            resolved: AtomicU64::new(0),
+            failed: Mutex::new(Vec::new()),
+            leader: Mutex::new(false),
+            flushed: Condvar::new(),
         }
     }
 
@@ -181,14 +193,46 @@ impl WalFlusher {
     }
 
     /// Wait until record `seq` is durable (or report why it is not).
+    ///
+    /// Group commit: one committer at a time (the leader) writes everything
+    /// queued so far as one batch; the others wait for it and then either
+    /// find their record written or one of them leads the next batch.
+    /// Waiters are woken together when a batch is done, instead of queueing
+    /// on the I/O mutex: that mutex is not fair, and under a steady stream
+    /// of commits a committer whose record was already durable could lose
+    /// the race for it batch after batch (seconds of extra latency at the
+    /// tail when the store takes 20 ms per write).
     pub fn flush_upto(&self, seq: u64) -> Result<()> {
-        let mut io = lock(&self.io);
-        if seq > io.resolved {
-            self.write_batch(&mut io);
-        }
-        match io.failed.iter().rev().find(|(lo, hi, _)| *lo <= seq && seq <= *hi) {
-            Some((_, _, e)) => Err(e.clone()),
-            None => Ok(()),
+        loop {
+            if self.resolved.load(Ordering::SeqCst) >= seq {
+                return match lock(&self.failed).iter().rev().find(|(lo, hi, _)| *lo <= seq && seq <= *hi) {
+                    Some((_, _, e)) => Err(e.clone()),
+                    None => Ok(()),
+                };
+            }
+            let mut leading = lock(&self.leader);
+            if self.resolved.load(Ordering::SeqCst) >= seq {
+                continue;
+            }
+            if *leading {
+                drop(self.flushed.wait(leading).unwrap_or_else(|p| p.into_inner()));
+                continue;
+            }
+            *leading = true;
+            drop(leading);
+            // Hands leadership back even if the write panics.
+            struct Lead<'a>(&'a WalFlusher);
+            impl Drop for Lead<'_> {
+                fn drop(&mut self) {
+                    *lock(&self.0.leader) = false;
+                    self.0.flushed.notify_all();
+                }
+            }
+            let _lead = Lead(self);
+            let mut io = lock(&self.io);
+            if seq > io.resolved {
+                self.write_batch(&mut io);
+            }
         }
     }
 
@@ -205,15 +249,18 @@ impl WalFlusher {
         let first_seq = io.resolved + 1;
         io.resolved = last_seq;
         if batch.is_empty() {
+            self.resolved.store(last_seq, Ordering::SeqCst);
             return;
         }
         let r = if self.is_fenced() { Err(fenced_error()) } else { self.write_records(io, &batch) };
         if let Err(e) = r {
-            io.failed.push((first_seq, last_seq, e));
-            if io.failed.len() > 64 {
-                io.failed.remove(0);
+            let mut failed = lock(&self.failed);
+            failed.push((first_seq, last_seq, e));
+            if failed.len() > 64 {
+                failed.remove(0);
             }
         }
+        self.resolved.store(last_seq, Ordering::SeqCst);
     }
 
     fn write_records(&self, io: &mut FlushState, batch: &[Vec<u8>]) -> Result<()> {
@@ -274,9 +321,11 @@ impl WalFlusher {
 
     /// Drop WAL that a checkpoint at `redo_lsn` made unnecessary. With an
     /// object store, what it covers is deleted at the following checkpoint
-    /// (replicas follow the WAL across checkpoints); a local file is cut at
-    /// once.
-    pub fn truncate(&self, redo_lsn: u64) -> Result<()> {
+    /// (replicas follow the WAL across checkpoints): the objects the
+    /// previous checkpoint covered are returned for the caller to delete,
+    /// which it does without holding this flusher (or the storage), as
+    /// that is a round trip per object. A local file is cut at once.
+    pub fn truncate(&self, redo_lsn: u64) -> Result<Vec<Segment>> {
         let mut io = lock(&self.io);
         match &self.sink {
             WalSink::File(f) => {
@@ -286,19 +335,22 @@ impl WalFlusher {
                     f.sync_all()?;
                     io.file_len = 0;
                 }
+                Ok(Vec::new())
             }
-            WalSink::Objects(store) => {
+            WalSink::Objects(_) => {
                 // Only objects this server knows end at or before the
                 // checkpoint; anything else may belong to another server.
                 let (done, keep): (Vec<Segment>, Vec<Segment>) = io.segments.drain(..).partition(|s| s.last <= redo_lsn);
                 io.segments = keep;
                 self.segment_count.store(io.segments.len(), Ordering::SeqCst);
-                let old = std::mem::replace(&mut io.retained, done);
-                for s in old {
-                    store.delete(&s.key)?;
-                }
+                Ok(std::mem::replace(&mut io.retained, done))
             }
         }
-        Ok(())
+    }
+
+    /// Objects returned by `truncate` that could not be deleted: try again
+    /// at the next checkpoint.
+    pub fn retain_again(&self, segments: Vec<Segment>) {
+        lock(&self.io).retained.extend(segments);
     }
 }

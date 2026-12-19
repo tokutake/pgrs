@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOr
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use blob::{get_many, put_many, put_new_checked, BlobStore, FsStore};
+use blob::{delete_many, get_many, put_many, put_new_checked, BlobStore, FsStore};
 use wal::{fenced_error, parse_frames, wal_key, wal_key_lsn, Segment, WalFlusher, WalSink, WAL_PREFIX};
 
 use catalog::{Column, IndexDef, Oid, TableDef, FIRST_NORMAL_OID};
@@ -457,6 +457,81 @@ pub struct Storage {
     /// follows what changed rather than the size of the database.
     segment_objects: HashMap<Oid, RangeObjects>,
     segment_hasher: SegmentHasher,
+    /// Checkpoint cleanups still running in the background (see
+    /// `CheckpointCleanup`).
+    cleanups: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    /// Serializes cleanups and remembers the newest generation whose
+    /// control record copy was written, so a late cleanup never puts an
+    /// older copy over a newer one.
+    hinted: Arc<std::sync::Mutex<u64>>,
+}
+
+impl Drop for Storage {
+    fn drop(&mut self) {
+        self.wait_for_cleanups();
+    }
+}
+
+/// What is left to do once a checkpoint's control record exists: write the
+/// copy new replicas read first, and delete what no checkpoint needs any
+/// more (the WAL the previous checkpoint covered, older control records,
+/// heap objects no longer named). None of it is needed for the checkpoint
+/// to be valid and none of it changes memory, so it runs after the storage
+/// is released, with the deletes in parallel; over an object store each is
+/// a round trip (the WAL of one checkpoint alone is up to 500 objects), and
+/// they used to run one by one while every commit waited.
+///
+/// Running late is safe: deletes only touch generations older than this
+/// checkpoint, and a later checkpoint only names objects this one names
+/// (or its own), so nothing deleted here can be needed again.
+#[must_use = "a checkpoint's cleanup must be run"]
+pub struct CheckpointCleanup {
+    store: Arc<dyn BlobStore>,
+    flusher: Arc<WalFlusher>,
+    hinted: Arc<std::sync::Mutex<u64>>,
+    generation: u64,
+    control: Vec<u8>,
+    wal: Vec<Segment>,
+    referenced: HashSet<String>,
+}
+
+impl CheckpointCleanup {
+    pub fn run(self) {
+        let mut hinted = self.hinted.lock().unwrap_or_else(|p| p.into_inner());
+        if *hinted < self.generation {
+            // best effort: without it new replicas list the control records
+            if self.store.put(CONTROL_HINT, &self.control).is_ok() {
+                *hinted = self.generation;
+            }
+        }
+        let keys: Vec<String> = self.wal.iter().map(|s| s.key.clone()).collect();
+        let failed = delete_many(self.store.as_ref(), &keys);
+        if !failed.is_empty() {
+            self.flusher.retain_again(failed.into_iter().map(|i| self.wal[i].clone()).collect());
+        }
+        // Older generations are no longer needed. (A replica still loading
+        // one notices the missing objects and starts over.) What fails here
+        // is found again by the next checkpoint's listing.
+        let generation = self.generation;
+        if let Ok(keys) = self.store.list(CONTROL_PREFIX) {
+            let old: Vec<String> = keys
+                .into_iter()
+                .filter(|k| k.strip_prefix(CONTROL_PREFIX).and_then(|g| g.parse::<u64>().ok()).is_some_and(|g| g < generation))
+                .collect();
+            delete_many(self.store.as_ref(), &old);
+        }
+        if self.store.local_dir().is_some() {
+            let _ = self.store.delete(LEGACY_CONTROL);
+        }
+        // (Objects this checkpoint still names stay, whatever their age.)
+        if let Ok(keys) = self.store.list(BASE_PREFIX) {
+            let old: Vec<String> = keys
+                .into_iter()
+                .filter(|k| base_key_generation(k).is_some_and(|g| g < generation) && !self.referenced.contains(k))
+                .collect();
+            delete_many(self.store.as_ref(), &old);
+        }
+    }
 }
 
 /// Objects of one table by tid range (a range larger than `SEGMENT_BYTES`
@@ -498,6 +573,8 @@ impl Storage {
             read_only: false,
             segment_objects: HashMap::new(),
             segment_hasher: SegmentHasher::new(),
+            cleanups: std::sync::Mutex::new(Vec::new()),
+            hinted: Arc::new(std::sync::Mutex::new(0)),
         }
     }
 
@@ -1295,9 +1372,11 @@ impl Storage {
     /// Whether a checkpoint or vacuum is due and possible now (no
     /// transaction running); run it with `maintenance`.
     pub fn needs_maintenance(&self) -> bool {
-        if !self.no_active_xacts() {
-            return false;
-        }
+        self.no_active_xacts() && self.maintenance_due()
+    }
+
+    /// Whether a checkpoint or vacuum is due, transactions running or not.
+    pub fn maintenance_due(&self) -> bool {
         let segments = self.flusher.as_ref().map(|f| f.segment_count()).unwrap_or(0);
         self.wal_size.load(AtomicOrdering::Relaxed) > CHECKPOINT_WAL_SIZE
             || segments > CHECKPOINT_WAL_SEGMENTS
@@ -1312,7 +1391,11 @@ impl Storage {
         let segments = self.flusher.as_ref().map(|f| f.segment_count()).unwrap_or(0);
         if *self.wal_size.get_mut() > CHECKPOINT_WAL_SIZE || segments > CHECKPOINT_WAL_SEGMENTS {
             // A failed checkpoint is not fatal: the WAL still has everything.
-            let _ = self.checkpoint();
+            if let Ok(Some(cleanup)) = self.checkpoint_deferred() {
+                let mut running = self.cleanups.lock().unwrap_or_else(|p| p.into_inner());
+                running.retain(|h| !h.is_finished());
+                running.push(std::thread::spawn(move || cleanup.run()));
+            }
         } else if *self.dead_tuples.get_mut() > 10_000 {
             self.vacuum();
         }
@@ -1919,10 +2002,35 @@ impl Storage {
         *self.dead_tuples.get_mut() = 0;
     }
 
-    /// Write a consistent image of the database and truncate the WAL.
+    /// Write a consistent image of the database and truncate the WAL,
+    /// cleanup included (`checkpoint_deferred` leaves that to the caller).
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.wait_for_cleanups();
+        if let Some(cleanup) = self.checkpoint_deferred()? {
+            cleanup.run();
+        }
+        Ok(())
+    }
+
+    /// Wait for the cleanups of earlier checkpoints still running.
+    pub fn wait_for_cleanups(&self) {
+        for h in self.take_cleanups() {
+            let _ = h.join();
+        }
+    }
+
+    /// The cleanups of earlier checkpoints still running, to wait for
+    /// without holding the storage.
+    pub fn take_cleanups(&self) -> Vec<std::thread::JoinHandle<()>> {
+        std::mem::take(&mut *self.cleanups.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Write a consistent image of the database and truncate the WAL in
+    /// memory; returns what is left to write and delete, to run without
+    /// holding the storage. None without a store, or on a replica.
+    pub fn checkpoint_deferred(&mut self) -> Result<Option<CheckpointCleanup>> {
         let (Some(store), Some(flusher)) = (self.store.clone(), self.flusher.clone()) else {
-            return Ok(()); // in memory, or a replica
+            return Ok(None); // in memory, or a replica
         };
         if !self.xact.get_mut().unwrap_or_else(|p| p.into_inner()).active.is_empty() {
             return Err(PgError::new("55000", "cannot checkpoint while transactions are running"));
@@ -2044,8 +2152,6 @@ impl Storage {
             flusher.fence();
             return Err(fenced_error());
         }
-        // best effort: without it new replicas list the control records
-        let _ = store.put(CONTROL_HINT, &e.buf);
         // WAL records from here on must use the tids of the new image.
         // (Replicas therefore reload when the tid epoch changes.)
         if renumber {
@@ -2065,34 +2171,28 @@ impl Storage {
         self.segment_objects = objects;
         *self.applied_lsn.get_mut() = redo_lsn;
         // Everything up to redo_lsn is now in the checkpoint.
-        flusher.truncate(redo_lsn)?;
+        let wal = flusher.truncate(redo_lsn)?;
         *self.wal_size.get_mut() = 0;
         if store.local_dir().is_none() {
             // Mark the checkpoint in the WAL before anything else is
             // written (we hold the storage exclusively), so replicas that
             // follow the WAL object by object see a new tid epoch in time.
             let seq = flusher.append(encode_payload(&[self.wal_mark()]));
-            flusher.flush_upto(seq)?;
+            if let Err(e) = flusher.flush_upto(seq) {
+                flusher.retain_again(wal);
+                return Err(e);
+            }
             *self.wal_marks.get_mut() = true;
         }
-        // Older generations are no longer needed. (A replica still loading
-        // one notices the missing objects and starts over.)
-        for key in store.list(CONTROL_PREFIX)? {
-            if key.strip_prefix(CONTROL_PREFIX).and_then(|g| g.parse::<u64>().ok()).is_some_and(|g| g < generation) {
-                store.delete(&key)?;
-            }
-        }
-        if store.local_dir().is_some() {
-            store.delete(LEGACY_CONTROL)?;
-        }
-        // (Objects this checkpoint still names stay, whatever their age.)
-        let referenced: HashSet<&str> = table_keys.iter().flatten().map(String::as_str).collect();
-        for key in store.list(BASE_PREFIX)? {
-            if base_key_generation(&key).is_some_and(|g| g < generation) && !referenced.contains(key.as_str()) {
-                store.delete(&key)?;
-            }
-        }
-        Ok(())
+        Ok(Some(CheckpointCleanup {
+            store,
+            flusher,
+            hinted: self.hinted.clone(),
+            generation,
+            control: e.buf,
+            wal,
+            referenced: table_keys.into_iter().flatten().collect(),
+        }))
     }
 
     fn load_checkpoint(&mut self, c: CheckpointInfo) -> Result<()> {
