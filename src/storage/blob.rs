@@ -58,6 +58,36 @@ pub fn put_new_checked(store: &dyn BlobStore, key: &str, data: &[u8]) -> Result<
     Ok(store.get(key)?.as_deref() == Some(data))
 }
 
+/// Delete many blobs concurrently (a checkpoint removes the WAL and heap
+/// objects nothing needs any more; one at a time that is a round trip
+/// each). Tries every key; returns the indexes of those that failed.
+pub fn delete_many(store: &dyn BlobStore, keys: &[String]) -> Vec<usize> {
+    const PARALLEL: usize = 32;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let work = || loop {
+        let i = next.fetch_add(1, Ordering::SeqCst);
+        if i >= keys.len() {
+            break;
+        }
+        if store.delete(&keys[i]).is_err() {
+            failed.lock().unwrap().push(i);
+        }
+    };
+    if keys.len() <= 1 {
+        work();
+    } else {
+        std::thread::scope(|s| {
+            for _ in 0..PARALLEL.min(keys.len()) {
+                s.spawn(work);
+            }
+        });
+    }
+    let mut failed = failed.into_inner().unwrap();
+    failed.sort_unstable();
+    failed
+}
+
 /// Fetch many blobs concurrently (cold starts read every heap and WAL
 /// object; over a network that is latency-bound, not bandwidth-bound).
 pub fn get_many(store: &dyn BlobStore, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>> {
