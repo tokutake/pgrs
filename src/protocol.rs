@@ -135,6 +135,8 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
     let role = if engine.is_read_only() { "read-only replica" } else { "primary" };
     eprintln!("pgrs: listening on {} as {role} (max_connections {})", listener.local_addr()?, opts.max_connections);
     let open = Arc::new(AtomicUsize::new(0));
+    // derive the SCRAM secret once, not per login (see ScramSecret)
+    let secret = opts.password.as_deref().map(|p| Arc::new(crate::scram::ScramSecret::new(p)));
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -146,7 +148,7 @@ pub fn serve_listener(engine: Arc<Engine>, listener: TcpListener, opts: ServeOpt
         let slot = Slot(open.clone());
         let over_limit = open.fetch_add(1, Ordering::SeqCst) >= opts.max_connections;
         let engine = engine.clone();
-        let password = opts.password.clone();
+        let password = secret.clone();
         let tls = opts.tls.clone();
         std::thread::spawn(move || {
             let _slot = slot;
@@ -300,7 +302,7 @@ struct Connection {
     cur_sql: String,
     /// Refuse the connection after the startup packet (too many clients).
     over_limit: bool,
-    password: Option<String>,
+    password: Option<Arc<crate::scram::ScramSecret>>,
 }
 
 impl Connection {
@@ -368,7 +370,7 @@ impl Connection {
     }
 
     /// SCRAM-SHA-256 exchange; the outer Result is the connection, the inner the login.
-    fn scram_auth(&mut self, password: &str, user: &str) -> std::io::Result<Result<(), PgError>> {
+    fn scram_auth(&mut self, secret: &crate::scram::ScramSecret, user: &str) -> std::io::Result<Result<(), PgError>> {
         let fail = || {
             let mut e = PgError::new("28P01", format!("password authentication failed for user \"{user}\""));
             e.severity = "FATAL";
@@ -387,7 +389,7 @@ impl Connection {
         }
         let rest = &body[body.len() - n as usize..];
         let client_first = String::from_utf8_lossy(rest).into_owned();
-        let Some((sc, server_first)) = crate::scram::Scram::start(password, &client_first) else { return Ok(Err(fail())) };
+        let Some((sc, server_first)) = crate::scram::Scram::start(secret, &client_first) else { return Ok(Err(fail())) };
         let mut m = Msg::new(b'R');
         m.i32(11);
         m.body.extend_from_slice(server_first.as_bytes());

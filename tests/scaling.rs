@@ -1144,3 +1144,120 @@ fn checkpoint_cleanup_does_not_block_commits() {
     let mut s = Session::new(reopened);
     assert_eq!(val(&mut s, "select v from t"), total.to_string());
 }
+
+/// Password logins are verified against a SCRAM secret derived once per
+/// server (as PostgreSQL's pg_authid), not by running PBKDF2 on every
+/// login: a reconnect storm after scaling the application out must not
+/// saturate the server's CPU. Every login sees the same salt, right
+/// passwords get in, wrong ones get 28P01, and a few hundred logins take
+/// far less CPU than one PBKDF2 per login would.
+#[test]
+fn password_logins_do_not_rerun_pbkdf2() {
+    use pgrs::scram::{b64_decode, b64_encode, pbkdf2_sha256};
+    use pgrs::sha256::{hmac_sha256, sha256};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    fn read_msg(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 5];
+        s.read_exact(&mut head).unwrap();
+        let len = i32::from_be_bytes(head[1..5].try_into().unwrap()) as usize - 4;
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).unwrap();
+        (head[0], body)
+    }
+    fn send(s: &mut TcpStream, tag: u8, body: &[u8]) {
+        let mut m = vec![tag];
+        m.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        m.extend_from_slice(body);
+        s.write_all(&m).unwrap();
+    }
+    /// Log in; returns the salt the server offered and whether it let us in.
+    fn login(addr: std::net::SocketAddr, password: &str, salted: &mut Option<(Vec<u8>, [u8; 32])>) -> (Vec<u8>, bool) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut body = 196608i32.to_be_bytes().to_vec();
+        body.extend_from_slice(b"user\0alice\0\0");
+        let mut pkt = ((body.len() + 4) as i32).to_be_bytes().to_vec();
+        pkt.extend_from_slice(&body);
+        s.write_all(&pkt).unwrap();
+        let (t, b) = read_msg(&mut s);
+        assert!(t == b'R' && b[..4] == 10i32.to_be_bytes());
+        let first_bare = "n=alice,r=clientnonce123";
+        let first = format!("n,,{first_bare}");
+        let mut m = b"SCRAM-SHA-256\0".to_vec();
+        m.extend_from_slice(&(first.len() as i32).to_be_bytes());
+        m.extend_from_slice(first.as_bytes());
+        send(&mut s, b'p', &m);
+        let (t, b) = read_msg(&mut s);
+        assert_eq!(t, b'R');
+        let server_first = String::from_utf8(b[4..].to_vec()).unwrap();
+        let field = |k: &str| server_first.split(',').find_map(|p| p.strip_prefix(k)).unwrap().to_string();
+        let (nonce, salt) = (field("r="), b64_decode(&field("s=")).unwrap());
+        assert!(nonce.starts_with("clientnonce123") && nonce.len() > 20);
+        let key = match salted {
+            Some((s, k)) if *s == salt => *k,
+            _ => {
+                let k = pbkdf2_sha256(password.as_bytes(), &salt, field("i=").parse().unwrap());
+                *salted = Some((salt.clone(), k));
+                k
+            }
+        };
+        let without = format!("c=biws,r={nonce}");
+        let auth = format!("{first_bare},{server_first},{without}");
+        let ck = hmac_sha256(&key, b"Client Key");
+        let sig = hmac_sha256(&sha256(&ck), auth.as_bytes());
+        let proof: Vec<u8> = ck.iter().zip(sig).map(|(a, b)| a ^ b).collect();
+        send(&mut s, b'p', format!("{without},p={}", b64_encode(&proof)).as_bytes());
+        let (t, b) = read_msg(&mut s);
+        if t == b'E' {
+            let text = String::from_utf8_lossy(&b);
+            assert!(text.contains("28P01") && text.contains("password authentication failed for user \"alice\""), "{text}");
+            return (salt, false);
+        }
+        assert!(t == b'R' && b[..4] == 12i32.to_be_bytes());
+        let sk = hmac_sha256(&key, b"Server Key");
+        assert_eq!(String::from_utf8_lossy(&b[4..]), format!("v={}", b64_encode(&hmac_sha256(&sk, auth.as_bytes()))));
+        let (t, b) = read_msg(&mut s);
+        assert!(t == b'R' && b[..4] == 0i32.to_be_bytes());
+        loop {
+            if read_msg(&mut s).0 == b'Z' {
+                break;
+            }
+        }
+        send(&mut s, b'Q', b"select 41 + 1\0");
+        let mut saw = false;
+        loop {
+            let (t, b) = read_msg(&mut s);
+            saw |= t == b'D' && b.ends_with(b"42");
+            if t == b'Z' {
+                break;
+            }
+        }
+        assert!(saw);
+        (salt, true)
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let engine = Engine::in_memory();
+    std::thread::spawn(move || {
+        let opts = pgrs::protocol::ServeOptions { password: Some("s3cret".into()), ..Default::default() };
+        pgrs::protocol::serve_listener(engine, listener, opts).unwrap();
+    });
+    let mut cache = None;
+    let (salt, ok) = login(addr, "s3cret", &mut cache);
+    assert!(ok);
+    let mut wrong = None;
+    assert_eq!(login(addr, "S3cret", &mut wrong), (salt.clone(), false));
+    // one PBKDF2 here costs about as much as all the logins below together
+    // should on the server; with a per-login PBKDF2 they take 200x that
+    let t = Instant::now();
+    pbkdf2_sha256(b"s3cret", &salt, 4096);
+    let one = t.elapsed();
+    let t = Instant::now();
+    for _ in 0..200 {
+        assert_eq!(login(addr, "s3cret", &mut cache), (salt.clone(), true));
+    }
+    let logins = t.elapsed();
+    assert!(logins < one * 60, "200 logins took {logins:?}; one PBKDF2 takes {one:?}");
+}
