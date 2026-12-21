@@ -3444,21 +3444,16 @@ impl<'a> Executor<'a> {
         let snap: &Snapshot = &self.snap;
         let params = self.params;
         let (xid, cid) = (self.tx.xid, self.tx.cid);
-        let results: Vec<Result<T>> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..n)
-                .map(|w| {
-                    let f = &f;
-                    let snap = snap.clone();
-                    s.spawn(move || -> Result<T> {
-                        let mut tx = Transaction::virtual_tx();
-                        tx.xid = xid;
-                        tx.cid = cid;
-                        let mut ex = Executor::with_snapshot(st, &mut tx, params, Rc::new(snap));
-                        f(&mut ex, w)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        // the threads come from the budget shared by all sessions: under
+        // many concurrent queries a step runs on fewer threads (or on this
+        // one alone) instead of oversubscribing the CPUs
+        let sp = Shared(&params);
+        let results: Vec<Result<T>> = crate::storage::par::run_query_jobs(n, |w| {
+            let mut tx = Transaction::virtual_tx();
+            tx.xid = xid;
+            tx.cid = cid;
+            let mut ex = Executor::with_snapshot(st, &mut tx, **sp.get(), Rc::new(snap.clone()));
+            f(&mut ex, w)
         });
         results.into_iter().collect()
     }
@@ -4003,16 +3998,14 @@ impl<'a> Executor<'a> {
             runs.iter().enumerate().map(|(p, (_, perm))| perm.iter().map(|&i| (p as u32, i)).collect()).collect();
         while level.len() > 1 {
             let less = &less;
-            level = std::thread::scope(|s| {
-                let mut handles = Vec::new();
-                let mut it = level.into_iter();
-                while let Some(a) = it.next() {
-                    match it.next() {
-                        Some(b) => handles.push(s.spawn(move || merge_runs(a, b, less))),
-                        None => handles.push(s.spawn(move || a)),
-                    }
-                }
-                handles.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+            let mut pairs = Vec::with_capacity(level.len().div_ceil(2));
+            let mut it = level.into_iter();
+            while let Some(a) = it.next() {
+                pairs.push((a, it.next()));
+            }
+            level = crate::storage::par::map_query_jobs(pairs, |(a, b)| match b {
+                Some(b) => merge_runs(a, b, less),
+                None => a,
             });
         }
         let order = level.pop().unwrap_or_default();
@@ -4187,11 +4180,9 @@ impl<'a> Executor<'a> {
         // from several threads at once contends on the allocator's locks).
         let sa = Shared(aggs);
         type Merged = std::result::Result<Vec<(usize, Row)>, ((u8, usize), PgError)>;
-        let merged: Vec<Merged> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..w)
-                .map(|q| {
-                    let (sa, parts, offsets) = (&sa, &parts, &offsets);
-                    s.spawn(move || -> Merged {
+        let merged: Vec<Merged> = {
+            let (sa, parts, offsets) = (&sa, &parts, &offsets);
+            crate::storage::par::run_query_jobs(w, |q| -> Merged {
                         let aggs = *sa.get();
                         let mut states: Vec<(usize, Row, Vec<AggWithState>)> = Vec::new();
                         let mut index = HashIndex::default();
@@ -4224,17 +4215,10 @@ impl<'a> Executor<'a> {
                             out.push((first, g));
                         }
                         Ok(out)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
-        });
-        // free each worker's states on its own thread
-        std::thread::scope(|s| {
-            for p in parts {
-                s.spawn(move || drop(p));
-            }
-        });
+            })
+        };
+        // free the workers' states in parallel
+        crate::storage::par::map_query_jobs(parts, drop);
         let mut groups: Vec<(usize, Row)> = Vec::new();
         let mut err: Option<((u8, usize), PgError)> = None;
         for m in merged {
