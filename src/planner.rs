@@ -62,6 +62,11 @@ pub struct Planner<'a> {
     /// Every table this planner looked up: the statement locks them before
     /// it runs (see `Storage::lock_tables`).
     tables: std::cell::RefCell<Vec<crate::storage::catalog::Oid>>,
+    /// Set when the plan may not be reused for a later execution: it holds
+    /// per-execution state (subquery results), rows read at planning time
+    /// (catalog views), or a choice made from the current data (index
+    /// range selectivity).
+    one_shot: std::cell::Cell<bool>,
 }
 
 pub struct PlannedQuery {
@@ -126,6 +131,7 @@ impl<'a> Planner<'a> {
             expr_kind: None,
             keep_unknown: false,
             tables: Default::default(),
+            one_shot: Default::default(),
         }
     }
 
@@ -139,6 +145,12 @@ impl<'a> Planner<'a> {
     }
 
     /// The tables looked up so far (with repeats).
+    /// Whether the plan may be cached and executed again as long as the
+    /// catalog does not change (see `one_shot`).
+    pub fn reusable(&self) -> bool {
+        !self.one_shot.get()
+    }
+
     pub fn used_tables(&self) -> Vec<crate::storage::catalog::Oid> {
         self.tables.borrow().clone()
     }
@@ -1119,6 +1131,7 @@ impl<'a> Planner<'a> {
         let r = self.plan_query(q);
         let (_, correlated) = self.sub_frames.pop().unwrap();
         let pq = r?;
+        self.one_shot.set(true);
         Ok((SubPlan { plan: pq.plan, as_array: false, correlated, cache: RefCell::new(None), hashed: None, in_set: std::sync::OnceLock::new() }, pq.cols))
     }
 
@@ -1526,6 +1539,7 @@ impl<'a> Planner<'a> {
                 }
                 if self.st.table(name).is_none() {
                     if let Some((cols, rows)) = crate::catalog_views::catalog_table(self.st, name) {
+                        self.one_shot.set(true);
                         let tname = alias.clone().unwrap_or_else(|| name.clone());
                         let colinfo = cols.iter().map(|(n, ty)| ColInfo::new(Some(tname.clone()), n.to_string(), *ty)).collect();
                         let rows = rows.into_iter().map(|r| r.into_iter().map(BExpr::Const).collect()).collect();
@@ -1866,7 +1880,10 @@ impl<'a> Planner<'a> {
                         }
                         chosen = Some(Plan::IndexScan { oid, name: name.clone(), index_no: ii, index_name: idx.name.clone(), key, range: None, with_tid });
                     } else {
-                        chosen = index_range(&def, &preds, |ii, lo, hi| self.st.index_range_selective(oid, ii, lo, hi)).map(|(ii, range)| Plan::IndexScan {
+                        chosen = index_range(&def, &preds, |ii, lo, hi| {
+                            self.one_shot.set(true);
+                            self.st.index_range_selective(oid, ii, lo, hi)
+                        }).map(|(ii, range)| Plan::IndexScan {
                             oid,
                             name: name.clone(),
                             index_no: ii,

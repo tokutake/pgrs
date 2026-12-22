@@ -14,7 +14,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -32,6 +32,11 @@ pub struct RmLock<T> {
     waiters: AtomicUsize,
     wait_mutex: Mutex<()>,
     wake: Condvar,
+    /// Times a writer has taken the lock. Readers see a value that cannot
+    /// change while they hold the lock, so it tells whether anything that
+    /// only changes under exclusive access (the catalog) may have changed
+    /// since they last looked.
+    epoch: AtomicU64,
     data: UnsafeCell<T>,
 }
 
@@ -67,6 +72,7 @@ impl<T> RmLock<T> {
             waiters: AtomicUsize::new(0),
             wait_mutex: Mutex::new(()),
             wake: Condvar::new(),
+            epoch: AtomicU64::new(0),
             data: UnsafeCell::new(data),
         }
     }
@@ -105,6 +111,7 @@ impl<T> RmLock<T> {
                 std::thread::sleep(Duration::from_micros(20));
             }
         }
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         RmWriteGuard { lock: self, _serial: serial }
     }
 
@@ -146,6 +153,14 @@ impl<T> Deref for RmReadGuard<'_, T> {
     fn deref(&self) -> &T {
         // SAFETY: we are counted as a reader and no writer holds the lock
         unsafe { &*self.lock.data.get() }
+    }
+}
+
+impl<T> RmReadGuard<'_, T> {
+    /// Writer epoch: equal values seen under two read guards mean no
+    /// writer held the lock in between.
+    pub fn write_epoch(&self) -> u64 {
+        self.lock.epoch.load(Ordering::SeqCst)
     }
 }
 
