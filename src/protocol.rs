@@ -276,13 +276,13 @@ impl<'a> Reader<'a> {
 
 struct Prepared {
     sql: String,
-    stmt: Statement,
+    stmt: std::sync::Arc<Statement>,
     param_types: Vec<u32>,
 }
 
 struct Portal {
     sql: String,
-    stmt: Statement,
+    stmt: std::sync::Arc<Statement>,
     params: Vec<Value>,
     result_formats: Vec<i16>,
     /// Results computed early (by Describe) are not re-executed.
@@ -775,7 +775,7 @@ impl Connection {
             param_types.push(r.i32()? as u32);
         }
         self.cur_sql = sql.clone();
-        let stmt = match Session::parse(&sql) {
+        let stmt = match self.session.prepare(&sql, !name.is_empty()) {
             Ok(s) => s,
             Err(e) => return Ok(Err(e)),
         };
@@ -873,8 +873,9 @@ impl Connection {
             let stmt = portal.stmt.clone();
             self.cur_sql = portal.sql.clone();
             let formats = portal.result_formats.clone();
-            let cols = match self.session.describe(&stmt) {
-                Ok((_, c)) => c,
+            let nparams = portal.params.len();
+            let cols = match self.session.describe_prepared(&portal.sql.clone(), &stmt, nparams) {
+                Ok(c) => c,
                 Err(e) => return Ok(Err(e)),
             };
             if let Some(p) = self.portals.get_mut(&name) {
@@ -895,7 +896,7 @@ impl Connection {
         let Some(portal) = self.portals.get(&name) else {
             return Ok(Err(PgError::new("34000", format!("portal \"{name}\" does not exist"))));
         };
-        if matches!(portal.stmt, Statement::Empty) {
+        if matches!(*portal.stmt, Statement::Empty) {
             self.send(&Msg::new(b'I'))?;
             return Ok(Ok(()));
         }
@@ -903,7 +904,7 @@ impl Connection {
         self.cur_sql = portal.sql.clone();
         let params = portal.params.clone();
         let formats = portal.result_formats.clone();
-        match self.session.run_statement(&stmt, &params) {
+        match self.session.run_prepared(&portal.sql.clone(), &stmt, &params) {
             Ok(res) => {
                 self.send_notices()?;
                 if res.columns.is_some() {

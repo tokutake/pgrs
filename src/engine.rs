@@ -1,7 +1,8 @@
 //! Sessions and statement execution (tcop/postgres.c, commands/*, executor
 //! entry points for DML).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Weak};
 
@@ -14,8 +15,8 @@ use crate::error::{PgError, Result, RETRY_CODE, WAIT_CODE};
 use crate::executor::{Env, Executor};
 use crate::parser::{parse_sql, Parser};
 use crate::plan::{BExpr, ColInfo, Plan, Row, Scope};
-use crate::planner::Planner;
-use crate::storage::catalog::{Column, TableDef};
+use crate::planner::{PlannedQuery, Planner};
+use crate::storage::catalog::{Column, Oid, TableDef};
 use crate::storage::mvcc::TxStatus;
 use crate::storage::blob::BlobStore;
 use crate::storage::{read_only_error, ReplicaUpdate, Rewrite, Storage, Transaction};
@@ -353,6 +354,144 @@ pub struct Session {
     savepoints: Vec<(String, (usize, usize))>,
     /// COPY ... FROM STDIN waiting for its data.
     pending_copy: Option<Box<crate::ast::CopyStmt>>,
+    /// Statements and SELECT plans of query strings this session ran,
+    /// keyed by the query text (see `SqlCache`).
+    sql_cache: SqlCache,
+}
+
+/// A SELECT's plan, kept to run the same query string again without
+/// parsing and planning it (together most of a primary-key lookup's CPU:
+/// 3.7 µs + 4 µs of 9 µs). Valid while no writer has taken the storage
+/// exclusively since it was made (`epoch`): every catalog change (DDL,
+/// replicated DDL, a replica reload) does, so a plan never outlives the
+/// tables, columns and indexes it was made for. Plans that hold
+/// per-execution state or depend on the current data are not kept
+/// (`Planner::reusable`).
+struct CachedPlan {
+    epoch: u64,
+    nparams: usize,
+    pq: PlannedQuery,
+    tables: Vec<Oid>,
+}
+
+type PlanSlot = Option<Rc<CachedPlan>>;
+
+struct CachedSql {
+    stmts: Vec<Arc<Statement>>,
+    plans: Vec<PlanSlot>,
+    /// Used since the cache last made room (second-chance eviction).
+    hit: bool,
+}
+
+/// Per-session cache of parsed statements and plans by query text. When a
+/// load spike multiplies the query rate, the same few statements (an ORM's
+/// or a driver's parameterized queries, prepared or sent unnamed each
+/// time) make up nearly all of it; serving them from here cuts the CPU per
+/// query to the execution itself, so each server handles several times
+/// the rate. Per session, so lookups take no lock and sessions never
+/// contend for it.
+#[derive(Default)]
+struct SqlCache {
+    map: HashMap<String, CachedSql, std::hash::BuildHasherDefault<TextHasher>>,
+    /// Hashes of query strings seen once recently. A string is kept only
+    /// when it comes again soon (within about as many distinct strings as
+    /// the cache holds): a client that writes its values into the SQL text
+    /// sends a new string nearly every time, and keeping those would cost
+    /// more (allocating, evicting and freeing them) than it could save.
+    seen: std::collections::HashSet<u64, std::hash::BuildHasherDefault<crate::plan::IntHasher>>,
+}
+
+/// Word-at-a-time hash for query strings (SipHash costs more than the
+/// lookup is worth here; the cache is per session, so a client can only
+/// ever collide its own entries).
+#[derive(Default)]
+struct TextHasher(u64);
+
+impl std::hash::Hasher for TextHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+        self.0 = h;
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+// SAFETY: the only non-Send parts are the `Rc<CachedPlan>` handles. Every
+// clone of one is made and dropped within a single `Session` method call
+// (`select_plan` hands one to its caller, which drops it before returning),
+// so all handles to a plan always belong to the one session and move
+// between threads together with it; none is ever used from two threads.
+unsafe impl Send for SqlCache {}
+
+/// Longer query strings (bulk INSERTs with literal rows) are not kept.
+const SQL_CACHE_MAX_LEN: usize = 4096;
+/// Entries per session. When full, the entries not used since the cache
+/// last made room are dropped (all of them if every one was used).
+const SQL_CACHE_MAX_ENTRIES: usize = 256;
+/// Strings seen once that are remembered (as hashes) at a time.
+const SQL_CACHE_MAX_SEEN: usize = 512;
+
+impl SqlCache {
+    /// The parsed statements of `sql` and their plan slots (to be given
+    /// back with `put_plans`). `keep` admits the string at once instead of
+    /// on its second use (a named prepared statement says it will be run
+    /// again).
+    fn statements(&mut self, sql: &str, keep: bool) -> Result<(Vec<Arc<Statement>>, Vec<PlanSlot>)> {
+        if let Some(c) = self.map.get_mut(sql) {
+            c.hit = true;
+            let mut plans = std::mem::take(&mut c.plans);
+            if plans.len() != c.stmts.len() {
+                plans = vec![None; c.stmts.len()];
+            }
+            return Ok((c.stmts.clone(), plans));
+        }
+        let stmts: Vec<Arc<Statement>> = parse_sql(sql)?.into_iter().map(Arc::new).collect();
+        let plans = vec![None; stmts.len()];
+        if sql.len() <= SQL_CACHE_MAX_LEN && (keep || self.seen_before(sql)) {
+            if self.map.len() >= SQL_CACHE_MAX_ENTRIES {
+                self.map.retain(|_, c| std::mem::take(&mut c.hit));
+                if self.map.len() >= SQL_CACHE_MAX_ENTRIES {
+                    self.map.clear();
+                }
+            }
+            self.map.insert(sql.to_string(), CachedSql { stmts: stmts.clone(), plans: Vec::new(), hit: false });
+        }
+        Ok((stmts, plans))
+    }
+
+    fn seen_before(&mut self, sql: &str) -> bool {
+        use std::hash::BuildHasher;
+        let h = self.map.hasher().hash_one(sql);
+        if self.seen.remove(&h) {
+            return true;
+        }
+        if self.seen.len() >= SQL_CACHE_MAX_SEEN {
+            self.seen.clear();
+        }
+        self.seen.insert(h);
+        false
+    }
+
+    /// Give back the plan slots taken by `statements` (none kept is the
+    /// same as giving back nothing).
+    fn put_plans(&mut self, sql: &str, plans: Vec<PlanSlot>) {
+        if plans.iter().all(|p| p.is_none()) {
+            return;
+        }
+        if let Some(c) = self.map.get_mut(sql) {
+            if c.plans.is_empty() && plans.len() == c.stmts.len() {
+                c.plans = plans;
+            }
+        }
+    }
 }
 
 /// Describe result: parameter types and output columns.
@@ -394,7 +533,7 @@ fn default_settings() -> BTreeMap<String, String> {
 
 impl Session {
     pub fn new(engine: Arc<Engine>) -> Session {
-        let mut s = Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default(), savepoints: Vec::new(), pending_copy: None };
+        let mut s = Session { engine, tx: None, in_block: false, failed: false, settings: default_settings(), notices: Vec::new(), currvals: Default::default(), savepoints: Vec::new(), pending_copy: None, sql_cache: SqlCache::default() };
         s.sync_role_settings();
         s
     }
@@ -430,7 +569,7 @@ impl Session {
 
     /// Execute a simple-query string. Stops at the first error.
     pub fn execute(&mut self, sql: &str) -> Vec<Result<QueryResult>> {
-        let stmts = match parse_sql(sql) {
+        let (stmts, mut plans) = match self.sql_cache.statements(sql, false) {
             Ok(s) => s,
             Err(e) => {
                 if self.in_block {
@@ -442,7 +581,7 @@ impl Session {
         // Several statements in one query string run in one implicit transaction.
         let implicit = !self.in_block
             && stmts.len() > 1
-            && !stmts.iter().any(|s| matches!(s, Statement::Begin | Statement::StartTransaction | Statement::BeginIso { .. } | Statement::Commit | Statement::Rollback));
+            && !stmts.iter().any(|s| matches!(**s, Statement::Begin | Statement::StartTransaction | Statement::BeginIso { .. } | Statement::Commit | Statement::Rollback));
         if implicit {
             let tx = self.engine.begin();
             self.tx = Some(tx);
@@ -450,8 +589,8 @@ impl Session {
         }
         let mut out = Vec::new();
         let mut ok = true;
-        for s in &stmts {
-            let r = self.run_statement(s, &[]);
+        for (s, slot) in stmts.iter().zip(plans.iter_mut()) {
+            let r = self.run_statement_with(s, &[], Some(slot));
             let err = r.is_err();
             out.push(r);
             if err {
@@ -459,6 +598,7 @@ impl Session {
                 break;
             }
         }
+        self.sql_cache.put_plans(sql, plans);
         if implicit {
             self.in_block = false;
             self.failed = false;
@@ -598,6 +738,65 @@ impl Session {
 
     /// Execute one parsed statement with parameters.
     pub fn run_statement(&mut self, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
+        self.run_statement_with(stmt, params, None)
+    }
+
+    /// Parse a statement for the extended protocol, reusing the parse of an
+    /// earlier identical query string (drivers that send every query as an
+    /// unnamed Parse repeat the same few strings). `named`: a named
+    /// prepared statement, which will be run again, so its plan is kept
+    /// from the first execution.
+    pub fn prepare(&mut self, sql: &str, named: bool) -> Result<Arc<Statement>> {
+        let (stmts, plans) = self.sql_cache.statements(sql, named)?;
+        self.sql_cache.put_plans(sql, plans);
+        match stmts.len() {
+            0 => Ok(Arc::new(Statement::Empty)),
+            1 => Ok(stmts.into_iter().next().unwrap()),
+            _ => Err(PgError::new("42601", "cannot insert multiple commands into a prepared statement")),
+        }
+    }
+
+    /// Run a statement made by `prepare(sql)`, reusing its cached plan.
+    pub fn run_prepared(&mut self, sql: &str, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
+        let mut plans = self.prepared_plans(sql);
+        let r = self.run_statement_with(stmt, params, plans.as_mut().map(|p| &mut p[0]));
+        if let Some(p) = plans {
+            self.sql_cache.put_plans(sql, p);
+        }
+        r
+    }
+
+    /// Output columns of a statement made by `prepare(sql)` when run with
+    /// `nparams` parameters (Describe of a portal). A SELECT is planned as
+    /// it will run, and the plan is kept for the Execute that follows.
+    pub fn describe_prepared(&mut self, sql: &str, stmt: &Statement, nparams: usize) -> Result<Option<Vec<(String, DataType)>>> {
+        let Statement::Select(q) = stmt else {
+            return Ok(self.describe(stmt)?.1);
+        };
+        let mut plans = self.prepared_plans(sql);
+        let r = {
+            let st = self.engine.read();
+            let epoch = st.write_epoch();
+            let mut none = None;
+            let slot = plans.as_mut().map_or(&mut none, |p| &mut p[0]);
+            select_plan(&st, epoch, q, nparams, slot).map(|c| Some(result_columns(&c.pq)))
+        };
+        if let Some(p) = plans {
+            self.sql_cache.put_plans(sql, p);
+        }
+        r
+    }
+
+    fn prepared_plans(&mut self, sql: &str) -> Option<Vec<PlanSlot>> {
+        let c = self.sql_cache.map.get_mut(sql)?;
+        if c.stmts.len() != 1 {
+            return None;
+        }
+        let p = std::mem::take(&mut c.plans);
+        Some(if p.len() == 1 { p } else { vec![None] })
+    }
+
+    fn run_statement_with(&mut self, stmt: &Statement, params: &[Value], mut slot: Option<&mut PlanSlot>) -> Result<QueryResult> {
         self.notices.clear();
         match stmt {
             Statement::Begin | Statement::StartTransaction | Statement::BeginIso { .. } => {
@@ -750,7 +949,7 @@ impl Session {
             if let Statement::Select(q) = stmt {
                 if q.lock {
                     // row locks need a real transaction
-                } else if let Some(r) = self.read_only_select(q, params) {
+                } else if let Some(r) = self.read_only_select(q, params, slot.as_deref_mut()) {
                     return r;
                 }
             }
@@ -758,7 +957,7 @@ impl Session {
         }
         let mut tx = self.tx.take().unwrap();
         tx.currvals = std::mem::take(&mut self.currvals);
-        let r = self.exec_with_retry(&mut tx, stmt, params);
+        let r = self.exec_with_retry(&mut tx, stmt, params, slot);
         self.currvals = std::mem::take(&mut tx.currvals);
         if autocommit {
             match r {
@@ -783,12 +982,13 @@ impl Session {
     /// An autocommit SELECT runs under the shared lock with a virtual
     /// transaction (no xid, nothing to commit), like PostgreSQL's read-only
     /// transactions. Returns None if it has to be re-run the normal way.
-    fn read_only_select(&mut self, q: &crate::ast::Query, params: &[Value]) -> Option<Result<QueryResult>> {
+    fn read_only_select(&mut self, q: &crate::ast::Query, params: &[Value], slot: Option<&mut PlanSlot>) -> Option<Result<QueryResult>> {
         let mut tx = Transaction::virtual_tx();
         tx.currvals = std::mem::take(&mut self.currvals);
         let r = {
             let st = self.engine.read();
-            exec_select(&st, &mut tx, q, params)
+            let epoch = st.write_epoch();
+            exec_select(&st, &mut tx, q, params, slot.map(|s| (s, epoch)))
         };
         self.currvals = std::mem::take(&mut tx.currvals);
         if let Err(e) = &r {
@@ -808,7 +1008,7 @@ impl Session {
         Some(r)
     }
 
-    fn exec_with_retry(&mut self, tx: &mut Transaction, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
+    fn exec_with_retry(&mut self, tx: &mut Transaction, stmt: &Statement, params: &[Value], mut slot: Option<&mut PlanSlot>) -> Result<QueryResult> {
         let start = Instant::now();
         // Queries and row changes share the storage and lock only their
         // tables; everything else (DDL) takes the storage exclusively.
@@ -824,7 +1024,8 @@ impl Session {
                 if tx.repeatable && tx.iso_snap.is_none() {
                     st.fix_isolation_snapshot(tx);
                 }
-                let r = exec_statement_shared(&st, tx, stmt, params);
+                let epoch = st.write_epoch();
+                let r = exec_statement_shared(&st, tx, stmt, params, slot.as_deref_mut().map(|s| (s, epoch)));
                 if matches!(&r, Err(e) if e.code == WAIT_CODE || e.code == RETRY_CODE) {
                     st.undo_statement(tx);
                 }
@@ -1181,17 +1382,34 @@ fn parse_copy_data(text: &str, c: &crate::ast::CopyStmt, ncols: usize) -> Result
     Ok(rows)
 }
 
-fn exec_select(st: &Storage, tx: &mut Transaction, q: &crate::ast::Query, params: &[Value]) -> Result<QueryResult> {
-    let (pq, tables) = {
-        let mut p = Planner::new(st);
-        p.param_types = vec![DataType::Unknown; params.len()];
-        (p.plan_query(q)?, p.used_tables())
-    };
-    let _locks = st.lock_tables(&tables, &[]);
+/// The plan of a SELECT run with `nparams` parameters: the one in `slot`
+/// if it is still valid at `epoch`, or a new one (kept in `slot` when it
+/// may be reused).
+fn select_plan(st: &Storage, epoch: u64, q: &crate::ast::Query, nparams: usize, slot: &mut PlanSlot) -> Result<Rc<CachedPlan>> {
+    if let Some(c) = slot.as_ref().filter(|c| c.epoch == epoch && c.nparams == nparams) {
+        return Ok(c.clone());
+    }
+    let mut p = Planner::new(st);
+    p.param_types = vec![DataType::Unknown; nparams];
+    let pq = p.plan_query(q)?;
+    let c = Rc::new(CachedPlan { epoch, nparams, pq, tables: p.used_tables() });
+    *slot = if p.reusable() { Some(c.clone()) } else { None };
+    Ok(c)
+}
+
+fn result_columns(pq: &PlannedQuery) -> Vec<(String, DataType)> {
+    pq.cols.iter().map(|c| (c.name.clone(), c.ty)).collect()
+}
+
+fn exec_select(st: &Storage, tx: &mut Transaction, q: &crate::ast::Query, params: &[Value], cache: Option<(&mut PlanSlot, u64)>) -> Result<QueryResult> {
+    let mut none = None;
+    let (slot, epoch) = cache.unwrap_or((&mut none, 0));
+    let c = select_plan(st, epoch, q, params.len(), slot)?;
+    let _locks = st.lock_tables(&c.tables, &[]);
     let mut ex = Executor::new(st, tx, params);
-    let rows = ex.exec(&pq.plan, None)?;
+    let rows = ex.exec(&c.pq.plan, None)?;
     let n = rows.len();
-    Ok(QueryResult { columns: Some(pq.cols.iter().map(|c| (c.name.clone(), c.ty)).collect()), rows, tag: format!("SELECT {n}") })
+    Ok(QueryResult { columns: Some(result_columns(&c.pq)), rows, tag: format!("SELECT {n}") })
 }
 
 fn exec_statement(
@@ -1208,7 +1426,7 @@ fn exec_statement(
     }
     match stmt {
         Statement::Select(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Explain(_) => {
-            exec_statement_shared(st, tx, stmt, params)
+            exec_statement_shared(st, tx, stmt, params, None)
         }
         Statement::CreateTable(ct) => exec_create_table(st, tx, ct, params, notices),
         Statement::DropTable { names, if_exists } => {
@@ -1266,7 +1484,7 @@ fn exec_statement(
 }
 
 /// Statements that run with the storage shared: queries and row changes.
-fn exec_statement_shared(st: &Storage, tx: &mut Transaction, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
+fn exec_statement_shared(st: &Storage, tx: &mut Transaction, stmt: &Statement, params: &[Value], cache: Option<(&mut PlanSlot, u64)>) -> Result<QueryResult> {
     if st.is_read_only() {
         if let Some(cmd) = write_command(stmt) {
             return Err(read_only_error(cmd));
@@ -1277,7 +1495,7 @@ fn exec_statement_shared(st: &Storage, tx: &mut Transaction, stmt: &Statement, p
             if q.lock {
                 lock_selected_rows(st, tx, q, params)?;
             }
-            exec_select(st, tx, q, params)
+            exec_select(st, tx, q, params, cache)
         }
         Statement::Insert(ins) => exec_insert(st, tx, ins, params),
         Statement::Update(up) => exec_update(st, tx, up, params),
