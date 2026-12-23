@@ -67,6 +67,11 @@ pub struct Planner<'a> {
     /// (catalog views), or a choice made from the current data (index
     /// range selectivity).
     one_shot: std::cell::Cell<bool>,
+    /// The parameters stand for constants lifted out of the query text
+    /// (see `engine::shape`): a parameter where a literal would mean an
+    /// output column position (ORDER BY 1, GROUP BY 1, DISTINCT ON (1))
+    /// is refused, so the query is planned from its own text instead.
+    pub lifted: bool,
 }
 
 pub struct PlannedQuery {
@@ -109,6 +114,11 @@ fn contains_agg(e: &Expr) -> bool {
     }
 }
 
+/// A lifted constant where the query's literal would be a position.
+fn lifted_position() -> PgError {
+    PgError::new("0A000", "constant in a position reference cannot be a parameter")
+}
+
 fn bin_and(op: BinaryOp, l: Expr, r: Expr, loc: Loc) -> Expr {
     Expr::Binary { op, left: Box::new(l), right: Box::new(r), loc }
 }
@@ -132,6 +142,7 @@ impl<'a> Planner<'a> {
             keep_unknown: false,
             tables: Default::default(),
             one_shot: Default::default(),
+            lifted: false,
         }
     }
 
@@ -1308,6 +1319,7 @@ impl<'a> Planner<'a> {
     /// ORDER BY / GROUP BY item referring to an output column by ordinal or name.
     fn resolve_output_ref(&self, e: &Expr, cols: &[ColInfo]) -> Result<Option<usize>> {
         match e {
+            Expr::Param(_) if self.lifted => Err(lifted_position()),
             Expr::Literal(Value::Int(k), loc) => {
                 if *k < 1 || *k as usize > cols.len() {
                     return Err(PgError::new("42P10", format!("ORDER BY position {k} is not in select list")).at_loc(*loc));
@@ -1963,6 +1975,7 @@ impl<'a> Planner<'a> {
             let mut group_ast = Vec::new();
             for g in &sel.group_by {
                 let ast = match g {
+                    Expr::Param(_) if self.lifted => return Err(lifted_position()),
                     Expr::Literal(Value::Int(k), loc) => {
                         let k = *k as usize;
                         match sel.projection.get(k.wrapping_sub(1)) {
@@ -2078,6 +2091,7 @@ impl<'a> Planner<'a> {
         for ob in order_by {
             let out_ref = match &ob.expr {
                 Expr::Literal(Value::Int(_), _) => self.resolve_output_ref(&ob.expr, &cols)?,
+                Expr::Param(_) if self.lifted => return Err(lifted_position()),
                 Expr::Column { table: None, name, .. } => {
                     let n = cols.iter().filter(|c| &c.name == name).count();
                     if n > 1 {
@@ -2320,7 +2334,16 @@ fn index_range(
     for p in preds {
         if let BExpr::InList { expr, list, negated: false } = p {
             if let Some((_, ii)) = col_of(expr) {
-                if list.iter().all(free) {
+                // parameters too: the list is evaluated when the scan
+                // runs (the scan falls back to reading the table if an
+                // item is not an integer), and no choice here depends on
+                // the values
+                let param = |e: &BExpr| match e {
+                    BExpr::Param(_) => true,
+                    BExpr::Cast { expr, ty: DataType::Int2 | DataType::Int4 | DataType::Int8 } => matches!(**expr, BExpr::Param(_)),
+                    _ => false,
+                };
+                if list.iter().all(|e| free(e) || param(e)) {
                     return Some((ii, IndexRange::List(list.iter().map(clone_simple).collect())));
                 }
             }

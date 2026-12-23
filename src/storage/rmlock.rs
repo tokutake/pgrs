@@ -156,6 +156,14 @@ impl<T> Deref for RmReadGuard<'_, T> {
     }
 }
 
+impl<T> RmLock<T> {
+    /// Writer epoch without taking the lock (a hint: a writer may be
+    /// running; under a read guard use `RmReadGuard::write_epoch`).
+    pub fn epoch_hint(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+}
+
 impl<T> RmReadGuard<'_, T> {
     /// Writer epoch: equal values seen under two read guards mean no
     /// writer held the lock in between.

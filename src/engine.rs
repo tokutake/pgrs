@@ -132,6 +132,12 @@ impl Engine {
         self.storage.write()
     }
 
+    /// The storage's writer epoch, read without a lock: plans made at an
+    /// older epoch are stale (see `CachedPlan`).
+    pub fn write_epoch_hint(&self) -> u64 {
+        self.storage.epoch_hint()
+    }
+
     /// Shared access: queries and INSERT/UPDATE/DELETE run in parallel and
     /// lock the tables they use (`Storage::lock_tables`); transactions
     /// begin and end under shared access too.
@@ -372,6 +378,9 @@ struct CachedPlan {
     nparams: usize,
     pq: PlannedQuery,
     tables: Vec<Oid>,
+    /// A query shape's plan (see `ShapeEntry`): the parameters are the
+    /// constants taken out of the text, with these types.
+    lifted: Option<Rc<[DataType]>>,
 }
 
 type PlanSlot = Option<Rc<CachedPlan>>;
@@ -390,9 +399,26 @@ struct CachedSql {
 /// query to the execution itself, so each server handles several times
 /// the rate. Per session, so lookups take no lock and sessions never
 /// contend for it.
+/// A query shape (`crate::shape`) seen often enough to keep.
+enum ShapeEntry {
+    /// Queries of this shape run this statement (the query with its
+    /// constants as parameters `$1`, `$2`, ...) and plan.
+    Ready { stmt: Arc<Statement>, plan: Rc<CachedPlan>, hit: bool },
+    /// Its plan with parameters would not be the plan the query's own text
+    /// gets (or it is not a plain SELECT): planned from the text each time.
+    /// Checked again after the catalog changes.
+    Unusable { epoch: u64, hit: bool },
+}
+
 #[derive(Default)]
 struct SqlCache {
     map: HashMap<String, CachedSql, std::hash::BuildHasherDefault<TextHasher>>,
+    /// Query shapes by key (`Shape::key`), for clients that write their
+    /// values into the SQL text: their strings differ every time, so `map`
+    /// never hits, but they come in a few shapes.
+    shapes: HashMap<String, ShapeEntry, std::hash::BuildHasherDefault<TextHasher>>,
+    /// Queries run by their shape (for tests and diagnostics).
+    shape_runs: u64,
     /// Hashes of query strings seen once recently. A string is kept only
     /// when it comes again soon (within about as many distinct strings as
     /// the cache holds): a client that writes its values into the SQL text
@@ -465,6 +491,18 @@ impl SqlCache {
             self.map.insert(sql.to_string(), CachedSql { stmts: stmts.clone(), plans: Vec::new(), hit: false });
         }
         Ok((stmts, plans))
+    }
+
+    /// Make room for one more shape (as `statements` does for strings).
+    fn shape_room(&mut self) {
+        if self.shapes.len() >= SQL_CACHE_MAX_ENTRIES {
+            self.shapes.retain(|_, e| match e {
+                ShapeEntry::Ready { hit, .. } | ShapeEntry::Unusable { hit, .. } => std::mem::take(hit),
+            });
+            if self.shapes.len() >= SQL_CACHE_MAX_ENTRIES {
+                self.shapes.clear();
+            }
+        }
     }
 
     fn seen_before(&mut self, sql: &str) -> bool {
@@ -549,6 +587,13 @@ impl Session {
         }
     }
 
+    /// How many queries this session ran from a kept query shape (their
+    /// constants as parameters of a plan made once) instead of planning
+    /// their text.
+    pub fn shape_runs(&self) -> u64 {
+        self.sql_cache.shape_runs
+    }
+
     pub fn tx_state(&self) -> TxState {
         if self.failed {
             TxState::Failed
@@ -569,6 +614,89 @@ impl Session {
 
     /// Execute a simple-query string. Stops at the first error.
     pub fn execute(&mut self, sql: &str) -> Vec<Result<QueryResult>> {
+        // a string not kept as it is may still have a known shape
+        let mut shape = None;
+        if sql.len() <= SQL_CACHE_MAX_LEN && !self.sql_cache.map.contains_key(sql) {
+            if let Some(sh) = crate::shape::shape(sql) {
+                match self.run_shape(sh) {
+                    Ok(r) => return vec![r],
+                    Err(sh) => shape = Some(sh),
+                }
+            }
+        }
+        let out = self.execute_text(sql);
+        if let Some(sh) = shape {
+            if out.len() == 1 && out[0].is_ok() {
+                self.note_shape(sh, sql);
+            }
+        }
+        out
+    }
+
+    /// Run a query by its shape, if the shape is kept and its plan is
+    /// current; otherwise give the shape back.
+    fn run_shape(&mut self, sh: crate::shape::Shape) -> std::result::Result<Result<QueryResult>, crate::shape::Shape> {
+        let epoch = self.engine.write_epoch_hint();
+        let (stmt, plan) = match self.sql_cache.shapes.get_mut(&sh.key) {
+            Some(ShapeEntry::Ready { stmt, plan, hit }) if plan.epoch == epoch => {
+                *hit = true;
+                (stmt.clone(), plan.clone())
+            }
+            Some(ShapeEntry::Ready { .. }) => {
+                // made before a catalog change: check it again
+                self.sql_cache.shapes.remove(&sh.key);
+                return Err(sh);
+            }
+            Some(ShapeEntry::Unusable { hit, .. }) => {
+                *hit = true;
+                return Err(sh);
+            }
+            None => return Err(sh),
+        };
+        let (key, lits, _, _) = sh.into_parts();
+        self.sql_cache.shape_runs += 1;
+        let params: Vec<Value> = lits.into_iter().map(crate::shape::Lit::into_value).collect();
+        let mut slot = Some(plan);
+        let r = self.run_statement_with(&stmt, &params, Some(&mut slot));
+        if let (Some(new), Some(ShapeEntry::Ready { plan, .. })) = (slot, self.sql_cache.shapes.get_mut(&key)) {
+            *plan = new;
+        }
+        Ok(r)
+    }
+
+    /// A query of shape `sh` ran from its text `sql`. Keep the shape when it
+    /// comes again soon (as `SqlCache` keeps strings), if planning it with
+    /// its constants as parameters gives the same plan as the text: the same
+    /// plan nodes and indexes, the same output columns and types, and no
+    /// choice made from the constants' values or the current data. Queries
+    /// whose constants mean something else as parameters are left alone:
+    /// positions (ORDER BY 1) stay in the shape, and a string compared
+    /// with a char(n) column (blank-padded, unlike text) is not kept.
+    fn note_shape(&mut self, sh: crate::shape::Shape, sql: &str) {
+        let check_again = match self.sql_cache.shapes.get(&sh.key) {
+            Some(ShapeEntry::Unusable { epoch, .. }) => *epoch != self.engine.write_epoch_hint(),
+            Some(ShapeEntry::Ready { .. }) => false,
+            None => self.sql_cache.seen_before(&sh.key),
+        };
+        if !check_again {
+            return;
+        }
+        let (key, lits, toks, semicolon) = sh.into_parts();
+        let types: Rc<[DataType]> = lits.iter().map(|l| l.ty()).collect();
+        let entry = {
+            let st = self.engine.read();
+            let epoch = st.write_epoch();
+            shape_plan(&st, epoch, sql, toks, semicolon, types).map_or(ShapeEntry::Unusable { epoch, hit: false }, |(stmt, plan)| {
+                ShapeEntry::Ready { stmt, plan: Rc::new(plan), hit: false }
+            })
+        };
+        if !self.sql_cache.shapes.contains_key(&key) {
+            self.sql_cache.shape_room();
+        }
+        self.sql_cache.shapes.insert(key, entry);
+    }
+
+    fn execute_text(&mut self, sql: &str) -> Vec<Result<QueryResult>> {
         let (stmts, mut plans) = match self.sql_cache.statements(sql, false) {
             Ok(s) => s,
             Err(e) => {
@@ -1389,12 +1517,61 @@ fn select_plan(st: &Storage, epoch: u64, q: &crate::ast::Query, nparams: usize, 
     if let Some(c) = slot.as_ref().filter(|c| c.epoch == epoch && c.nparams == nparams) {
         return Ok(c.clone());
     }
+    // a shape's plan made stale by a catalog change after the session
+    // looked at it: plan again with the same parameter types
+    let lifted = slot.as_ref().and_then(|c| c.lifted.clone()).filter(|t| t.len() == nparams);
     let mut p = Planner::new(st);
-    p.param_types = vec![DataType::Unknown; nparams];
+    match &lifted {
+        Some(types) => {
+            p.param_types = types.to_vec();
+            p.lifted = true;
+        }
+        None => p.param_types = vec![DataType::Unknown; nparams],
+    }
     let pq = p.plan_query(q)?;
-    let c = Rc::new(CachedPlan { epoch, nparams, pq, tables: p.used_tables() });
+    let c = Rc::new(CachedPlan { epoch, nparams, pq, tables: p.used_tables(), lifted });
     *slot = if p.reusable() { Some(c.clone()) } else { None };
     Ok(c)
+}
+
+/// The statement and plan for a query shape (see `Session::note_shape`),
+/// or None if they would not be the query's own.
+fn shape_plan(
+    st: &Storage,
+    epoch: u64,
+    sql: &str,
+    toks: Vec<(crate::lexer::Token, usize)>,
+    semicolon: bool,
+    types: Rc<[DataType]>,
+) -> Option<(Arc<Statement>, CachedPlan)> {
+    let Ok(Statement::Select(q)) = crate::shape::Shape::parse(toks, semicolon) else { return None };
+    if q.lock {
+        return None;
+    }
+    let orig = parse_sql(sql).ok()?;
+    let [Statement::Select(oq)] = orig.as_slice() else { return None };
+    let mut po = Planner::new(st);
+    let opq = po.plan_query(oq).ok()?;
+    let mut p = Planner::new(st);
+    p.param_types = types.to_vec();
+    p.lifted = true;
+    let pq = p.plan_query(&q).ok()?;
+    if !po.reusable() || !p.reusable() || p.param_types[..] != types[..] || result_columns(&opq) != result_columns(&pq) {
+        return None;
+    }
+    let (mut a, mut b) = (Vec::new(), Vec::new());
+    opq.plan.explain(&mut a, 0);
+    pq.plan.explain(&mut b, 0);
+    if a != b {
+        return None;
+    }
+    let tables = p.used_tables();
+    let padded = tables.iter().any(|oid| st.rel(*oid).is_ok_and(|r| r.def.columns.iter().any(|c| matches!(c.ty, DataType::Char(_)))));
+    if padded {
+        return None;
+    }
+    let plan = CachedPlan { epoch, nparams: types.len(), pq, tables, lifted: Some(types) };
+    Some((Arc::new(Statement::Select(q)), plan))
 }
 
 fn result_columns(pq: &PlannedQuery) -> Vec<(String, DataType)> {

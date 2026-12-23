@@ -30,6 +30,17 @@ pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     Ok(out)
 }
 
+/// Parse one statement from its tokens (ending in Eof) and their byte
+/// offsets in the query text.
+pub fn parse_tokens(tokens: Vec<Token>, positions: Vec<usize>, semicolon: bool) -> Result<Statement> {
+    let mut p = Parser { tokens, positions, semicolon, pos: 0 };
+    let stmt = p.parse_statement()?;
+    if p.peek() != &Token::Eof {
+        return Err(p.unexpected());
+    }
+    Ok(stmt)
+}
+
 pub struct Parser {
     tokens: Vec<Token>,
     positions: Vec<usize>,
