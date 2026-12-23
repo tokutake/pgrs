@@ -11,7 +11,10 @@
 //! * `prepared`: a named statement prepared once per connection, then
 //!   Bind/Execute/Sync (JDBC after `prepareThreshold`, pgx's statement cache)
 //! * `literal`: simple query with the key written into the SQL text (every
-//!   string is new: nothing to reuse)
+//!   string is new, but all have one shape: `where id = <constant>`)
+//! * `range`: simple query with a range on the key written into the text
+//!   (planned from its values every time: the cost of looking for a shape
+//!   that is not kept)
 //!
 //! usage: cargo run --release --example query_storm [SECONDS] [CONNECTIONS] [MODE]
 use std::io::{Read, Write};
@@ -140,6 +143,7 @@ fn cpu_seconds(pid: u32) -> f64 {
 }
 
 const LOOKUP: &str = "select id, name, balance, updated from accounts where id = $1";
+const RANGE: &str = "select id, name, balance, updated from accounts where id between $1 and $1";
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -191,6 +195,7 @@ fn main() {
                         "unnamed" => c.extended(None, LOOKUP, &id),
                         "prepared" => c.extended(Some("lookup"), LOOKUP, &id),
                         "literal" => c.simple(&LOOKUP.replace("$1", &id)),
+                        "range" => c.simple(&RANGE.replace("$1", &id)),
                         m => panic!("unknown mode {m}"),
                     };
                     assert_eq!(rows, 1);
